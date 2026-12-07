@@ -39,6 +39,8 @@ function lookupOmpBundledMetadata(modelId: string): ModelMetadataReference | und
 				delete copy.api;
 				delete copy.provider;
 				delete copy.baseUrl;
+				// Stateful agy ACP sessions must not receive OMP one-token cache-warming replays.
+				delete copy.promptCache;
 				return copy as ModelMetadataReference;
 			}
 		} catch {
