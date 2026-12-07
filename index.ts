@@ -84,13 +84,32 @@ export default function (pi: ExtensionAPI) {
 		}
 	};
 
-	const getHost = (sessionKey: string): AgyAcpHost => {
-		evictIdleHosts(sessionKey);
-		let host = hosts.get(sessionKey);
-		if (!host) {
-			host = new AgyAcpHost({ calculateCost });
-			hosts.set(sessionKey, host);
+	let ephemeralSeq = 0;
+
+	const getHost = (sessionId: string | undefined, context: Context): AgyAcpHost => {
+		if (!sessionId) {
+			const ephemeralKey = `ephemeral:${++ephemeralSeq}`;
+			evictIdleHosts(ephemeralKey);
+			const host = new AgyAcpHost({ calculateCost });
+			hosts.set(ephemeralKey, host);
+			return host;
 		}
+		evictIdleHosts(sessionId);
+		const existing = hosts.get(sessionId);
+		if (existing) {
+			// If OMP launches concurrent requests under the same sessionId (e.g. split-turn
+			// compaction summarizing history & turn-prefix in parallel), isolate the concurrent
+			// request on an ephemeral host instead of tearing down the in-flight agy session.
+			if (existing.isBusy && !existing.canResumeParkedCalls(context.messages)) {
+				const ephemeralKey = `ephemeral:${sessionId}:${++ephemeralSeq}`;
+				const isolated = new AgyAcpHost({ calculateCost });
+				hosts.set(ephemeralKey, isolated);
+				return isolated;
+			}
+			return existing;
+		}
+		const host = new AgyAcpHost({ calculateCost });
+		hosts.set(sessionId, host);
 		return host;
 	};
 
@@ -117,8 +136,7 @@ export default function (pi: ExtensionAPI) {
 				);
 			}
 			const stream = new AssistantMessageEventStream();
-			const key = options?.sessionId ?? "default";
-			const host = getHost(key);
+			const host = getHost(options?.sessionId, context);
 			void host.step(model, context, options, stream);
 			return stream;
 		},

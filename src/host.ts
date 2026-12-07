@@ -526,6 +526,7 @@ export class AgyAcpHost {
 	#pendingAccountSwitch = false;
 	#lastUsedAt = Date.now();
 	#hadTools = false;
+	#inFlight = false;
 
 	get isBusy(): boolean {
 		return this.#isBusy();
@@ -539,10 +540,16 @@ export class AgyAcpHost {
 		return this.#lastUsedAt;
 	}
 
-	#isBusy(): boolean {
+	canResumeParkedCalls(messages: readonly Message[]): boolean {
+		if (this.#parkedCalls.size === 0 || !this.#activePrompt) return false;
+		const { results } = extractTrailingParkedStep(messages);
+		return results.some(res => this.#parkedCalls.has(res.toolCallId));
+	}
 
+	#isBusy(): boolean {
 		return Boolean(
-			this.#activePrompt ||
+			this.#inFlight ||
+				this.#activePrompt ||
 				(this.#activeWriter && !this.#activeWriter.done) ||
 				this.#parkedCalls.size > 0 ||
 				this.#queuedCalls.length > 0,
@@ -600,8 +607,16 @@ export class AgyAcpHost {
 			return;
 		}
 
-		await this.checkAccountSwitch();
+		// Mark busy synchronously before any await so concurrent callers sharing the same
+		// sessionId (e.g. OMP split-turn compaction Promise.all) never clobber this host.
+		this.#inFlight = true;
 		this.#clearIdleTimer();
+		this.#lastUsedAt = Date.now();
+		try {
+			await this.checkAccountSwitch();
+		} catch {
+			// Ignore account-check read errors
+		}
 		this.#lastUsedAt = Date.now();
 
 		const onAbort = () => {
@@ -704,9 +719,13 @@ export class AgyAcpHost {
 			const msg = error instanceof Error ? error.message : String(error);
 			writer.fail(msg, signal?.aborted ?? false);
 		} finally {
+			this.#inFlight = false;
 			signal?.removeEventListener("abort", onAbort);
 			if (this.#activeWriter === writer) {
 				this.#activeWriter = undefined;
+			}
+			if (!this.#isBusy() && this.isAlive) {
+				this.#armIdleTimer();
 			}
 		}
 	}
