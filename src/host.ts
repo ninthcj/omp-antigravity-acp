@@ -398,7 +398,12 @@ export class AgyAcpHost {
 	#stallTimer: ReturnType<typeof setTimeout> | undefined;
 	#pendingAccountSwitch = false;
 
+	get isBusy(): boolean {
+		return this.#isBusy();
+	}
+
 	#isBusy(): boolean {
+
 		return Boolean(
 			this.#activePrompt ||
 				(this.#activeWriter && !this.#activeWriter.done) ||

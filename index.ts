@@ -83,6 +83,22 @@ export default function (pi: ExtensionAPI) {
 		},
 	});
 
+	pi.on("auto_retry_start", (_event, ctx) => {
+		if (ctx?.model && ctx.model.provider !== PROVIDER_ID) return;
+		for (const host of hosts.values()) {
+			host.close();
+		}
+	});
+
+	pi.on("auto_compaction_end", (_event, ctx) => {
+		if (ctx?.model && ctx.model.provider !== PROVIDER_ID) return;
+		for (const host of hosts.values()) {
+			if (!host.isBusy) {
+				host.close();
+			}
+		}
+	});
+
 	pi.on("session_shutdown", () => {
 		stopAccountWatch();
 		for (const host of hosts.values()) {
