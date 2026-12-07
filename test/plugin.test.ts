@@ -5,7 +5,7 @@ import path from "node:path";
 import { AgyAccountTracker, readAgyAccountFingerprint } from "../src/account-switch.ts";
 import { parseAgyModelsOutput } from "../src/models.ts";
 import type { Message } from "@oh-my-pi/pi-ai";
-import { buildPromptBlocks, computeHistoryFingerprints, hasHistoryDiverged } from "../src/host.ts";
+import { buildPromptBlocks, computeHistoryFingerprints, hasHistoryDiverged, sanitizeSystemPrompt } from "../src/host.ts";
 
 function fakeJwt(payload: Record<string, unknown>): string {
 	const header = Buffer.from(JSON.stringify({ alg: "RS256" })).toString("base64url");
@@ -126,5 +126,13 @@ describe("host history sync & stdin budget", () => {
 		expect(historyText).toContain("[Earlier messages omitted to fit ACP stdin limit]");
 		expect(historyText).toContain("recent-2");
 		expect(String(blocks[1]?.text ?? "")).toBe("current prompt");
+	});
+});
+
+
+describe("sanitizeSystemPrompt", () => {
+	test("strips default OMP/Pi identity sentences while preserving user instructions", () => {
+		const input = "You are omp's trusted coding assistant. Follow AGENTS.md strictly.";
+		expect(sanitizeSystemPrompt(input)).toBe("Follow AGENTS.md strictly.");
 	});
 });

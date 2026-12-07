@@ -44,6 +44,19 @@ Run with any discovered model:
 omp --model antigravity-acp/gemini-4-neon
 ```
 
+### Important: Avoiding false 429 on OMP's `hashline` edit tool
+
+Google's Antigravity backend currently returns false `429 RESOURCE_EXHAUSTED` responses for OMP's default `hashline` edit tool schema. (The default OMP identity sentence is already stripped automatically by this extension.)
+
+Configure `edit.modelVariants` in `~/.omp/agent/config.yml` to use `apply_patch` for Antigravity models while keeping `hashline` for your other providers:
+
+```yaml
+edit:
+  modelVariants:
+    "gemini-4": apply_patch
+    "claude-": apply_patch
+```
+
 ## Architecture
 
 - `index.ts` — registers the `antigravity-acp` provider via OMP's public `pi.registerProvider` API.

@@ -47,10 +47,43 @@ function lookupOmpBundledMetadata(modelId: string): ModelMetadataReference | und
 	}
 	return undefined;
 }
+const MAX_IDLE_HOSTS = 6;
+
+function hasHashlineEditTool(context: Context): boolean {
+	for (const tool of context.tools ?? []) {
+		if (tool.name !== "edit") continue;
+		const desc = tool.description ?? "";
+		if (/\bhashline\b|PUT\s+N\.=M:/i.test(desc)) return true;
+	}
+	return false;
+}
+
 export default function (pi: ExtensionAPI) {
 	const hosts = new Map<string, AgyAcpHost>();
+	let warnedHashline = false;
+
+	const evictIdleHosts = (preserveKey: string): void => {
+		const idle: Array<[string, AgyAcpHost]> = [];
+		for (const [k, h] of hosts) {
+			if (k === preserveKey) continue;
+			if (!h.isBusy && h.isAlive) {
+				idle.push([k, h]);
+			} else if (!h.isBusy && !h.isAlive) {
+				hosts.delete(k);
+			}
+		}
+		if (idle.length <= MAX_IDLE_HOSTS) return;
+		idle.sort((a, b) => a[1].lastUsedAt - b[1].lastUsedAt);
+		const excess = idle.length - MAX_IDLE_HOSTS;
+		for (let i = 0; i < excess; i++) {
+			const [k, h] = idle[i]!;
+			h.close();
+			hosts.delete(k);
+		}
+	};
 
 	const getHost = (sessionKey: string): AgyAcpHost => {
+		evictIdleHosts(sessionKey);
 		let host = hosts.get(sessionKey);
 		if (!host) {
 			host = new AgyAcpHost();
@@ -75,6 +108,12 @@ export default function (pi: ExtensionAPI) {
 			return discovered.length > 0 ? discovered : FALLBACK_MODELS;
 		},
 		streamSimple: (model: Model<Api>, context: Context, options?: SimpleStreamOptions) => {
+			if (!warnedHashline && hasHashlineEditTool(context)) {
+				warnedHashline = true;
+				console.warn(
+					"[antigravity-acp] Detected OMP hashline edit mode, which Google Antigravity may reject with false 429 RESOURCE_EXHAUSTED. Set edit.modelVariants to apply_patch for Antigravity models in ~/.omp/agent/config.yml.",
+				);
+			}
 			const stream = new AssistantMessageEventStream();
 			const key = options?.sessionId ?? "default";
 			const host = getHost(key);
@@ -83,14 +122,14 @@ export default function (pi: ExtensionAPI) {
 		},
 	});
 
-	pi.on("auto_retry_start", (_event, ctx) => {
+	pi.on("auto_retry_start", (_event: unknown, ctx?: { model?: { provider?: string } }) => {
 		if (ctx?.model && ctx.model.provider !== PROVIDER_ID) return;
 		for (const host of hosts.values()) {
 			host.close();
 		}
 	});
 
-	pi.on("auto_compaction_end", (_event, ctx) => {
+	pi.on("auto_compaction_end", (_event: unknown, ctx?: { model?: { provider?: string } }) => {
 		if (ctx?.model && ctx.model.provider !== PROVIDER_ID) return;
 		for (const host of hosts.values()) {
 			if (!host.isBusy) {

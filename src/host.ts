@@ -194,10 +194,24 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 	return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
+const IDENTITY_PREFIX_RE =
+	/^You are (?:omp['’]s trusted coding assistant|omp['’]s coding assistant|a coding assistant running inside pi, a coding agent harness|an expert coding assistant operating inside pi, a coding agent harness)\.[\t ]*/gim;
+
+const IDLE_REAP_MS = 5 * 60_000;
+const NO_TOOL_IDLE_REAP_MS = 30_000;
+
+export function sanitizeSystemPrompt(text: string): string {
+	return text.replace(IDENTITY_PREFIX_RE, "");
+}
+
 function normalizeSystemPrompt(sp: unknown): string {
-	if (typeof sp === "string") return sp;
-	if (Array.isArray(sp)) return sp.filter(item => typeof item === "string").join("\n\n");
-	return "";
+	const raw =
+		typeof sp === "string"
+			? sp
+			: Array.isArray(sp)
+				? sp.filter(item => typeof item === "string").join("\n\n")
+				: "";
+	return sanitizeSystemPrompt(raw);
 }
 
 function normalizeTools(context: Context): McpToolDefinition[] {
@@ -396,10 +410,21 @@ export class AgyAcpHost {
 	#stepDoneResolver: (() => void) | undefined;
 	#syncedHistory: string[] = [];
 	#stallTimer: ReturnType<typeof setTimeout> | undefined;
+	#idleTimer: ReturnType<typeof setTimeout> | undefined;
 	#pendingAccountSwitch = false;
+	#lastUsedAt = Date.now();
+	#hadTools = false;
 
 	get isBusy(): boolean {
 		return this.#isBusy();
+	}
+
+	get isAlive(): boolean {
+		return Boolean(this.#client && !this.#client.closed);
+	}
+
+	get lastUsedAt(): number {
+		return this.#lastUsedAt;
 	}
 
 	#isBusy(): boolean {
@@ -428,6 +453,7 @@ export class AgyAcpHost {
 
 	close(): void {
 		this.#clearStallWatchdog();
+		this.#clearIdleTimer();
 		this.#syncedHistory = [];
 		this.#pendingAccountSwitch = false;
 		const err = new Error("Antigravity ACP session reset");
@@ -463,6 +489,8 @@ export class AgyAcpHost {
 		}
 
 		await this.checkAccountSwitch();
+		this.#clearIdleTimer();
+		this.#lastUsedAt = Date.now();
 
 		const onAbort = () => {
 			if (this.#sessionId && this.#client) {
@@ -491,6 +519,7 @@ export class AgyAcpHost {
 			const cwd = process.cwd();
 			const systemPrompt = normalizeSystemPrompt(context.systemPrompt);
 			const tools = normalizeTools(context);
+			this.#hadTools = tools.length > 0;
 			const nextToolsKey = toolsSignature(tools);
 
 			const lastUserIdx = findLastUserIndex(context.messages);
@@ -534,6 +563,8 @@ export class AgyAcpHost {
 					this.#releaseStepWaiter();
 					if (this.#pendingAccountSwitch && !this.#isBusy()) {
 						this.close();
+					} else if (!this.#isBusy()) {
+						this.#armIdleTimer();
 					}
 					return res;
 				})
@@ -547,6 +578,8 @@ export class AgyAcpHost {
 					// Reset warm session on quota/auth/transport failure so next turn starts fresh
 					if (this.#pendingAccountSwitch || /quota|429|resource_exhausted|rate.?limit|auth|token|unauthorized|closed|exited/i.test(msg)) {
 						this.close();
+					} else if (!this.#isBusy()) {
+						this.#armIdleTimer();
 					}
 					this.#releaseStepWaiter();
 					return {};
@@ -764,6 +797,24 @@ export class AgyAcpHost {
 		if (this.#stallTimer) {
 			clearTimeout(this.#stallTimer);
 			this.#stallTimer = undefined;
+		}
+	}
+
+	#armIdleTimer(): void {
+		this.#clearIdleTimer();
+		const ttl = this.#hadTools ? IDLE_REAP_MS : NO_TOOL_IDLE_REAP_MS;
+		this.#idleTimer = setTimeout(() => {
+			this.#idleTimer = undefined;
+			if (!this.#isBusy()) {
+				this.close();
+			}
+		}, ttl);
+	}
+
+	#clearIdleTimer(): void {
+		if (this.#idleTimer) {
+			clearTimeout(this.#idleTimer);
+			this.#idleTimer = undefined;
 		}
 	}
 }
