@@ -240,3 +240,16 @@ describe("ephemeral injection resilience", () => {
 		expect(hasHistoryDiverged(prevFp, nextFp)).toBe(false);
 	});
 });
+
+
+describe("1 MiB ACP frame ceiling protection", () => {
+	test("caps a single 2 MB soft-compaction user message safely below the 1 MiB JSON-RPC scanner limit while keeping tail instructions", () => {
+		const huge = "HEADER_ANCHOR\n" + "long transcript line\n".repeat(100_000) + "\n## Goal\nTAIL_INSTRUCTION";
+		const messages = [{ role: "user", content: huge, timestamp: 1 }] as unknown as Message[];
+		const blocks = buildPromptBlocks(messages, false);
+		const jsonBytes = Buffer.byteLength(JSON.stringify(blocks), "utf8");
+		expect(jsonBytes).toBeLessThan(900_000);
+		expect(String(blocks[0]?.text)).toContain("HEADER_ANCHOR");
+		expect(String(blocks[0]?.text)).toContain("TAIL_INSTRUCTION");
+	});
+});

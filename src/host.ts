@@ -321,7 +321,11 @@ function formatMessageText(msg: Message): string {
 }
 
 const MAX_HISTORY_ENTRY_CHARS = 6000;
-const MAX_HISTORY_BYTES = 512_000;
+const MAX_HISTORY_BYTES = 400_000;
+// Go's agy ACP stdio JSON-RPC line scanner has a hard 1 MiB (1,048,576-byte) frame ceiling.
+// Keep serialized text prompt blocks safely below 850 KB so large soft-compaction or handoff
+// transcripts never stall the scanner.
+const MAX_ACP_TEXT_JSON_BYTES = 850_000;
 const DEFAULT_STALL_TIMEOUT_MS = 120_000;
 
 function resolveStallTimeoutMs(): number {
@@ -485,7 +489,42 @@ export function buildPromptBlocks(
 		});
 	}
 
-	return blocks.length > 0 ? blocks : [{ type: "text", text: "" }];
+	if (blocks.length === 0) return [{ type: "text", text: "" }];
+
+	// Enforce the hard <1 MiB ACP JSON-RPC line limit across all text blocks (e.g. when OMP
+	// soft-compaction packs a 500K-token transcript into a single trailing user message).
+	const textOnlyBytes = () =>
+		blocks.reduce(
+			(sum, b) =>
+				sum + (b.type === "text" && typeof b.text === "string" ? Buffer.byteLength(JSON.stringify(b.text), "utf8") : 0),
+			0,
+		);
+
+	if (textOnlyBytes() > MAX_ACP_TEXT_JSON_BYTES) {
+		// Shrink largest text block(s), preserving head context + latest tail instructions.
+		while (textOnlyBytes() > MAX_ACP_TEXT_JSON_BYTES) {
+			let largestIdx = -1;
+			let largestLen = 0;
+			for (let i = 0; i < blocks.length; i++) {
+				const b = blocks[i];
+				if (b?.type === "text" && typeof b.text === "string" && b.text.length > largestLen) {
+					largestLen = b.text.length;
+					largestIdx = i;
+				}
+			}
+			if (largestIdx < 0 || largestLen <= 1024) break;
+			const raw = blocks[largestIdx]!.text as string;
+			const keepChars = Math.max(1024, Math.floor(raw.length * 0.65));
+			const headChars = Math.min(16_000, Math.floor(keepChars * 0.15));
+			const tailChars = Math.max(512, keepChars - headChars);
+			blocks[largestIdx] = {
+				type: "text",
+				text: `${raw.slice(0, headChars)}\n\n[... middle omitted to fit 1 MiB ACP JSON-RPC frame limit ...]\n\n${raw.slice(-tailChars)}`,
+			};
+		}
+	}
+
+	return blocks;
 }
 
 function resolveAgyModelValue(
