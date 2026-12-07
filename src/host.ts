@@ -287,11 +287,72 @@ export function hasHistoryDiverged(prev: readonly string[], next: readonly strin
 	return false;
 }
 
-function findLastUserIndex(messages: readonly Message[]): number {
-	for (let i = messages.length - 1; i >= 0; i--) {
-		if (messages[i]?.role === "user") return i;
+/**
+ * Return the start index of the trailing run of `user` messages,
+ * or `messages.length` when the conversation does not end with a `user` message
+ * (e.g. restarting mid-turn right after `toolResult`s).
+ */
+export function findTrailingUserStartIndex(messages: readonly Message[]): number {
+	let idx = messages.length;
+	while (idx > 0 && messages[idx - 1]?.role === "user") {
+		idx--;
 	}
-	return -1;
+	return idx;
+}
+
+export interface TrailingParkedStep {
+	results: Array<{ toolCallId: string; content: McpContent[]; isError: boolean }>;
+	trailingUserTexts: string[];
+}
+
+/**
+ * Extract trailing `toolResult` messages for resuming parked MCP calls, even when
+ * OMP appends steering / `async-result` / ephemeral reminder `user` messages
+ * immediately after the `toolResult`s.
+ */
+export function extractTrailingParkedStep(messages: readonly Message[]): TrailingParkedStep {
+	let i = messages.length - 1;
+	const trailingUserTexts: string[] = [];
+	while (i >= 0 && messages[i]?.role === "user") {
+		const text = formatMessageText(messages[i]!).trim();
+		if (text) trailingUserTexts.unshift(text);
+		i--;
+	}
+
+	const results: Array<{ toolCallId: string; content: McpContent[]; isError: boolean }> = [];
+	while (i >= 0 && messages[i]?.role === "toolResult") {
+		const msg = messages[i]!;
+		if (msg.role === "toolResult") {
+			results.push({
+				toolCallId: msg.toolCallId,
+				content: extractMcpContent(msg.content),
+				isError: Boolean(msg.isError),
+			});
+		}
+		i--;
+	}
+
+	return { results, trailingUserTexts };
+}
+
+function appendMessageContentBlocks(msg: Message, blocks: Array<Record<string, unknown>>): void {
+	if (typeof msg.content === "string") {
+		if (msg.content.length > 0) blocks.push({ type: "text", text: msg.content });
+		return;
+	}
+	if (!Array.isArray(msg.content)) return;
+	for (const block of msg.content) {
+		if (!isRecord(block)) continue;
+		if (block.type === "text" && typeof block.text === "string") {
+			blocks.push({ type: "text", text: block.text });
+		} else if (
+			block.type === "image" &&
+			typeof block.data === "string" &&
+			typeof block.mimeType === "string"
+		) {
+			blocks.push({ type: "image", data: block.data, mimeType: block.mimeType });
+		}
+	}
 }
 
 export function buildPromptBlocks(
@@ -300,11 +361,13 @@ export function buildPromptBlocks(
 	maxHistoryBytes = MAX_HISTORY_BYTES,
 ): Array<Record<string, unknown>> {
 	const blocks: Array<Record<string, unknown>> = [];
-	const lastUserIdx = findLastUserIndex(messages);
+	const trailingUserStart = findTrailingUserStartIndex(messages);
+	const hasTrailingUsers = trailingUserStart < messages.length;
+	const historyEnd = hasTrailingUsers ? trailingUserStart : messages.length;
 
-	if (includeHistory && lastUserIdx > 0) {
+	if (includeHistory && historyEnd > 0) {
 		const formatted: string[] = [];
-		for (let i = 0; i < lastUserIdx; i++) {
+		for (let i = 0; i < historyEnd; i++) {
 			const msg = messages[i];
 			if (!msg) continue;
 			const text = formatMessageText(msg).trim();
@@ -340,24 +403,18 @@ export function buildPromptBlocks(
 		}
 	}
 
-	const target = lastUserIdx >= 0 ? messages[lastUserIdx] : messages[messages.length - 1];
-	if (!target) return [{ type: "text", text: "" }];
-
-	if (typeof target.content === "string") {
-		blocks.push({ type: "text", text: target.content });
-	} else if (Array.isArray(target.content)) {
-		for (const block of target.content) {
-			if (!isRecord(block)) continue;
-			if (block.type === "text" && typeof block.text === "string") {
-				blocks.push({ type: "text", text: block.text });
-			} else if (
-				block.type === "image" &&
-				typeof block.data === "string" &&
-				typeof block.mimeType === "string"
-			) {
-				blocks.push({ type: "image", data: block.data, mimeType: block.mimeType });
-			}
+	if (hasTrailingUsers) {
+		for (let i = trailingUserStart; i < messages.length; i++) {
+			const msg = messages[i];
+			if (msg) appendMessageContentBlocks(msg, blocks);
 		}
+	} else if (messages.length > 0) {
+		// Mid-turn recovery where conversation ends on toolResult/assistant:
+		// never replay an old user message from earlier in the session.
+		blocks.push({
+			type: "text",
+			text: "Continue from the latest tool results and state in <prior_conversation> above. Do not repeat already-completed work or re-initialize completed todos.",
+		});
 	}
 
 	return blocks.length > 0 ? blocks : [{ type: "text", text: "" }];
@@ -522,8 +579,9 @@ export class AgyAcpHost {
 			this.#hadTools = tools.length > 0;
 			const nextToolsKey = toolsSignature(tools);
 
-			const lastUserIdx = findLastUserIndex(context.messages);
-			const priorMessages = lastUserIdx > 0 ? context.messages.slice(0, lastUserIdx) : [];
+			const trailingUserStart = findTrailingUserStartIndex(context.messages);
+			const priorMessages =
+				trailingUserStart > 0 ? context.messages.slice(0, trailingUserStart) : [];
 			const priorFingerprints = computeHistoryFingerprints(priorMessages);
 			const historyDiverged = hasHistoryDiverged(this.#syncedHistory, priorFingerprints);
 
@@ -601,28 +659,35 @@ export class AgyAcpHost {
 	#tryResumeParkedCalls(messages: readonly Message[], writer: StepWriter): boolean {
 		if (this.#parkedCalls.size === 0 || !this.#activePrompt) return false;
 
-		// Collect trailing toolResult messages from this OMP step
-		const trailingResults: Array<{ toolCallId: string; content: McpContent[]; isError: boolean }> = [];
-		for (let i = messages.length - 1; i >= 0; i--) {
-			const msg = messages[i];
-			if (!msg || msg.role !== "toolResult") break;
-			trailingResults.push({
-				toolCallId: msg.toolCallId,
-				content: extractMcpContent(msg.content),
-				isError: Boolean(msg.isError),
-			});
-		}
+		const { results: trailingResults, trailingUserTexts } = extractTrailingParkedStep(messages);
+		if (trailingResults.length === 0) return false;
 
-		let matchedAny = false;
+		const matched: Array<{
+			parked: ParkedToolCall;
+			content: McpContent[];
+			isError: boolean;
+		}> = [];
 		for (const res of trailingResults) {
 			const parked = this.#parkedCalls.get(res.toolCallId);
 			if (!parked) continue;
 			this.#parkedCalls.delete(res.toolCallId);
-			parked.resolve({ content: res.content, isError: res.isError });
-			matchedAny = true;
+			matched.push({ parked, content: [...res.content], isError: res.isError });
 		}
-		if (!matchedAny) return false;
+		if (matched.length === 0) return false;
 
+		// Forward any steering / async-result / ephemeral user updates injected right after
+		// the toolResult(s) without tearing down or replaying the live agy ACP session.
+		if (trailingUserTexts.length > 0) {
+			const target = matched[0]!;
+			target.content.push({
+				type: "text",
+				text: `\n\n<runtime_update>\n${trailingUserTexts.join("\n\n")}\n</runtime_update>`,
+			});
+		}
+
+		for (const item of matched) {
+			item.parked.resolve({ content: item.content, isError: item.isError });
+		}
 		this.#activeWriter = writer;
 
 		// If agy already queued another concurrent tool call, emit it right away

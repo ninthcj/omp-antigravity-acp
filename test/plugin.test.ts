@@ -5,7 +5,7 @@ import path from "node:path";
 import { AgyAccountTracker, readAgyAccountFingerprint } from "../src/account-switch.ts";
 import { parseAgyModelsOutput } from "../src/models.ts";
 import type { Message } from "@oh-my-pi/pi-ai";
-import { buildPromptBlocks, computeHistoryFingerprints, hasHistoryDiverged, sanitizeSystemPrompt } from "../src/host.ts";
+import { buildPromptBlocks, computeHistoryFingerprints, extractTrailingParkedStep, hasHistoryDiverged, sanitizeSystemPrompt } from "../src/host.ts";
 
 function fakeJwt(payload: Record<string, unknown>): string {
 	const header = Buffer.from(JSON.stringify({ alg: "RS256" })).toString("base64url");
@@ -134,5 +134,47 @@ describe("sanitizeSystemPrompt", () => {
 	test("strips default OMP/Pi identity sentences while preserving user instructions", () => {
 		const input = "You are omp's trusted coding assistant. Follow AGENTS.md strictly.";
 		expect(sanitizeSystemPrompt(input)).toBe("Follow AGENTS.md strictly.");
+	});
+});
+
+
+describe("mid-turn parked resumption & replay safety", () => {
+	test("extractTrailingParkedStep preserves toolResult when followed by async-result/steering user messages", () => {
+		const messages = [
+			{ role: "user", content: "implement feature", timestamp: 1 },
+			{ role: "assistant", content: [{ type: "toolCall", id: "tc_1", name: "vibe_wait", arguments: {} }], timestamp: 2 },
+			{ role: "toolResult", toolCallId: "tc_1", toolName: "vibe_wait", content: [{ type: "text", text: "done" }], isError: false, timestamp: 3 },
+			{ role: "user", content: "<system-notice>Background job finished</system-notice>", timestamp: 4 },
+		] as unknown as Message[];
+
+		const step = extractTrailingParkedStep(messages);
+		expect(step.results.map(r => r.toolCallId)).toEqual(["tc_1"]);
+		expect(step.trailingUserTexts).toEqual(["<system-notice>Background job finished</system-notice>"]);
+	});
+
+	test("buildPromptBlocks never drops post-user tool progress or replays stale user prompt on mid-turn restart", () => {
+		const messages = [
+			{ role: "user", content: "Original 20-minute-old request", timestamp: 1 },
+			{ role: "assistant", content: [{ type: "toolCall", id: "tc_1", name: "todo", arguments: { op: "done" } }], timestamp: 2 },
+			{ role: "toolResult", toolCallId: "tc_1", toolName: "todo", content: [{ type: "text", text: "Remaining items (2)" }], isError: false, timestamp: 3 },
+		] as unknown as Message[];
+
+		const blocks = buildPromptBlocks(messages, true);
+		const joined = blocks.map(b => String(b.text ?? "")).join("\n");
+		expect(joined).toContain("Remaining items (2)");
+		expect(blocks[blocks.length - 1]?.text).toContain("Continue from the latest tool results");
+		expect(blocks[blocks.length - 1]?.text).not.toContain("Original 20-minute-old request");
+	});
+
+	test("buildPromptBlocks forwards all consecutive trailing user messages on warm turns", () => {
+		const messages = [
+			{ role: "user", content: "initial", timestamp: 1 },
+			{ role: "assistant", content: [{ type: "text", text: "working" }], timestamp: 2 },
+			{ role: "user", content: "async-result-1", timestamp: 3 },
+			{ role: "user", content: "async-result-2", timestamp: 4 },
+		] as unknown as Message[];
+
+		const blocks = buildPromptBlocks(messages, false);
+		expect(blocks.map(b => b.text)).toEqual(["async-result-1", "async-result-2"]);
 	});
 });
