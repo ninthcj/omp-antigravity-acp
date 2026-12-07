@@ -16,11 +16,27 @@ export interface ParsedAgyModelEntry {
 	effort?: EffortLevel;
 }
 
+export interface ModelMetadataReference {
+	contextWindow?: number;
+	maxContextWindow?: number;
+	maxTokens?: number;
+	cost?: { input: number; output: number; cacheRead: number; cacheWrite: number };
+	input?: ("text" | "image")[];
+	reasoning?: boolean;
+	thinking?: ProviderModelConfig["thinking"];
+	snapcompactShape?: ProviderModelConfig["snapcompactShape"];
+}
+
+export type ModelMetadataLookup = (modelId: string) => ModelMetadataReference | undefined;
+
 export function resolveAgyBinary(): string {
 	return process.env.PI_AGY_PATH?.trim() || "agy";
 }
 
-export function parseAgyModelsOutput(stdout: string): ProviderModelConfig[] {
+export function parseAgyModelsOutput(
+	stdout: string,
+	lookupMetadata?: ModelMetadataLookup,
+): ProviderModelConfig[] {
 	const entries: ParsedAgyModelEntry[] = [];
 	for (const rawLine of stdout.split(/\r?\n/)) {
 		const line = rawLine.trim();
@@ -71,30 +87,32 @@ export function parseAgyModelsOutput(stdout: string): ProviderModelConfig[] {
 	for (const [baseId, info] of grouped) {
 		const sortedEfforts = EFFORT_ORDER.filter(level => info.efforts.has(level));
 		const hasEffort = sortedEfforts.length > 0;
+		const ref = lookupMetadata?.(baseId);
 		const isClaude = baseId.toLowerCase().includes("claude");
-		const contextWindow = isClaude ? 200_000 : 1_000_000;
-		const maxTokens = 65_536;
+		const contextWindow = ref?.contextWindow ?? (isClaude ? 200_000 : 1_000_000);
+		const maxTokens = ref?.maxTokens ?? 65_536;
+		const thinking = hasEffort
+			? ({
+					mode: "effort",
+					minLevel: sortedEfforts[0],
+					maxLevel: sortedEfforts[sortedEfforts.length - 1],
+					defaultLevel: sortedEfforts.includes("medium")
+						? "medium"
+						: sortedEfforts[sortedEfforts.length - 1],
+					efforts: [...sortedEfforts],
+				} as ProviderModelConfig["thinking"])
+			: ref?.thinking;
 
 		models.push({
 			id: baseId,
 			name: info.name,
 			api: API_ID as ProviderModelConfig["api"],
-			reasoning: hasEffort || baseId.includes("orchestrator"),
-			...(hasEffort
-				? {
-						thinking: {
-							mode: "effort",
-							minLevel: sortedEfforts[0],
-							maxLevel: sortedEfforts[sortedEfforts.length - 1],
-							defaultLevel: sortedEfforts.includes("medium")
-								? "medium"
-								: sortedEfforts[sortedEfforts.length - 1],
-							efforts: [...sortedEfforts],
-						} as ProviderModelConfig["thinking"],
-					}
-				: {}),
-			input: ["text", "image"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			reasoning: ref?.reasoning ?? (hasEffort || baseId.includes("orchestrator")),
+			...(thinking ? { thinking } : {}),
+			...(ref?.snapcompactShape ? { snapcompactShape: ref.snapcompactShape } : {}),
+			...(ref?.maxContextWindow ? { maxContextWindow: ref.maxContextWindow } : {}),
+			input: ref?.input ?? ["text", "image"],
+			cost: ref?.cost ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 			contextWindow,
 			maxTokens,
 		});
@@ -103,7 +121,7 @@ export function parseAgyModelsOutput(stdout: string): ProviderModelConfig[] {
 	return models;
 }
 
-export async function discoverAgyModels(binary = resolveAgyBinary()): Promise<ProviderModelConfig[]> {
+export async function discoverAgyModels(binary = resolveAgyBinary(), lookupMetadata?: ModelMetadataLookup): Promise<ProviderModelConfig[]> {
 	const proc = Bun.spawn([binary, "models"], {
 		stdout: "pipe",
 		stderr: "pipe",
@@ -119,7 +137,7 @@ export async function discoverAgyModels(binary = resolveAgyBinary()): Promise<Pr
 	try {
 		const [stdout, exitCode] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
 		if (exitCode !== 0) return [];
-		return parseAgyModelsOutput(stdout);
+		return parseAgyModelsOutput(stdout, lookupMetadata);
 	} finally {
 		clearTimeout(timer);
 	}

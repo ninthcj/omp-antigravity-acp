@@ -1,5 +1,6 @@
 import {
 	AssistantMessageEventStream,
+	getBundledModel,
 	type Api,
 	type Context,
 	type Model,
@@ -8,8 +9,44 @@ import {
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import { watchAgyAccountChanges } from "./src/account-switch.ts";
 import { AgyAcpHost } from "./src/host.ts";
-import { API_ID, discoverAgyModels, FALLBACK_MODELS, PROVIDER_ID } from "./src/models.ts";
+import {
+	API_ID,
+	discoverAgyModels,
+	FALLBACK_MODELS,
+	type ModelMetadataReference,
+	PROVIDER_ID,
+} from "./src/models.ts";
 
+const BUNDLED_CATALOG_PROVIDERS = [
+	"antigravity-cli",
+	"google-antigravity",
+	"google",
+	"anthropic",
+	"openrouter",
+] as const;
+
+function lookupOmpBundledMetadata(modelId: string): ModelMetadataReference | undefined {
+	for (const provider of BUNDLED_CATALOG_PROVIDERS) {
+		try {
+			const match = getBundledModel(provider as never, modelId as never);
+			if (match) {
+				return {
+					contextWindow: match.contextWindow,
+					maxContextWindow: match.maxContextWindow,
+					maxTokens: match.maxTokens,
+					cost: match.cost,
+					input: match.input,
+					reasoning: match.reasoning,
+					thinking: match.thinking,
+					snapcompactShape: match.snapcompactShape,
+				};
+			}
+		} catch {
+			// Provider may be retired or absent in newer OMP builds; continue cleanly.
+		}
+	}
+	return undefined;
+}
 export default function (pi: ExtensionAPI) {
 	const hosts = new Map<string, AgyAcpHost>();
 
@@ -34,7 +71,7 @@ export default function (pi: ExtensionAPI) {
 		api: API_ID as Api,
 		models: FALLBACK_MODELS,
 		fetchDynamicModels: async () => {
-			const discovered = await discoverAgyModels();
+			const discovered = await discoverAgyModels(undefined, lookupOmpBundledMetadata);
 			return discovered.length > 0 ? discovered : FALLBACK_MODELS;
 		},
 		streamSimple: (model: Model<Api>, context: Context, options?: SimpleStreamOptions) => {
