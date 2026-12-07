@@ -91,17 +91,19 @@ export function parseAgyModelsOutput(
 		const isClaude = baseId.toLowerCase().includes("claude");
 		const contextWindow = ref?.contextWindow ?? (isClaude ? 200_000 : 1_000_000);
 		const maxTokens = ref?.maxTokens ?? 65_536;
-		const thinking = hasEffort
-			? ({
-					mode: "effort",
-					minLevel: sortedEfforts[0],
-					maxLevel: sortedEfforts[sortedEfforts.length - 1],
-					defaultLevel: sortedEfforts.includes("medium")
-						? "medium"
-						: sortedEfforts[sortedEfforts.length - 1],
-					efforts: [...sortedEfforts],
-				} as ProviderModelConfig["thinking"])
-			: ref?.thinking;
+		const thinking =
+			ref?.thinking ??
+			(hasEffort
+				? ({
+						mode: "effort",
+						minLevel: sortedEfforts[0],
+						maxLevel: sortedEfforts[sortedEfforts.length - 1],
+						defaultLevel: sortedEfforts.includes("medium")
+							? "medium"
+							: sortedEfforts[sortedEfforts.length - 1],
+						efforts: [...sortedEfforts],
+					} as ProviderModelConfig["thinking"])
+				: undefined);
 
 		models.push({
 			id: baseId,
