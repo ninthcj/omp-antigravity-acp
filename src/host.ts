@@ -321,7 +321,7 @@ function formatMessageText(msg: Message): string {
 }
 
 const MAX_HISTORY_ENTRY_CHARS = 6000;
-const MAX_HISTORY_BYTES = 110_000;
+const MAX_HISTORY_BYTES = 512_000;
 const DEFAULT_STALL_TIMEOUT_MS = 120_000;
 
 function resolveStallTimeoutMs(): number {
@@ -847,7 +847,13 @@ export class AgyAcpHost {
 				stdin: "pipe",
 				stdout: "pipe",
 				stderr: "ignore",
-				env: { ...process.env, AGY_CLI_DISABLE_AUTO_UPDATE: "1" },
+				env: {
+					...process.env,
+					AGY_CLI_DISABLE_AUTO_UPDATE: "1",
+					// Defer agy's internal ~100K checkpoint compaction so OMP owns context compaction
+					// and status-line context_pct stays aligned with OMP's stored context.
+					AGY_CLI_AUTO_COMPACT_OVERRIDE: process.env.AGY_CLI_AUTO_COMPACT_OVERRIDE ?? "95%",
+				},
 			},
 		);
 
