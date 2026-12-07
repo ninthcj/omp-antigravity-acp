@@ -4,6 +4,8 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { AgyAccountTracker, readAgyAccountFingerprint } from "../src/account-switch.ts";
 import { parseAgyModelsOutput } from "../src/models.ts";
+import type { Message } from "@oh-my-pi/pi-ai";
+import { buildPromptBlocks, computeHistoryFingerprints, hasHistoryDiverged } from "../src/host.ts";
 
 function fakeJwt(payload: Record<string, unknown>): string {
 	const header = Buffer.from(JSON.stringify({ alg: "RS256" })).toString("base64url");
@@ -83,5 +85,46 @@ describe("AgyAccountTracker", () => {
 		} finally {
 			await rm(dir, { recursive: true, force: true });
 		}
+	});
+});
+
+
+describe("host history sync & stdin budget", () => {
+	const userMsg = (text: string): Message =>
+		({ role: "user", content: text, timestamp: Date.now() }) as unknown as Message;
+	const assistantMsg = (text: string): Message =>
+		({ role: "assistant", content: [{ type: "text", text }], timestamp: Date.now() }) as unknown as Message;
+
+	test("detects compaction/rewind/fork divergence without false positives on normal append", () => {
+		const turn1 = [userMsg("hello"), assistantMsg("hi")];
+		const fp1 = computeHistoryFingerprints(turn1);
+
+		// Normal multi-turn append — should NOT diverge
+		const turn2 = [...turn1, userMsg("next"), assistantMsg("ok")];
+		expect(hasHistoryDiverged(fp1, computeHistoryFingerprints(turn2))).toBe(false);
+
+		// Rewind (shorter history) — MUST diverge
+		expect(hasHistoryDiverged(fp1, computeHistoryFingerprints([userMsg("hello")]))).toBe(true);
+
+		// Compaction (summary replaced earlier messages) — MUST diverge
+		const compacted = [userMsg("<summary>compacted</summary>"), assistantMsg("ack")];
+		expect(hasHistoryDiverged(fp1, computeHistoryFingerprints(compacted))).toBe(true);
+	});
+
+	test("bounds <prior_conversation> below ACP stdin byte limit while keeping latest turns", () => {
+		const messages: Message[] = [
+			userMsg("old-1 " + "a".repeat(5000)),
+			assistantMsg("old-2 " + "b".repeat(5000)),
+			userMsg("recent-1 " + "c".repeat(1000)),
+			assistantMsg("recent-2 " + "d".repeat(1000)),
+			userMsg("current prompt"),
+		];
+		const blocks = buildPromptBlocks(messages, true, 4000);
+		expect(blocks.length).toBe(2);
+		const historyText = String(blocks[0]?.text ?? "");
+		expect(Buffer.byteLength(historyText, "utf8")).toBeLessThanOrEqual(4200);
+		expect(historyText).toContain("[Earlier messages omitted to fit ACP stdin limit]");
+		expect(historyText).toContain("recent-2");
+		expect(String(blocks[1]?.text ?? "")).toBe("current prompt");
 	});
 });

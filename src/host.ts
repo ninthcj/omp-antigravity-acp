@@ -244,30 +244,84 @@ function formatMessageText(msg: Message): string {
 	return parts.join("\n");
 }
 
-function buildPromptBlocks(messages: readonly Message[], includeHistory: boolean): Array<Record<string, unknown>> {
-	const blocks: Array<Record<string, unknown>> = [];
-	let lastUserIdx = -1;
-	for (let i = messages.length - 1; i >= 0; i--) {
-		if (messages[i]?.role === "user") {
-			lastUserIdx = i;
-			break;
-		}
+const MAX_HISTORY_ENTRY_CHARS = 6000;
+const MAX_HISTORY_BYTES = 110_000;
+const DEFAULT_STALL_TIMEOUT_MS = 120_000;
+
+function resolveStallTimeoutMs(): number {
+	const raw = process.env.OMP_AGY_STALL_TIMEOUT_MS?.trim();
+	if (!raw) return DEFAULT_STALL_TIMEOUT_MS;
+	const parsed = Number.parseInt(raw, 10);
+	return Number.isFinite(parsed) ? parsed : DEFAULT_STALL_TIMEOUT_MS;
+}
+
+export function computeHistoryFingerprints(messages: readonly Message[]): string[] {
+	return messages.map(msg => {
+		const text = formatMessageText(msg);
+		const head = text.slice(0, 64);
+		const tail = text.length > 64 ? text.slice(-64) : "";
+		return `${msg.role}:${text.length}:${head}|${tail}`;
+	});
+}
+
+export function hasHistoryDiverged(prev: readonly string[], next: readonly string[]): boolean {
+	if (prev.length === 0) return false;
+	if (next.length < prev.length) return true;
+	for (let i = 0; i < prev.length; i++) {
+		if (prev[i] !== next[i]) return true;
 	}
+	return false;
+}
+
+function findLastUserIndex(messages: readonly Message[]): number {
+	for (let i = messages.length - 1; i >= 0; i--) {
+		if (messages[i]?.role === "user") return i;
+	}
+	return -1;
+}
+
+export function buildPromptBlocks(
+	messages: readonly Message[],
+	includeHistory: boolean,
+	maxHistoryBytes = MAX_HISTORY_BYTES,
+): Array<Record<string, unknown>> {
+	const blocks: Array<Record<string, unknown>> = [];
+	const lastUserIdx = findLastUserIndex(messages);
 
 	if (includeHistory && lastUserIdx > 0) {
-		const historyLines: string[] = [];
+		const formatted: string[] = [];
 		for (let i = 0; i < lastUserIdx; i++) {
 			const msg = messages[i];
 			if (!msg) continue;
 			const text = formatMessageText(msg).trim();
 			if (!text) continue;
 			const label = msg.role === "toolResult" ? `tool_result(${msg.toolName})` : msg.role;
-			historyLines.push(`[${label}]\n${text.slice(0, 6000)}`);
+			formatted.push(`[${label}]\n${text.slice(0, MAX_HISTORY_ENTRY_CHARS)}`);
 		}
-		if (historyLines.length > 0) {
+
+		if (formatted.length > 0) {
+			const selected: string[] = [];
+			let usedBytes = 0;
+			let omitted = false;
+			for (let i = formatted.length - 1; i >= 0; i--) {
+				const entry = formatted[i]!;
+				const entryBytes = Buffer.byteLength(entry, "utf8") + 2;
+				if (usedBytes + entryBytes > maxHistoryBytes) {
+					if (selected.length === 0) {
+						// Always include at least a truncated slice of the most recent history entry
+						const budget = Math.max(256, maxHistoryBytes - 64);
+						selected.unshift(entry.slice(0, budget));
+					}
+					omitted = true;
+					break;
+				}
+				selected.unshift(entry);
+				usedBytes += entryBytes;
+			}
+			const prefix = omitted ? "[Earlier messages omitted to fit ACP stdin limit]\n\n" : "";
 			blocks.push({
 				type: "text",
-				text: `<prior_conversation>\n${historyLines.join("\n\n")}\n</prior_conversation>\n\n`,
+				text: `<prior_conversation>\n${prefix}${selected.join("\n\n")}\n</prior_conversation>\n\n`,
 			});
 		}
 	}
@@ -340,6 +394,8 @@ export class AgyAcpHost {
 	#parkedCalls = new Map<string, ParkedToolCall>();
 	#queuedCalls: ParkedToolCall[] = [];
 	#stepDoneResolver: (() => void) | undefined;
+	#syncedHistory: string[] = [];
+	#stallTimer: ReturnType<typeof setTimeout> | undefined;
 
 	async checkAccountSwitch(): Promise<boolean> {
 		const switched = await this.#accountTracker.detectSwitch();
@@ -350,6 +406,8 @@ export class AgyAcpHost {
 	}
 
 	close(): void {
+		this.#clearStallWatchdog();
+		this.#syncedHistory = [];
 		const err = new Error("Antigravity ACP session reset");
 		for (const parked of this.#parkedCalls.values()) parked.reject(err);
 		this.#parkedCalls.clear();
@@ -389,6 +447,7 @@ export class AgyAcpHost {
 				this.#client.cancel(this.#sessionId);
 			}
 			writer.fail("Request aborted", true);
+			this.#clearStallWatchdog();
 			this.#releaseStepWaiter();
 		};
 		signal?.addEventListener("abort", onAbort, { once: true });
@@ -397,6 +456,7 @@ export class AgyAcpHost {
 			// Check if OMP is returning toolResult(s) for our parked MCP call(s)
 			const resumed = this.#tryResumeParkedCalls(context.messages, writer);
 			if (resumed) {
+				this.#armStallWatchdog();
 				await this.#waitForStepCompletion(writer);
 				return;
 			}
@@ -411,13 +471,19 @@ export class AgyAcpHost {
 			const tools = normalizeTools(context);
 			const nextToolsKey = toolsSignature(tools);
 
+			const lastUserIdx = findLastUserIndex(context.messages);
+			const priorMessages = lastUserIdx > 0 ? context.messages.slice(0, lastUserIdx) : [];
+			const priorFingerprints = computeHistoryFingerprints(priorMessages);
+			const historyDiverged = hasHistoryDiverged(this.#syncedHistory, priorFingerprints);
+
 			const needsRestart =
 				!this.#client ||
 				this.#client.closed ||
 				!this.#sessionId ||
 				this.#cwd !== cwd ||
 				this.#toolsKey !== nextToolsKey ||
-				this.#systemPrompt !== systemPrompt;
+				this.#systemPrompt !== systemPrompt ||
+				historyDiverged;
 
 			if (needsRestart) {
 				await this.#start(cwd, systemPrompt, tools, nextToolsKey);
@@ -426,13 +492,16 @@ export class AgyAcpHost {
 			await this.#configureModel(model, options?.reasoning);
 
 			this.#activeWriter = writer;
+			this.#syncedHistory = computeHistoryFingerprints(context.messages);
 			const promptBlocks = buildPromptBlocks(context.messages, needsRestart);
 			const sessionId = this.#sessionId!;
 			const client = this.#client!;
 
+			this.#armStallWatchdog();
 			const promptPromise = client
 				.prompt({ sessionId, prompt: promptBlocks })
 				.then(res => {
+					this.#clearStallWatchdog();
 					this.#activePrompt = undefined;
 					if (this.#activeWriter && !this.#activeWriter.done) {
 						this.#activeWriter.applyUsage(res.usage);
@@ -443,6 +512,7 @@ export class AgyAcpHost {
 					return res;
 				})
 				.catch(error => {
+					this.#clearStallWatchdog();
 					this.#activePrompt = undefined;
 					const msg = error instanceof Error ? error.message : String(error);
 					if (this.#activeWriter && !this.#activeWriter.done) {
@@ -607,6 +677,7 @@ export class AgyAcpHost {
 	#handleSessionUpdate(update: Record<string, unknown>): void {
 		const writer = this.#activeWriter;
 		if (!writer || writer.done) return;
+		this.#armStallWatchdog();
 		const kind = typeof update.sessionUpdate === "string" ? update.sessionUpdate : "";
 		if (kind === "agent_message_chunk" || kind === "agent_thought_chunk") {
 			const content = isRecord(update.content) ? update.content : undefined;
@@ -627,6 +698,8 @@ export class AgyAcpHost {
 		return new Promise<McpToolOutput>((resolve, reject) => {
 			const call: ParkedToolCall = { id, name, arguments: args, resolve, reject };
 			const writer = this.#activeWriter;
+			// Pause stall watchdog while waiting for OMP to execute the local tool
+			this.#clearStallWatchdog();
 			if (writer && !writer.done) {
 				this.#parkedCalls.set(id, call);
 				writer.toolCall({
@@ -641,5 +714,30 @@ export class AgyAcpHost {
 				this.#queuedCalls.push(call);
 			}
 		});
+	}
+
+	#armStallWatchdog(): void {
+		this.#clearStallWatchdog();
+		const timeoutMs = resolveStallTimeoutMs();
+		if (timeoutMs <= 0) return;
+		this.#stallTimer = setTimeout(() => {
+			this.#stallTimer = undefined;
+			if (!this.#activeWriter || this.#activeWriter.done) return;
+			if (this.#parkedCalls.size > 0) return;
+			if (this.#sessionId && this.#client) {
+				this.#client.cancel(this.#sessionId);
+			}
+			this.#activeWriter.fail(
+				`Antigravity ACP stream stalled after ${Math.round(timeoutMs / 1000)}s (connection reset)`,
+			);
+			this.close();
+		}, timeoutMs);
+	}
+
+	#clearStallWatchdog(): void {
+		if (this.#stallTimer) {
+			clearTimeout(this.#stallTimer);
+			this.#stallTimer = undefined;
+		}
 	}
 }
