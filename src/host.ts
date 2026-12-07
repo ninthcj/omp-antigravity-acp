@@ -449,7 +449,7 @@ export class AgyAcpHost {
 						this.#activeWriter.fail(msg, signal?.aborted ?? false);
 					}
 					// Reset warm session on quota/auth/transport failure so next turn starts fresh
-					if (/quota|429|auth|token|unauthorized|closed|exited/i.test(msg)) {
+					if (/quota|429|resource_exhausted|rate.?limit|auth|token|unauthorized|closed|exited/i.test(msg)) {
 						this.close();
 					}
 					this.#releaseStepWaiter();
