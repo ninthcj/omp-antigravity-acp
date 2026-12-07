@@ -254,6 +254,18 @@ export function sanitizeSystemPrompt(text: string): string {
 	return text.replace(IDENTITY_PREFIX_RE, "");
 }
 
+const DYNAMIC_MEMORIES_BLOCK_RE = /<memories>[\s\S]*?<\/memories>/gi;
+const EPHEMERAL_USER_PREFIX_RE =
+	/^\s*<(?:memories|system-reminder|date-cwd-reminder|system-notice|system-interrupt|current-date|environment-context)\b/i;
+
+function stableSystemPromptKey(text: string): string {
+	return text.replace(DYNAMIC_MEMORIES_BLOCK_RE, "").trim();
+}
+
+function isEphemeralInjectedMessage(msg: Message, text: string): boolean {
+	return msg.role === "user" && EPHEMERAL_USER_PREFIX_RE.test(text);
+}
+
 function normalizeSystemPrompt(sp: unknown): string {
 	const raw =
 		typeof sp === "string"
@@ -320,12 +332,18 @@ function resolveStallTimeoutMs(): number {
 }
 
 export function computeHistoryFingerprints(messages: readonly Message[]): string[] {
-	return messages.map(msg => {
+	const out: string[] = [];
+	for (const msg of messages) {
 		const text = formatMessageText(msg);
+		// Skip transient OMP injections (mnemopi <memories>, reminders, system notices)
+		// that are added/replaced/removed per turn, so they never falsely trigger
+		// historyDiverged and cold-restart a warm agy ACP session.
+		if (isEphemeralInjectedMessage(msg, text)) continue;
 		const head = text.slice(0, 64);
 		const tail = text.length > 64 ? text.slice(-64) : "";
-		return `${msg.role}:${text.length}:${head}|${tail}`;
-	});
+		out.push(`${msg.role}:${text.length}:${head}|${tail}`);
+	}
+	return out;
 }
 
 export function hasHistoryDiverged(prev: readonly string[], next: readonly string[]): boolean {
@@ -661,7 +679,7 @@ export class AgyAcpHost {
 				!this.#sessionId ||
 				this.#cwd !== cwd ||
 				this.#toolsKey !== nextToolsKey ||
-				this.#systemPrompt !== systemPrompt ||
+				stableSystemPromptKey(this.#systemPrompt ?? "") !== stableSystemPromptKey(systemPrompt) ||
 				historyDiverged;
 
 			if (needsRestart) {

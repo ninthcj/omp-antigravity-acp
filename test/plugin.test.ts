@@ -222,3 +222,21 @@ describe("applyAcpUsageToOutput", () => {
 		expect(usage.cost.total).toBe(0.044);
 	});
 });
+
+
+describe("ephemeral injection resilience", () => {
+	test("dropping or replacing transient <memories>/reminder user messages does not trigger false historyDiverged", () => {
+		const turn1 = [
+			{ role: "user", content: "first question", timestamp: 1 },
+			{ role: "user", content: "<memories>recalled fact A</memories>", timestamp: 2 },
+		] as unknown as Message[];
+		const turn2Prior = [
+			{ role: "user", content: "first question", timestamp: 1 },
+			{ role: "assistant", content: [{ type: "text", text: "first answer" }], timestamp: 3 },
+		] as unknown as Message[];
+
+		const prevFp = computeHistoryFingerprints(turn1);
+		const nextFp = computeHistoryFingerprints(turn2Prior);
+		expect(hasHistoryDiverged(prevFp, nextFp)).toBe(false);
+	});
+});
