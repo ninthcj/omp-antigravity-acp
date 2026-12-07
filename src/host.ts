@@ -396,18 +396,35 @@ export class AgyAcpHost {
 	#stepDoneResolver: (() => void) | undefined;
 	#syncedHistory: string[] = [];
 	#stallTimer: ReturnType<typeof setTimeout> | undefined;
+	#pendingAccountSwitch = false;
+
+	#isBusy(): boolean {
+		return Boolean(
+			this.#activePrompt ||
+				(this.#activeWriter && !this.#activeWriter.done) ||
+				this.#parkedCalls.size > 0 ||
+				this.#queuedCalls.length > 0,
+		);
+	}
 
 	async checkAccountSwitch(): Promise<boolean> {
 		const switched = await this.#accountTracker.detectSwitch();
 		if (!switched) return false;
 		this.#accountTracker.acknowledge(switched.nextId);
-		this.close();
+		if (this.#isBusy()) {
+			// Let the in-flight turn finish using the previous account's remaining quota,
+			// then close the warm agy process immediately once the turn completes.
+			this.#pendingAccountSwitch = true;
+		} else {
+			this.close();
+		}
 		return true;
 	}
 
 	close(): void {
 		this.#clearStallWatchdog();
 		this.#syncedHistory = [];
+		this.#pendingAccountSwitch = false;
 		const err = new Error("Antigravity ACP session reset");
 		for (const parked of this.#parkedCalls.values()) parked.reject(err);
 		this.#parkedCalls.clear();
@@ -462,7 +479,7 @@ export class AgyAcpHost {
 			}
 
 			// Starting a fresh user turn — if an old parked turn exists, reset cleanly
-			if (this.#parkedCalls.size > 0 || this.#activePrompt) {
+			if (this.#parkedCalls.size > 0 || this.#activePrompt || this.#pendingAccountSwitch) {
 				this.close();
 			}
 
@@ -508,7 +525,11 @@ export class AgyAcpHost {
 						const reason = res.stopReason === "max_tokens" ? "length" : "stop";
 						this.#activeWriter.finish(reason);
 					}
+					this.#activeWriter = undefined;
 					this.#releaseStepWaiter();
+					if (this.#pendingAccountSwitch && !this.#isBusy()) {
+						this.close();
+					}
 					return res;
 				})
 				.catch(error => {
