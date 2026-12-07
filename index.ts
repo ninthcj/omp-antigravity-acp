@@ -122,12 +122,26 @@ export default function (pi: ExtensionAPI) {
 		},
 	});
 
-	pi.on("auto_retry_start", (_event: unknown, ctx?: { model?: { provider?: string } }) => {
-		if (ctx?.model && ctx.model.provider !== PROVIDER_ID) return;
-		for (const host of hosts.values()) {
-			host.close();
-		}
-	});
+	pi.on(
+		"auto_retry_start",
+		(
+			event: { sessionId?: string } | undefined,
+			ctx?: { model?: { provider?: string }; sessionManager?: { getSessionId?: () => string | undefined } },
+		) => {
+			if (ctx?.model && ctx.model.provider !== PROVIDER_ID) return;
+			const targetSessionId = event?.sessionId ?? ctx?.sessionManager?.getSessionId?.();
+			if (targetSessionId) {
+				hosts.get(targetSessionId)?.close();
+				return;
+			}
+			// Without an exact sessionId, never kill unrelated busy sessions/subagents.
+			for (const host of hosts.values()) {
+				if (!host.isBusy) {
+					host.close();
+				}
+			}
+		},
+	);
 
 	pi.on("auto_compaction_end", (_event: unknown, ctx?: { model?: { provider?: string } }) => {
 		if (ctx?.model && ctx.model.provider !== PROVIDER_ID) return;
