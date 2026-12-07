@@ -37,15 +37,69 @@ interface ParkedToolCall {
 	reject: (error: Error) => void;
 }
 
+export function applyAcpUsageToOutput(
+	target: AssistantMessage["usage"] & { contextTokens?: number; reasoningTokens?: number },
+	usage: AcpPromptResponse["usage"] | Record<string, unknown> | undefined,
+	modelCost?: Model<Api>["cost"],
+): void {
+	if (!usage || typeof usage !== "object") return;
+	const u = usage as Record<string, unknown>;
+	const num = (...keys: string[]): number | undefined => {
+		for (const k of keys) {
+			const v = u[k];
+			if (typeof v === "number" && Number.isFinite(v)) return v;
+		}
+		return undefined;
+	};
+
+	const used = num("used", "contextTokens");
+	if (used !== undefined && used > 0) {
+		target.contextTokens = used;
+	}
+
+	const input = num("inputTokens", "input_tokens");
+	const output = num("outputTokens", "output_tokens");
+	const cacheRead = num("cachedReadTokens", "cacheReadTokens", "cache_read_tokens");
+	const cacheWrite = num("cachedWriteTokens", "cacheWriteTokens", "cache_write_tokens");
+	const thought = num("thoughtTokens", "reasoningTokens", "thought_tokens");
+
+	if (input !== undefined) target.input = input;
+	if (output !== undefined) target.output = output;
+	if (cacheRead !== undefined) target.cacheRead = cacheRead;
+	if (cacheWrite !== undefined) target.cacheWrite = cacheWrite;
+	if (thought !== undefined) target.reasoningTokens = thought;
+
+	target.totalTokens = target.input + target.output + target.cacheRead + target.cacheWrite;
+	if (target.contextTokens === undefined && target.input + target.cacheRead + target.cacheWrite > 0) {
+		target.contextTokens = target.input + target.cacheRead + target.cacheWrite;
+	}
+
+	if (modelCost) {
+		const inCost = (target.input * (modelCost.input ?? 0)) / 1_000_000;
+		const outCost = (target.output * (modelCost.output ?? 0)) / 1_000_000;
+		const crCost = (target.cacheRead * (modelCost.cacheRead ?? 0)) / 1_000_000;
+		const cwCost = (target.cacheWrite * (modelCost.cacheWrite ?? 0)) / 1_000_000;
+		target.cost = {
+			input: inCost,
+			output: outCost,
+			cacheRead: crCost,
+			cacheWrite: cwCost,
+			total: inCost + outCost + crCost + cwCost,
+		};
+	}
+}
+
 class StepWriter {
 	readonly output: AssistantMessage;
 	readonly #stream: AssistantMessageEventStream;
+	readonly #modelCost: Model<Api>["cost"];
 	#textIndex: number | undefined;
 	#thinkingIndex: number | undefined;
 	#ended = false;
 
 	constructor(model: Model<Api>, stream: AssistantMessageEventStream) {
 		this.#stream = stream;
+		this.#modelCost = model.cost;
 		this.output = {
 			role: "assistant",
 			content: [],
@@ -125,21 +179,14 @@ class StepWriter {
 	}
 
 	applyUsage(usage: AcpPromptResponse["usage"] | Record<string, unknown> | undefined): void {
-		if (!usage || typeof usage !== "object") return;
-		const u = usage as Record<string, unknown>;
-		const input = typeof u.inputTokens === "number" ? u.inputTokens : undefined;
-		const output = typeof u.outputTokens === "number" ? u.outputTokens : undefined;
-		const cacheRead = typeof u.cachedReadTokens === "number" ? u.cachedReadTokens : undefined;
-		const cacheWrite = typeof u.cachedWriteTokens === "number" ? u.cachedWriteTokens : undefined;
-		if (input !== undefined) this.output.usage.input = input;
-		if (output !== undefined) this.output.usage.output = output;
-		if (cacheRead !== undefined) this.output.usage.cacheRead = cacheRead;
-		if (cacheWrite !== undefined) this.output.usage.cacheWrite = cacheWrite;
-		this.output.usage.totalTokens =
-			this.output.usage.input +
-			this.output.usage.output +
-			this.output.usage.cacheRead +
-			this.output.usage.cacheWrite;
+		applyAcpUsageToOutput(
+			this.output.usage as AssistantMessage["usage"] & {
+				contextTokens?: number;
+				reasoningTokens?: number;
+			},
+			usage,
+			this.#modelCost,
+		);
 	}
 
 	finish(reason: "stop" | "toolUse" | "length" = "stop"): void {

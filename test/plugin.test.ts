@@ -5,7 +5,7 @@ import path from "node:path";
 import { AgyAccountTracker, readAgyAccountFingerprint } from "../src/account-switch.ts";
 import { parseAgyModelsOutput } from "../src/models.ts";
 import type { Message } from "@oh-my-pi/pi-ai";
-import { buildPromptBlocks, computeHistoryFingerprints, extractTrailingParkedStep, hasHistoryDiverged, sanitizeSystemPrompt } from "../src/host.ts";
+import { applyAcpUsageToOutput, buildPromptBlocks, computeHistoryFingerprints, extractTrailingParkedStep, hasHistoryDiverged, sanitizeSystemPrompt } from "../src/host.ts";
 
 function fakeJwt(payload: Record<string, unknown>): string {
 	const header = Buffer.from(JSON.stringify({ alg: "RS256" })).toString("base64url");
@@ -176,5 +176,42 @@ describe("mid-turn parked resumption & replay safety", () => {
 
 		const blocks = buildPromptBlocks(messages, false);
 		expect(blocks.map(b => b.text)).toEqual(["async-result-1", "async-result-2"]);
+	});
+});
+
+
+describe("applyAcpUsageToOutput", () => {
+	test("maps usage_update.used to contextTokens and computes cacheRead, reasoningTokens, and cost", () => {
+		const usage = {
+			input: 0,
+			output: 0,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 0,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		} as {
+			input: number;
+			output: number;
+			cacheRead: number;
+			cacheWrite: number;
+			totalTokens: number;
+			contextTokens?: number;
+			reasoningTokens?: number;
+			cost: { input: number; output: number; cacheRead: number; cacheWrite: number; total: number };
+		};
+
+		applyAcpUsageToOutput(usage, { sessionUpdate: "usage_update", used: 42_000, size: 1_048_576 });
+		expect(usage.contextTokens).toBe(42_000);
+
+		applyAcpUsageToOutput(
+			usage,
+			{ inputTokens: 10_000, outputTokens: 500, cachedReadTokens: 90_000, cachedWriteTokens: 0, thoughtTokens: 120 },
+			{ input: 2, output: 12, cacheRead: 0.2, cacheWrite: 0 },
+		);
+		expect(usage.input).toBe(10_000);
+		expect(usage.cacheRead).toBe(90_000);
+		expect(usage.reasoningTokens).toBe(120);
+		expect(usage.totalTokens).toBe(100_500);
+		expect(usage.cost.total).toBeCloseTo(0.02 + 0.006 + 0.018, 6);
 	});
 });
