@@ -181,7 +181,7 @@ describe("mid-turn parked resumption & replay safety", () => {
 
 
 describe("applyAcpUsageToOutput", () => {
-	test("maps usage_update.used to contextTokens and computes cacheRead, reasoningTokens, and cost", () => {
+	test("maps usage_update.used to contextTokens, forwards cacheRead/reasoningTokens, and delegates cost to OMP", () => {
 		const usage = {
 			input: 0,
 			output: 0,
@@ -203,15 +203,22 @@ describe("applyAcpUsageToOutput", () => {
 		applyAcpUsageToOutput(usage, { sessionUpdate: "usage_update", used: 42_000, size: 1_048_576 });
 		expect(usage.contextTokens).toBe(42_000);
 
+		let costCalls = 0;
+		const fakeModel = { id: "gemini-4-neon" } as never;
 		applyAcpUsageToOutput(
 			usage,
 			{ inputTokens: 10_000, outputTokens: 500, cachedReadTokens: 90_000, cachedWriteTokens: 0, thoughtTokens: 120 },
-			{ input: 2, output: 12, cacheRead: 0.2, cacheWrite: 0 },
+			fakeModel,
+			(_m, u) => {
+				costCalls++;
+				u.cost.total = 0.044;
+			},
 		);
 		expect(usage.input).toBe(10_000);
 		expect(usage.cacheRead).toBe(90_000);
 		expect(usage.reasoningTokens).toBe(120);
 		expect(usage.totalTokens).toBe(100_500);
-		expect(usage.cost.total).toBeCloseTo(0.02 + 0.006 + 0.018, 6);
+		expect(costCalls).toBe(1);
+		expect(usage.cost.total).toBe(0.044);
 	});
 });

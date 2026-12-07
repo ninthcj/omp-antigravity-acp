@@ -106,13 +106,12 @@ export function parseAgyModelsOutput(
 				: undefined);
 
 		models.push({
+			...(ref ?? {}),
 			id: baseId,
 			name: info.name,
 			api: API_ID as ProviderModelConfig["api"],
 			reasoning: ref?.reasoning ?? (hasEffort || baseId.includes("orchestrator")),
 			...(thinking ? { thinking } : {}),
-			...(ref?.snapcompactShape ? { snapcompactShape: ref.snapcompactShape } : {}),
-			...(ref?.maxContextWindow ? { maxContextWindow: ref.maxContextWindow } : {}),
 			input: ref?.input ?? ["text", "image"],
 			cost: ref?.cost ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 			contextWindow,

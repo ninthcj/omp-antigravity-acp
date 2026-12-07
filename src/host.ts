@@ -37,10 +37,17 @@ interface ParkedToolCall {
 	reject: (error: Error) => void;
 }
 
+export type CostCalculator = (model: Model<Api>, usage: AssistantMessage["usage"]) => unknown;
+
+export interface AgyAcpHostOptions {
+	calculateCost?: CostCalculator;
+}
+
 export function applyAcpUsageToOutput(
 	target: AssistantMessage["usage"] & { contextTokens?: number; reasoningTokens?: number },
 	usage: AcpPromptResponse["usage"] | Record<string, unknown> | undefined,
-	modelCost?: Model<Api>["cost"],
+	model?: Model<Api>,
+	calculateCostFn?: CostCalculator,
 ): void {
 	if (!usage || typeof usage !== "object") return;
 	const u = usage as Record<string, unknown>;
@@ -74,32 +81,24 @@ export function applyAcpUsageToOutput(
 		target.contextTokens = target.input + target.cacheRead + target.cacheWrite;
 	}
 
-	if (modelCost) {
-		const inCost = (target.input * (modelCost.input ?? 0)) / 1_000_000;
-		const outCost = (target.output * (modelCost.output ?? 0)) / 1_000_000;
-		const crCost = (target.cacheRead * (modelCost.cacheRead ?? 0)) / 1_000_000;
-		const cwCost = (target.cacheWrite * (modelCost.cacheWrite ?? 0)) / 1_000_000;
-		target.cost = {
-			input: inCost,
-			output: outCost,
-			cacheRead: crCost,
-			cacheWrite: cwCost,
-			total: inCost + outCost + crCost + cwCost,
-		};
+	if (model && calculateCostFn) {
+		calculateCostFn(model, target);
 	}
 }
 
 class StepWriter {
 	readonly output: AssistantMessage;
 	readonly #stream: AssistantMessageEventStream;
-	readonly #modelCost: Model<Api>["cost"];
+	readonly #model: Model<Api>;
+	readonly #calculateCost: CostCalculator | undefined;
 	#textIndex: number | undefined;
 	#thinkingIndex: number | undefined;
 	#ended = false;
 
-	constructor(model: Model<Api>, stream: AssistantMessageEventStream) {
+	constructor(model: Model<Api>, stream: AssistantMessageEventStream, calculateCostFn?: CostCalculator) {
 		this.#stream = stream;
-		this.#modelCost = model.cost;
+		this.#model = model;
+		this.#calculateCost = calculateCostFn;
 		this.output = {
 			role: "assistant",
 			content: [],
@@ -185,16 +184,20 @@ class StepWriter {
 				reasoningTokens?: number;
 			},
 			usage,
-			this.#modelCost,
+			this.#model,
+			this.#calculateCost,
 		);
 	}
 
-	finish(reason: "stop" | "toolUse" | "length" = "stop"): void {
+	finish(reason: "stop" | "toolUse" | "length" = "stop", providerPayload?: unknown): void {
 		if (this.#ended) return;
 		this.#ended = true;
 		this.#closeThinking();
 		this.#closeText();
 		this.output.stopReason = reason;
+		if (providerPayload !== undefined) {
+			(this.output as AssistantMessage & { providerPayload?: unknown }).providerPayload = providerPayload;
+		}
 		this.#stream.push({ type: "done", reason, message: this.output });
 		this.#stream.end();
 	}
@@ -497,6 +500,11 @@ async function ensureAgentDefinition(): Promise<void> {
  */
 export class AgyAcpHost {
 	readonly #accountTracker = new AgyAccountTracker();
+	readonly #calculateCost: CostCalculator | undefined;
+
+	constructor(options?: AgyAcpHostOptions) {
+		this.#calculateCost = options?.calculateCost;
+	}
 	#client: AcpClient | undefined;
 	#bridge: McpBridge | undefined;
 	#sessionId: string | undefined;
@@ -585,7 +593,7 @@ export class AgyAcpHost {
 		options: SimpleStreamOptions | undefined,
 		stream: AssistantMessageEventStream,
 	): Promise<void> {
-		const writer = new StepWriter(model, stream);
+		const writer = new StepWriter(model, stream, this.#calculateCost);
 		const signal = options?.signal;
 		if (signal?.aborted) {
 			writer.fail("Request aborted", true);
@@ -662,7 +670,7 @@ export class AgyAcpHost {
 					if (this.#activeWriter && !this.#activeWriter.done) {
 						this.#activeWriter.applyUsage(res.usage);
 						const reason = res.stopReason === "max_tokens" ? "length" : "stop";
-						this.#activeWriter.finish(reason);
+						this.#activeWriter.finish(reason, res);
 					}
 					this.#activeWriter = undefined;
 					this.#releaseStepWaiter();

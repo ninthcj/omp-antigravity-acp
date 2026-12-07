@@ -1,5 +1,6 @@
 import {
 	AssistantMessageEventStream,
+	calculateCost,
 	getBundledModel,
 	type Api,
 	type Context,
@@ -30,16 +31,15 @@ function lookupOmpBundledMetadata(modelId: string): ModelMetadataReference | und
 		try {
 			const match = getBundledModel(provider as never, modelId as never);
 			if (match) {
-				return {
-					contextWindow: match.contextWindow,
-					maxContextWindow: match.maxContextWindow,
-					maxTokens: match.maxTokens,
-					cost: match.cost,
-					input: match.input,
-					reasoning: match.reasoning,
-					thinking: match.thinking,
-					snapcompactShape: match.snapcompactShape,
-				};
+				// Inherit the full OMP bundled model metadata directly (pricing tiers, capabilities,
+				// snapcompactShape, compat, etc.) without hand-picking a partial allowlist.
+				const copy: Record<string, unknown> = Object.assign({}, match);
+				delete copy.id;
+				delete copy.name;
+				delete copy.api;
+				delete copy.provider;
+				delete copy.baseUrl;
+				return copy as ModelMetadataReference;
 			}
 		} catch {
 			// Provider may be retired or absent in newer OMP builds; continue cleanly.
@@ -86,7 +86,7 @@ export default function (pi: ExtensionAPI) {
 		evictIdleHosts(sessionKey);
 		let host = hosts.get(sessionKey);
 		if (!host) {
-			host = new AgyAcpHost();
+			host = new AgyAcpHost({ calculateCost });
 			hosts.set(sessionKey, host);
 		}
 		return host;
