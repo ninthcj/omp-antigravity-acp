@@ -669,6 +669,10 @@ export class AgyAcpHost {
 			}
 
 			await this.#configureModel(model, options?.reasoning);
+			if (signal?.aborted) {
+				writer.fail("Request aborted", true);
+				return;
+			}
 
 			this.#activeWriter = writer;
 			this.#syncedHistory = computeHistoryFingerprints(context.messages);
@@ -677,9 +681,11 @@ export class AgyAcpHost {
 			const client = this.#client!;
 
 			this.#armStallWatchdog();
-			const promptPromise = client
+			let promptPromise: Promise<AcpPromptResponse>;
+			promptPromise = client
 				.prompt({ sessionId, prompt: promptBlocks })
 				.then(res => {
+					if (this.#activePrompt !== promptPromise) return res;
 					this.#clearStallWatchdog();
 					this.#activePrompt = undefined;
 					if (this.#activeWriter && !this.#activeWriter.done) {
@@ -697,6 +703,7 @@ export class AgyAcpHost {
 					return res;
 				})
 				.catch(error => {
+					if (this.#activePrompt !== promptPromise) return {};
 					this.#clearStallWatchdog();
 					this.#activePrompt = undefined;
 					const msg = error instanceof Error ? error.message : String(error);
@@ -704,7 +711,10 @@ export class AgyAcpHost {
 						this.#activeWriter.fail(msg, signal?.aborted ?? false);
 					}
 					// Reset warm session on quota/auth/transport failure so next turn starts fresh
-					if (this.#pendingAccountSwitch || /quota|429|resource_exhausted|rate.?limit|auth|token|unauthorized|closed|exited/i.test(msg)) {
+					if (
+						this.#pendingAccountSwitch ||
+						/quota|429|resource_exhausted|rate.?limit|auth|token|unauthorized|closed|exited/i.test(msg)
+					) {
 						this.close();
 					} else if (!this.#isBusy()) {
 						this.#armIdleTimer();
@@ -825,8 +835,12 @@ export class AgyAcpHost {
 
 		const client = new AcpClient(
 			proc,
-			event => this.#handleSessionUpdate(event.update),
+			event => {
+				if (this.#client !== client) return;
+				this.#handleSessionUpdate(event.update);
+			},
 			reason => {
+				if (this.#client !== client) return;
 				if (this.#activeWriter && !this.#activeWriter.done) {
 					this.#activeWriter.fail(reason.message);
 				}
@@ -948,6 +962,7 @@ export class AgyAcpHost {
 				this.close();
 			}
 		}, ttl);
+		(this.#idleTimer as { unref?: () => void }).unref?.();
 	}
 
 	#clearIdleTimer(): void {
