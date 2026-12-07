@@ -663,7 +663,10 @@ export class AgyAcpHost {
 
 			const cwd = process.cwd();
 			const systemPrompt = normalizeSystemPrompt(context.systemPrompt);
-			const tools = normalizeTools(context);
+			const toolChoice = (options as { toolChoice?: unknown } | undefined)?.toolChoice;
+			// Honor OMP toolChoice="none" (e.g. compaction handoff / side requests) by exposing
+			// zero MCP tools so agy cannot emit a toolCall that yields an empty text handoff.
+			const tools = toolChoice === "none" ? [] : normalizeTools(context);
 			this.#hadTools = tools.length > 0;
 			const nextToolsKey = toolsSignature(tools);
 

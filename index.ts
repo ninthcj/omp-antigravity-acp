@@ -87,9 +87,11 @@ export default function (pi: ExtensionAPI) {
 	const acquireHost = (
 		sessionId: string | undefined,
 		context: Context,
+		options?: SimpleStreamOptions,
 	): { host: AgyAcpHost; ephemeral: boolean } => {
-		const hasTools = (context.tools?.length ?? 0) > 0;
-		if (!sessionId) {
+		const toolChoice = (options as { toolChoice?: unknown } | undefined)?.toolChoice;
+		const hasTools = toolChoice !== "none" && (context.tools?.length ?? 0) > 0;
+		if (!sessionId || (toolChoice === "none" && sessionId.includes(":side:"))) {
 			evictIdleHosts("");
 			return { host: new AgyAcpHost({ calculateCost }), ephemeral: true };
 		}
@@ -135,7 +137,7 @@ export default function (pi: ExtensionAPI) {
 				);
 			}
 			const stream = new AssistantMessageEventStream();
-			const { host, ephemeral } = acquireHost(options?.sessionId, context);
+			const { host, ephemeral } = acquireHost(options?.sessionId, context, options);
 			const run = host.step(model, context, options, stream);
 			if (ephemeral) {
 				void run.finally(() => host.close());
