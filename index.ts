@@ -84,33 +84,32 @@ export default function (pi: ExtensionAPI) {
 		}
 	};
 
-	let ephemeralSeq = 0;
-
-	const getHost = (sessionId: string | undefined, context: Context): AgyAcpHost => {
+	const acquireHost = (
+		sessionId: string | undefined,
+		context: Context,
+	): { host: AgyAcpHost; ephemeral: boolean } => {
+		const hasTools = (context.tools?.length ?? 0) > 0;
 		if (!sessionId) {
-			const ephemeralKey = `ephemeral:${++ephemeralSeq}`;
-			evictIdleHosts(ephemeralKey);
-			const host = new AgyAcpHost({ calculateCost });
-			hosts.set(ephemeralKey, host);
-			return host;
+			evictIdleHosts("");
+			return { host: new AgyAcpHost({ calculateCost }), ephemeral: true };
 		}
 		evictIdleHosts(sessionId);
 		const existing = hosts.get(sessionId);
 		if (existing) {
-			// If OMP launches concurrent requests under the same sessionId (e.g. split-turn
-			// compaction summarizing history & turn-prefix in parallel), isolate the concurrent
-			// request on an ephemeral host instead of tearing down the in-flight agy session.
-			if (existing.isBusy && !existing.canResumeParkedCalls(context.messages)) {
-				const ephemeralKey = `ephemeral:${sessionId}:${++ephemeralSeq}`;
-				const isolated = new AgyAcpHost({ calculateCost });
-				hosts.set(ephemeralKey, isolated);
-				return isolated;
+			// Only isolate tool-less auxiliary calls (e.g. split-turn compaction Promise.all,
+			// title-generator, branch summary) when the primary session host is busy.
+			// Tool-bearing turns for the same sessionId must ALWAYS stay on the primary slot so
+			// an aborted tool call (e.g. streaming edit abort) resets cleanly instead of leaking
+			// an ephemeral agy process on every subsequent step.
+			if (!hasTools && existing.isBusy) {
+				return { host: new AgyAcpHost({ calculateCost }), ephemeral: true };
 			}
-			return existing;
+			return { host: existing, ephemeral: false };
 		}
+		// Tool-less one-shot calls with their own sessionId still close cleanly via 30s idle TTL.
 		const host = new AgyAcpHost({ calculateCost });
 		hosts.set(sessionId, host);
-		return host;
+		return { host, ephemeral: false };
 	};
 
 	const stopAccountWatch = watchAgyAccountChanges(() => {
@@ -136,8 +135,11 @@ export default function (pi: ExtensionAPI) {
 				);
 			}
 			const stream = new AssistantMessageEventStream();
-			const host = getHost(options?.sessionId, context);
-			void host.step(model, context, options, stream);
+			const { host, ephemeral } = acquireHost(options?.sessionId, context);
+			const run = host.step(model, context, options, stream);
+			if (ephemeral) {
+				void run.finally(() => host.close());
+			}
 			return stream;
 		},
 	});
