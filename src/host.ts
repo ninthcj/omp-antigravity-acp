@@ -1,0 +1,645 @@
+import { randomUUID } from "node:crypto";
+import { mkdir, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import path from "node:path";
+import type {
+	Api,
+	AssistantMessage,
+	AssistantMessageEventStream,
+	Context,
+	Message,
+	Model,
+	SimpleStreamOptions,
+	ToolCall,
+} from "@oh-my-pi/pi-ai";
+import { AcpClient, type AcpPromptResponse, extractConfigOptionValues } from "./acp-client.ts";
+import { AgyAccountTracker } from "./account-switch.ts";
+import { McpBridge, type McpContent, type McpToolDefinition, type McpToolOutput } from "./mcp-bridge.ts";
+import { resolveAgyBinary } from "./models.ts";
+
+const AGENT_NAME = "omp-antigravity-acp";
+const AGENT_DEFINITION = `---
+name: ${AGENT_NAME}
+description: Host-provided system prompt and tools for OMP.
+mainAgent: true
+subagent: false
+tools: []
+inheritCustomizations: false
+excludeDefaultComponents: true
+---
+`;
+
+interface ParkedToolCall {
+	id: string;
+	name: string;
+	arguments: Record<string, unknown>;
+	resolve: (output: McpToolOutput) => void;
+	reject: (error: Error) => void;
+}
+
+class StepWriter {
+	readonly output: AssistantMessage;
+	readonly #stream: AssistantMessageEventStream;
+	#textIndex: number | undefined;
+	#thinkingIndex: number | undefined;
+	#ended = false;
+
+	constructor(model: Model<Api>, stream: AssistantMessageEventStream) {
+		this.#stream = stream;
+		this.output = {
+			role: "assistant",
+			content: [],
+			api: model.api,
+			provider: model.provider,
+			model: model.id,
+			usage: {
+				input: 0,
+				output: 0,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 0,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "stop",
+			timestamp: Date.now(),
+		};
+		stream.push({ type: "start", partial: this.output });
+	}
+
+	get done(): boolean {
+		return this.#ended;
+	}
+
+	thinking(delta: string): void {
+		if (!delta || this.#ended) return;
+		this.#closeText();
+		if (this.#thinkingIndex === undefined) {
+			this.output.content.push({ type: "thinking", thinking: "" });
+			this.#thinkingIndex = this.output.content.length - 1;
+			this.#stream.push({ type: "thinking_start", contentIndex: this.#thinkingIndex, partial: this.output });
+		}
+		const block = this.output.content[this.#thinkingIndex];
+		if (block?.type !== "thinking") return;
+		block.thinking += delta;
+		this.#stream.push({
+			type: "thinking_delta",
+			contentIndex: this.#thinkingIndex,
+			delta,
+			partial: this.output,
+		});
+	}
+
+	text(delta: string): void {
+		if (!delta || this.#ended) return;
+		this.#closeThinking();
+		if (this.#textIndex === undefined) {
+			this.output.content.push({ type: "text", text: "" });
+			this.#textIndex = this.output.content.length - 1;
+			this.#stream.push({ type: "text_start", contentIndex: this.#textIndex, partial: this.output });
+		}
+		const block = this.output.content[this.#textIndex];
+		if (block?.type !== "text") return;
+		block.text += delta;
+		this.#stream.push({
+			type: "text_delta",
+			contentIndex: this.#textIndex,
+			delta,
+			partial: this.output,
+		});
+	}
+
+	toolCall(call: ToolCall): void {
+		if (this.#ended) return;
+		this.#closeThinking();
+		this.#closeText();
+		this.output.content.push(call);
+		const contentIndex = this.output.content.length - 1;
+		this.#stream.push({ type: "toolcall_start", contentIndex, partial: this.output });
+		this.#stream.push({
+			type: "toolcall_delta",
+			contentIndex,
+			delta: JSON.stringify(call.arguments),
+			partial: this.output,
+		});
+		this.#stream.push({ type: "toolcall_end", contentIndex, toolCall: call, partial: this.output });
+	}
+
+	applyUsage(usage: AcpPromptResponse["usage"] | Record<string, unknown> | undefined): void {
+		if (!usage || typeof usage !== "object") return;
+		const u = usage as Record<string, unknown>;
+		const input = typeof u.inputTokens === "number" ? u.inputTokens : undefined;
+		const output = typeof u.outputTokens === "number" ? u.outputTokens : undefined;
+		const cacheRead = typeof u.cachedReadTokens === "number" ? u.cachedReadTokens : undefined;
+		const cacheWrite = typeof u.cachedWriteTokens === "number" ? u.cachedWriteTokens : undefined;
+		if (input !== undefined) this.output.usage.input = input;
+		if (output !== undefined) this.output.usage.output = output;
+		if (cacheRead !== undefined) this.output.usage.cacheRead = cacheRead;
+		if (cacheWrite !== undefined) this.output.usage.cacheWrite = cacheWrite;
+		this.output.usage.totalTokens =
+			this.output.usage.input +
+			this.output.usage.output +
+			this.output.usage.cacheRead +
+			this.output.usage.cacheWrite;
+	}
+
+	finish(reason: "stop" | "toolUse" | "length" = "stop"): void {
+		if (this.#ended) return;
+		this.#ended = true;
+		this.#closeThinking();
+		this.#closeText();
+		this.output.stopReason = reason;
+		this.#stream.push({ type: "done", reason, message: this.output });
+		this.#stream.end();
+	}
+
+	fail(message: string, aborted = false): void {
+		if (this.#ended) return;
+		this.#ended = true;
+		this.#closeThinking();
+		this.#closeText();
+		this.output.stopReason = aborted ? "aborted" : "error";
+		this.output.errorMessage = message;
+		this.#stream.push({ type: "error", reason: aborted ? "aborted" : "error", error: this.output });
+		this.#stream.end();
+	}
+
+	#closeThinking(): void {
+		if (this.#thinkingIndex === undefined) return;
+		const block = this.output.content[this.#thinkingIndex];
+		const content = block?.type === "thinking" ? block.thinking : "";
+		this.#stream.push({
+			type: "thinking_end",
+			contentIndex: this.#thinkingIndex,
+			content,
+			partial: this.output,
+		});
+		this.#thinkingIndex = undefined;
+	}
+
+	#closeText(): void {
+		if (this.#textIndex === undefined) return;
+		const block = this.output.content[this.#textIndex];
+		const content = block?.type === "text" ? block.text : "";
+		this.#stream.push({
+			type: "text_end",
+			contentIndex: this.#textIndex,
+			content,
+			partial: this.output,
+		});
+		this.#textIndex = undefined;
+	}
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function normalizeSystemPrompt(sp: unknown): string {
+	if (typeof sp === "string") return sp;
+	if (Array.isArray(sp)) return sp.filter(item => typeof item === "string").join("\n\n");
+	return "";
+}
+
+function normalizeTools(context: Context): McpToolDefinition[] {
+	const raw = context.tools ?? [];
+	return raw.map(tool => ({
+		name: tool.name,
+		description: tool.description || tool.name,
+		inputSchema: isRecord(tool.parameters) ? tool.parameters : { type: "object", properties: {} },
+	}));
+}
+
+function toolsSignature(tools: readonly McpToolDefinition[]): string {
+	return JSON.stringify(tools.map(t => t.name));
+}
+
+function extractMcpContent(content: unknown): McpContent[] {
+	if (typeof content === "string") return [{ type: "text", text: content }];
+	if (!Array.isArray(content)) return [{ type: "text", text: JSON.stringify(content ?? "") }];
+	const out: McpContent[] = [];
+	for (const block of content) {
+		if (!isRecord(block)) continue;
+		if (block.type === "text" && typeof block.text === "string") {
+			out.push({ type: "text", text: block.text });
+		} else if (block.type === "image" && typeof block.data === "string" && typeof block.mimeType === "string") {
+			out.push({ type: "image", data: block.data, mimeType: block.mimeType });
+		}
+	}
+	return out.length > 0 ? out : [{ type: "text", text: "" }];
+}
+
+function formatMessageText(msg: Message): string {
+	const content = msg.content;
+	if (typeof content === "string") return content;
+	if (!Array.isArray(content)) return "";
+	const parts: string[] = [];
+	for (const block of content) {
+		if (!isRecord(block)) continue;
+		if (block.type === "text" && typeof block.text === "string") {
+			parts.push(block.text);
+		} else if (block.type === "toolCall" && typeof block.name === "string") {
+			parts.push(`[tool_call: ${block.name}(${JSON.stringify(block.arguments ?? {})})]`);
+		}
+	}
+	return parts.join("\n");
+}
+
+function buildPromptBlocks(messages: readonly Message[], includeHistory: boolean): Array<Record<string, unknown>> {
+	const blocks: Array<Record<string, unknown>> = [];
+	let lastUserIdx = -1;
+	for (let i = messages.length - 1; i >= 0; i--) {
+		if (messages[i]?.role === "user") {
+			lastUserIdx = i;
+			break;
+		}
+	}
+
+	if (includeHistory && lastUserIdx > 0) {
+		const historyLines: string[] = [];
+		for (let i = 0; i < lastUserIdx; i++) {
+			const msg = messages[i];
+			if (!msg) continue;
+			const text = formatMessageText(msg).trim();
+			if (!text) continue;
+			const label = msg.role === "toolResult" ? `tool_result(${msg.toolName})` : msg.role;
+			historyLines.push(`[${label}]\n${text.slice(0, 6000)}`);
+		}
+		if (historyLines.length > 0) {
+			blocks.push({
+				type: "text",
+				text: `<prior_conversation>\n${historyLines.join("\n\n")}\n</prior_conversation>\n\n`,
+			});
+		}
+	}
+
+	const target = lastUserIdx >= 0 ? messages[lastUserIdx] : messages[messages.length - 1];
+	if (!target) return [{ type: "text", text: "" }];
+
+	if (typeof target.content === "string") {
+		blocks.push({ type: "text", text: target.content });
+	} else if (Array.isArray(target.content)) {
+		for (const block of target.content) {
+			if (!isRecord(block)) continue;
+			if (block.type === "text" && typeof block.text === "string") {
+				blocks.push({ type: "text", text: block.text });
+			} else if (
+				block.type === "image" &&
+				typeof block.data === "string" &&
+				typeof block.mimeType === "string"
+			) {
+				blocks.push({ type: "image", data: block.data, mimeType: block.mimeType });
+			}
+		}
+	}
+
+	return blocks.length > 0 ? blocks : [{ type: "text", text: "" }];
+}
+
+function resolveAgyModelValue(
+	model: Model<Api>,
+	effort: string | undefined,
+	advertised: string[] | undefined,
+): string {
+	if (!advertised || advertised.length === 0) {
+		return effort ? `${model.id}-${effort}` : model.id;
+	}
+	if (effort && advertised.includes(`${model.id}-${effort}`)) {
+		return `${model.id}-${effort}`;
+	}
+	const defaultLevel = (model.thinking as { defaultLevel?: string } | undefined)?.defaultLevel;
+	if (!effort && defaultLevel && advertised.includes(`${model.id}-${defaultLevel}`)) {
+		return `${model.id}-${defaultLevel}`;
+	}
+	if (advertised.includes(model.id)) return model.id;
+	return advertised.find(id => id.startsWith(`${model.id}-`)) ?? model.id;
+}
+
+async function ensureAgentDefinition(): Promise<void> {
+	const dir = path.join(homedir(), ".gemini", "config", "agents", AGENT_NAME);
+	await mkdir(dir, { recursive: true, mode: 0o700 });
+	await writeFile(path.join(dir, "agent.md"), AGENT_DEFINITION, { mode: 0o600 });
+}
+
+/**
+ * Owns one warm `agy acp` subprocess using native local login (no --gemini-dir isolation).
+ */
+export class AgyAcpHost {
+	readonly #accountTracker = new AgyAccountTracker();
+	#client: AcpClient | undefined;
+	#bridge: McpBridge | undefined;
+	#sessionId: string | undefined;
+	#cwd: string | undefined;
+	#toolsKey: string | undefined;
+	#systemPrompt: string | undefined;
+	#advertisedModels: string[] | undefined;
+	#configuredModel: string | undefined;
+	#configuredEffort: string | undefined;
+
+	#activeWriter: StepWriter | undefined;
+	#activePrompt: Promise<AcpPromptResponse> | undefined;
+	#parkedCalls = new Map<string, ParkedToolCall>();
+	#queuedCalls: ParkedToolCall[] = [];
+	#stepDoneResolver: (() => void) | undefined;
+
+	async checkAccountSwitch(): Promise<boolean> {
+		const switched = await this.#accountTracker.detectSwitch();
+		if (!switched) return false;
+		this.#accountTracker.acknowledge(switched.nextId);
+		this.close();
+		return true;
+	}
+
+	close(): void {
+		const err = new Error("Antigravity ACP session reset");
+		for (const parked of this.#parkedCalls.values()) parked.reject(err);
+		this.#parkedCalls.clear();
+		for (const queued of this.#queuedCalls) queued.reject(err);
+		this.#queuedCalls = [];
+		this.#activeWriter?.fail(err.message);
+		this.#activeWriter = undefined;
+		this.#activePrompt = undefined;
+		this.#stepDoneResolver?.();
+		this.#stepDoneResolver = undefined;
+		this.#client?.close();
+		this.#client = undefined;
+		this.#bridge?.close();
+		this.#bridge = undefined;
+		this.#sessionId = undefined;
+		this.#configuredModel = undefined;
+		this.#configuredEffort = undefined;
+	}
+
+	async step(
+		model: Model<Api>,
+		context: Context,
+		options: SimpleStreamOptions | undefined,
+		stream: AssistantMessageEventStream,
+	): Promise<void> {
+		const writer = new StepWriter(model, stream);
+		const signal = options?.signal;
+		if (signal?.aborted) {
+			writer.fail("Request aborted", true);
+			return;
+		}
+
+		await this.checkAccountSwitch();
+
+		const onAbort = () => {
+			if (this.#sessionId && this.#client) {
+				this.#client.cancel(this.#sessionId);
+			}
+			writer.fail("Request aborted", true);
+			this.#releaseStepWaiter();
+		};
+		signal?.addEventListener("abort", onAbort, { once: true });
+
+		try {
+			// Check if OMP is returning toolResult(s) for our parked MCP call(s)
+			const resumed = this.#tryResumeParkedCalls(context.messages, writer);
+			if (resumed) {
+				await this.#waitForStepCompletion(writer);
+				return;
+			}
+
+			// Starting a fresh user turn — if an old parked turn exists, reset cleanly
+			if (this.#parkedCalls.size > 0 || this.#activePrompt) {
+				this.close();
+			}
+
+			const cwd = process.cwd();
+			const systemPrompt = normalizeSystemPrompt(context.systemPrompt);
+			const tools = normalizeTools(context);
+			const nextToolsKey = toolsSignature(tools);
+
+			const needsRestart =
+				!this.#client ||
+				this.#client.closed ||
+				!this.#sessionId ||
+				this.#cwd !== cwd ||
+				this.#toolsKey !== nextToolsKey ||
+				this.#systemPrompt !== systemPrompt;
+
+			if (needsRestart) {
+				await this.#start(cwd, systemPrompt, tools, nextToolsKey);
+			}
+
+			await this.#configureModel(model, options?.reasoning);
+
+			this.#activeWriter = writer;
+			const promptBlocks = buildPromptBlocks(context.messages, needsRestart);
+			const sessionId = this.#sessionId!;
+			const client = this.#client!;
+
+			const promptPromise = client
+				.prompt({ sessionId, prompt: promptBlocks })
+				.then(res => {
+					this.#activePrompt = undefined;
+					if (this.#activeWriter && !this.#activeWriter.done) {
+						this.#activeWriter.applyUsage(res.usage);
+						const reason = res.stopReason === "max_tokens" ? "length" : "stop";
+						this.#activeWriter.finish(reason);
+					}
+					this.#releaseStepWaiter();
+					return res;
+				})
+				.catch(error => {
+					this.#activePrompt = undefined;
+					const msg = error instanceof Error ? error.message : String(error);
+					if (this.#activeWriter && !this.#activeWriter.done) {
+						this.#activeWriter.fail(msg, signal?.aborted ?? false);
+					}
+					// Reset warm session on quota/auth/transport failure so next turn starts fresh
+					if (/quota|429|auth|token|unauthorized|closed|exited/i.test(msg)) {
+						this.close();
+					}
+					this.#releaseStepWaiter();
+					return {};
+				});
+
+			this.#activePrompt = promptPromise;
+			await this.#waitForStepCompletion(writer);
+		} catch (error) {
+			const msg = error instanceof Error ? error.message : String(error);
+			writer.fail(msg, signal?.aborted ?? false);
+		} finally {
+			signal?.removeEventListener("abort", onAbort);
+			if (this.#activeWriter === writer) {
+				this.#activeWriter = undefined;
+			}
+		}
+	}
+
+	#tryResumeParkedCalls(messages: readonly Message[], writer: StepWriter): boolean {
+		if (this.#parkedCalls.size === 0 || !this.#activePrompt) return false;
+
+		// Collect trailing toolResult messages from this OMP step
+		const trailingResults: Array<{ toolCallId: string; content: McpContent[]; isError: boolean }> = [];
+		for (let i = messages.length - 1; i >= 0; i--) {
+			const msg = messages[i];
+			if (!msg || msg.role !== "toolResult") break;
+			trailingResults.push({
+				toolCallId: msg.toolCallId,
+				content: extractMcpContent(msg.content),
+				isError: Boolean(msg.isError),
+			});
+		}
+
+		let matchedAny = false;
+		for (const res of trailingResults) {
+			const parked = this.#parkedCalls.get(res.toolCallId);
+			if (!parked) continue;
+			this.#parkedCalls.delete(res.toolCallId);
+			parked.resolve({ content: res.content, isError: res.isError });
+			matchedAny = true;
+		}
+		if (!matchedAny) return false;
+
+		this.#activeWriter = writer;
+
+		// If agy already queued another concurrent tool call, emit it right away
+		if (this.#queuedCalls.length > 0) {
+			const next = this.#queuedCalls.shift()!;
+			this.#parkedCalls.set(next.id, next);
+			writer.toolCall({
+				type: "toolCall",
+				id: next.id,
+				name: next.name,
+				arguments: next.arguments,
+			});
+			writer.finish("toolUse");
+		}
+		return true;
+	}
+
+	#waitForStepCompletion(writer: StepWriter): Promise<void> {
+		if (writer.done) return Promise.resolve();
+		return new Promise<void>(resolve => {
+			this.#stepDoneResolver = resolve;
+		});
+	}
+
+	#releaseStepWaiter(): void {
+		const resolver = this.#stepDoneResolver;
+		this.#stepDoneResolver = undefined;
+		resolver?.();
+	}
+
+	async #start(
+		cwd: string,
+		systemPrompt: string,
+		tools: readonly McpToolDefinition[],
+		toolsKey: string,
+	): Promise<void> {
+		this.close();
+		await ensureAgentDefinition();
+		await this.#accountTracker.syncBaseline();
+
+		const bridge = new McpBridge(tools, (name, args) => this.#handleIncomingMcpCall(name, args));
+		const binary = resolveAgyBinary();
+		const proc = Bun.spawn(
+			[
+				binary,
+				"acp",
+				"--agent",
+				AGENT_NAME,
+				"--ide-mcp-port",
+				String(bridge.port),
+				"--dangerously-skip-permissions",
+			],
+			{
+				cwd,
+				stdin: "pipe",
+				stdout: "pipe",
+				stderr: "ignore",
+				env: { ...process.env, AGY_CLI_DISABLE_AUTO_UPDATE: "1" },
+			},
+		);
+
+		const client = new AcpClient(
+			proc,
+			event => this.#handleSessionUpdate(event.update),
+			reason => {
+				if (this.#activeWriter && !this.#activeWriter.done) {
+					this.#activeWriter.fail(reason.message);
+				}
+				this.#releaseStepWaiter();
+			},
+		);
+
+		this.#bridge = bridge;
+		this.#client = client;
+		this.#cwd = cwd;
+		this.#toolsKey = toolsKey;
+		this.#systemPrompt = systemPrompt;
+
+		await client.initialize();
+		const created = await client.newSession({ cwd, systemPrompt });
+		this.#sessionId = created.sessionId;
+		this.#advertisedModels = extractConfigOptionValues(created.configOptions, "model");
+	}
+
+	async #configureModel(model: Model<Api>, effort: string | undefined): Promise<void> {
+		if (!this.#client || !this.#sessionId) return;
+		const desiredModel = resolveAgyModelValue(model, effort, this.#advertisedModels);
+		if (this.#configuredModel !== desiredModel) {
+			const res = await this.#client.setConfigOption({
+				sessionId: this.#sessionId,
+				configId: "model",
+				value: desiredModel,
+			});
+			this.#advertisedModels = extractConfigOptionValues(res.configOptions, "model") ?? this.#advertisedModels;
+			this.#configuredModel = desiredModel;
+		}
+		if (desiredModel === model.id && effort && this.#configuredEffort !== effort) {
+			try {
+				await this.#client.setConfigOption({
+					sessionId: this.#sessionId,
+					configId: "thought_level",
+					value: effort,
+				});
+				this.#configuredEffort = effort;
+			} catch {
+				// Model does not expose a separate thought_level option
+			}
+		}
+	}
+
+	#handleSessionUpdate(update: Record<string, unknown>): void {
+		const writer = this.#activeWriter;
+		if (!writer || writer.done) return;
+		const kind = typeof update.sessionUpdate === "string" ? update.sessionUpdate : "";
+		if (kind === "agent_message_chunk" || kind === "agent_thought_chunk") {
+			const content = isRecord(update.content) ? update.content : undefined;
+			const text = typeof content?.text === "string" ? content.text : "";
+			if (kind === "agent_thought_chunk") {
+				writer.thinking(text);
+			} else {
+				writer.text(text);
+			}
+		} else if (kind === "usage_update") {
+			writer.applyUsage(update);
+		}
+	}
+
+	#handleIncomingMcpCall(name: string, rawArgs: unknown): Promise<McpToolOutput> {
+		const args = isRecord(rawArgs) ? rawArgs : {};
+		const id = `agy_tc_${randomUUID().slice(0, 12)}`;
+		return new Promise<McpToolOutput>((resolve, reject) => {
+			const call: ParkedToolCall = { id, name, arguments: args, resolve, reject };
+			const writer = this.#activeWriter;
+			if (writer && !writer.done) {
+				this.#parkedCalls.set(id, call);
+				writer.toolCall({
+					type: "toolCall",
+					id,
+					name,
+					arguments: args,
+				});
+				writer.finish("toolUse");
+				this.#releaseStepWaiter();
+			} else {
+				this.#queuedCalls.push(call);
+			}
+		});
+	}
+}

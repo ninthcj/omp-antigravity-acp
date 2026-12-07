@@ -1,0 +1,23 @@
+{
+  "name": "omp-antigravity-acp",
+  "version": "0.1.0",
+  "description": "Standalone Oh My Pi (OMP) provider extension using native agy ACP with external login, dynamic model discovery, and event-driven account-switch recovery.",
+  "type": "module",
+  "main": "index.ts",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ninthcj/omp-antigravity-acp.git"
+  },
+  "keywords": [
+    "omp",
+    "oh-my-pi",
+    "antigravity",
+    "agy",
+    "acp",
+    "extension"
+  ],
+  "scripts": {
+    "test": "bun test"
+  }
+}
