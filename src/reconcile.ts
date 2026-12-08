@@ -1,6 +1,5 @@
 import { createHash } from "node:crypto";
 import type { Message, ToolResultMessage } from "@oh-my-pi/pi-ai";
-import type { ConversationCheckpoint } from "./conversation-store.ts";
 import type { McpContent, McpToolOutput } from "./mcp-bridge.ts";
 import { canonicalJson, isPlainObject } from "./utils.ts";
 
@@ -32,7 +31,6 @@ export interface AgyProviderPayload {
 	type: typeof PROVIDER_PAYLOAD_TYPE;
 	conversationId: string;
 	digest: string;
-	checkpoint?: ConversationCheckpoint;
 	accountHash?: string;
 }
 
@@ -62,12 +60,11 @@ export interface SyncedHistoryState {
 export type ReconcilePlan =
 	| { kind: "resume"; toolResult?: ToolResultMessage; input: Message[] }
 	| {
-			kind: "restore";
+			kind: "resume_session";
 			conversationId: string;
 			digest: string;
-			checkpoint: ConversationCheckpoint;
 			accountHash?: string;
-			replay: Message[];
+			input: Message[];
 	  }
 	| { kind: "fresh"; replay: Message[] };
 
@@ -334,19 +331,10 @@ function readAgyProviderPayload(msg: Message): AgyProviderPayload | undefined {
 	if (typeof payload.conversationId !== "string" || typeof payload.digest !== "string") {
 		return undefined;
 	}
-	const cp = payload.checkpoint;
-	const checkpoint =
-		isPlainObject(cp) &&
-		typeof cp.steps === "number" &&
-		typeof cp.generations === "number" &&
-		typeof cp.executions === "number"
-			? { steps: cp.steps, generations: cp.generations, executions: cp.executions }
-			: undefined;
 	return {
 		type: PROVIDER_PAYLOAD_TYPE,
 		conversationId: payload.conversationId,
 		digest: payload.digest,
-		...(checkpoint ? { checkpoint } : {}),
 		...(typeof payload.accountHash === "string" && payload.accountHash.length > 0
 			? { accountHash: payload.accountHash }
 			: {}),
@@ -406,15 +394,16 @@ export function reconcileConversation(
 
 	for (let i = messages.length - 1; i >= 0; i--) {
 		const payload = readAgyProviderPayload(messages[i]!);
-		if (!payload?.checkpoint) continue;
+		if (!payload) continue;
+		const tail = messages.slice(i + 1);
+		if (tail.length === 0 || !tail.every(isUserOrDeveloperMessage)) continue;
 		if (computeTranscriptDigest(messages.slice(0, i + 1)) !== payload.digest) continue;
 		return {
-			kind: "restore",
+			kind: "resume_session",
 			conversationId: payload.conversationId,
 			digest: payload.digest,
-			checkpoint: payload.checkpoint,
 			...(payload.accountHash ? { accountHash: payload.accountHash } : {}),
-			replay: messages.slice(i + 1),
+			input: tail,
 		};
 	}
 
@@ -586,6 +575,63 @@ export interface ReplayPromptResult {
 	blocks: AcpPromptBlock[];
 	totalBytes: number;
 	omittedBytes: number;
+}
+
+export interface ReplaySplitResult {
+	/**
+	 * Full `<conversation-checkpoint>...</conversation-checkpoint>` text intended for
+	 * `acp_system_prompt`, which is NOT subject to agy's 192,000-byte `USER_INPUT` cap.
+	 */
+	systemCheckpoint?: string;
+	/** Trailing user/developer prompt blocks sent as `USER_INPUT` (plus any historical images). */
+	promptBlocks: AcpPromptBlock[];
+	omittedBytes: number;
+}
+
+/**
+ * Split a cold-start or rewind replay cleanly:
+ * - Earlier history goes into `systemCheckpoint` (appended to `acp_system_prompt`, bypassing
+ *   agy's 192,000-byte `USER_INPUT` truncation cap and benefiting from prompt KV-caching).
+ * - Trailing user/developer messages go into `promptBlocks` (`USER_INPUT`), so the user's
+ *   latest request is never crowded out or silently truncated by historical replay.
+ */
+export function buildReplaySplit(messages: readonly Message[]): ReplaySplitResult {
+	let splitIdx = messages.length;
+	while (splitIdx > 0 && isUserOrDeveloperMessage(messages[splitIdx - 1]!)) {
+		splitIdx--;
+	}
+
+	let systemCheckpoint: string | undefined;
+	const historicalImages: AcpPromptBlock[] = [];
+
+	if (splitIdx > 0) {
+		const parts: string[] = [CHECKPOINT_HEADER];
+		for (const msg of messages.slice(0, splitIdx)) {
+			const rendered = renderReplayMessageBlocks(msg);
+			for (const block of rendered) {
+				if (block.type === "text") {
+					parts.push(block.text);
+				} else {
+					historicalImages.push(block);
+					parts.push("[image attached in prompt]");
+				}
+			}
+		}
+		parts.push("</conversation-checkpoint>");
+		systemCheckpoint = parts.join("\n");
+	}
+
+	const rawTrailingBlocks: AcpPromptBlock[] = [...historicalImages];
+	for (const msg of messages.slice(splitIdx)) {
+		if (!isUserOrDeveloperMessage(msg)) continue;
+		rawTrailingBlocks.push(...contentToPromptBlocks(msg.content));
+	}
+	const bounded = boundTextBlocksToBudget(rawTrailingBlocks, MAX_SINGLE_MESSAGE_BYTES);
+	return {
+		...(systemCheckpoint ? { systemCheckpoint } : {}),
+		promptBlocks: bounded.blocks,
+		omittedBytes: bounded.omittedBytes,
+	};
 }
 
 /**

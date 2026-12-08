@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
 import path from "node:path";
 import type {
 	Api,
@@ -14,6 +15,7 @@ import type {
 import {
 	AcpClient,
 	type AcpConfigOption,
+	type AcpMcpHttpServer,
 	type AcpPromptResponse,
 	type AcpSessionInfo,
 	type AcpSessionUpdate,
@@ -27,12 +29,6 @@ import {
 	getSharedAccountMonitor,
 } from "./account-switch.ts";
 import {
-	cloneConversationAtCheckpoint,
-	defaultGeminiDir,
-	recordConversationCheckpoint,
-	removeConversationFiles,
-} from "./conversation-store.ts";
-import {
 	McpBridge,
 	type McpCallHandler,
 	type McpToolDefinition,
@@ -43,7 +39,7 @@ import {
 	type AcpPromptBlock,
 	type AgyProviderPayload,
 	buildDetachedToolResultBlocks,
-	buildReplayPromptBlocks,
+	buildReplaySplit,
 	buildToolResultDelivery,
 	computeTranscriptDigest,
 	contentToPromptBlocks,
@@ -85,7 +81,11 @@ const DEFAULT_CANCEL_TIMEOUT_MS = 5_000;
 const DEFAULT_IDLE_STOP_MS = 10 * 60_000;
 const AGY_MCP_HARD_DEADLINE_MS = 180_000;
 
-const MCP_TOOL_TITLE_RE = /\bmcp_ide-tools_(\S+)/;
+const MCP_TOOL_TITLE_RE = /\bmcp_(?:omp(?:_[a-f0-9]+)?|ide-tools)_(\S+)/;
+
+function defaultGeminiDir(): string {
+	return path.join(homedir(), ".gemini");
+}
 const API_ERROR_RE =
 	/(?:^|\n)[^\S\n]*(?:\u26A0\uFE0F?[^\S\n]*)?API error \(attempt \d+\):[^\S\n]*([^\n]+)/;
 const TRAILING_WARNING_RE = /^\s*\u26A0\uFE0F?[^\S\n]*([^\n]+?)\s*$/;
@@ -111,11 +111,25 @@ export type CostCalculator = (model: Model<Api>, usage: AssistantMessage["usage"
 
 export interface AcpClientLike {
 	initialize(): Promise<Record<string, unknown>>;
-	newSession(params: { cwd: string; systemPrompt?: string }): Promise<AcpSessionInfo>;
+	newSession(params: {
+		cwd: string;
+		systemPrompt?: string;
+		mcpServers?: AcpMcpHttpServer[];
+		additionalDirectories?: string[];
+	}): Promise<AcpSessionInfo>;
+	resumeSession?(params: {
+		sessionId: string;
+		cwd: string;
+		systemPrompt?: string;
+		mcpServers?: AcpMcpHttpServer[];
+		additionalDirectories?: string[];
+	}): Promise<AcpSessionInfo>;
 	loadSession(params: {
 		sessionId: string;
 		cwd: string;
 		systemPrompt?: string;
+		mcpServers?: AcpMcpHttpServer[];
+		additionalDirectories?: string[];
 	}): Promise<AcpSessionInfo>;
 	closeSession(params: { sessionId: string }): Promise<void>;
 	setConfigOption(params: {
@@ -130,6 +144,8 @@ export interface AcpClientLike {
 
 export interface AgyTransport {
 	readonly client: AcpClientLike;
+	readonly mcpServers?: AcpMcpHttpServer[];
+	readonly additionalDirectories?: string[];
 	readonly closed: Promise<void>;
 	close(): void;
 }
@@ -561,11 +577,7 @@ async function defaultStartTransport(params: StartTransportParams): Promise<AgyT
 		closed.resolve();
 	};
 
-	const bridge = new McpBridge(params.tools, params.onCall, () => {
-		if (!stopped) {
-			params.onDisconnect(new Error("Antigravity CLI MCP bridge disconnected unexpectedly"));
-		}
-	});
+	const bridge = new McpBridge(params.tools, params.onCall);
 
 	let client: AcpClient | undefined;
 	try {
@@ -577,9 +589,6 @@ async function defaultStartTransport(params: StartTransportParams): Promise<AgyT
 				AGENT_NAME,
 				"--gemini-dir",
 				params.geminiDir,
-				"--ide-mcp-port",
-				String(bridge.port),
-				"--include-default-customizations=false",
 				"--dangerously-skip-permissions",
 			],
 			{
@@ -646,6 +655,8 @@ async function defaultStartTransport(params: StartTransportParams): Promise<AgyT
 
 		return {
 			client,
+			mcpServers: params.tools.length > 0 ? [bridge.mcpServerConfig] : [],
+			additionalDirectories: bridge.additionalDirectories,
 			closed: closed.promise,
 			close: () => {
 				markClosed();
@@ -706,7 +717,6 @@ export class AgyAcpHost {
 	#activePrompt: ActivePrompt | undefined;
 	readonly #promptsInFlight = new Set<ActivePrompt>();
 	readonly #closingTransports = new Set<Promise<void>>();
-	readonly #clonedConversations = new Set<string>();
 	#loadingToken: symbol | undefined;
 	#idleTimer: ScheduledTimer | undefined;
 	#lastUsedContextTokens = 0;
@@ -892,8 +902,9 @@ export class AgyAcpHost {
 				plan = reconcileConversation(context.messages, undefined);
 			}
 			if (
-				plan.kind === "restore" &&
+				plan.kind === "resume_session" &&
 				(credentialChanged ||
+					(this.#synced !== undefined && this.#session?.id === plan.conversationId) ||
 					(plan.accountHash !== undefined &&
 						currentAccountHash !== undefined &&
 						plan.accountHash !== currentAccountHash))
@@ -921,24 +932,8 @@ export class AgyAcpHost {
 				if (!session.loaded || session.systemKey !== systemKey) {
 					sessionIdToLoad = session.id;
 				}
-			} else if (plan.kind === "restore") {
-				let clonedId: string | undefined;
-				try {
-					clonedId = cloneConversationAtCheckpoint(
-						this.#geminiDir,
-						plan.conversationId,
-						plan.checkpoint,
-						plan.digest,
-					);
-				} catch {
-					// Checkpoint unavailable/corrupted -> fall back to full transcript replay.
-				}
-				if (clonedId) {
-					this.#clonedConversations.add(clonedId);
-					sessionIdToLoad = clonedId;
-				} else {
-					plan = { kind: "fresh", replay: [...context.messages] };
-				}
+			} else if (plan.kind === "resume_session") {
+				sessionIdToLoad = plan.conversationId;
 			}
 
 			if (sessionIdToLoad) {
@@ -946,24 +941,31 @@ export class AgyAcpHost {
 					await this.#awaitSetup(this.#loadSession(sessionIdToLoad, systemPrompt, systemKey, cwd));
 				} catch (error) {
 					if (req.controller.signal.aborted) throw error;
-					// session/load failed -> restart transport and fall back to fresh replay.
+					// session/resume failed -> restart transport and fall back to fresh replay.
 					this.#stopTransport();
 					await this.#startOrRestartTransport(tools, toolsKey, cwd, req);
 					plan = { kind: "fresh", replay: [...context.messages] };
 				}
 			}
 
-			const replayBlocks =
-				plan.kind === "resume"
-					? undefined
-					: buildReplayPromptBlocks(plan.replay, this.#maxReplayBytes).blocks;
+			let freshPromptBlocks: AcpPromptBlock[] | undefined;
 
 			if (plan.kind === "fresh") {
+				const split = buildReplaySplit(plan.replay);
+				freshPromptBlocks = split.promptBlocks;
+				const effectiveSystemPrompt = split.systemCheckpoint
+					? systemPrompt
+						? `${systemPrompt}\n\n${split.systemCheckpoint}`
+						: split.systemCheckpoint
+					: systemPrompt;
+				const activeTransport = this.#requireTransport();
 				await this.#awaitSetup(this.#closeCurrentSession());
 				const created = await this.#awaitSetup(
-					this.#requireTransport().transport.client.newSession({
+					activeTransport.transport.client.newSession({
 						cwd,
-						systemPrompt: systemPrompt || undefined,
+						systemPrompt: effectiveSystemPrompt || undefined,
+						mcpServers: activeTransport.transport.mcpServers,
+						additionalDirectories: activeTransport.transport.additionalDirectories,
 					}),
 				);
 				this.#session = {
@@ -1025,11 +1027,17 @@ export class AgyAcpHost {
 						throw new Error("Antigravity CLI has nothing new to send for this request");
 					}
 				}
-			} else {
-				if (!replayBlocks?.length) {
+			} else if (plan.kind === "resume_session") {
+				const inputBlocks = plan.input.flatMap(m => contentToPromptBlocks(m.content));
+				if (inputBlocks.length === 0) {
 					throw new Error("Antigravity CLI has nothing new to send for this request");
 				}
-				this.#sendPrompt(replayBlocks);
+				this.#sendPrompt(inputBlocks);
+			} else {
+				if (!freshPromptBlocks?.length) {
+					throw new Error("Antigravity CLI has nothing new to send for this request");
+				}
+				this.#sendPrompt(freshPromptBlocks);
 			}
 
 			await req.done.promise;
@@ -1079,14 +1087,6 @@ export class AgyAcpHost {
 				"Antigravity CLI did not exit",
 				{ schedule: this.#schedule },
 			).catch(() => undefined);
-		}
-		if (this.#clonedConversations.size > 0) {
-			await Promise.all(
-				[...this.#clonedConversations].map(id =>
-					removeConversationFiles(this.#geminiDir, id).catch(() => undefined),
-				),
-			);
-			this.#clonedConversations.clear();
 		}
 	}
 
@@ -1233,11 +1233,16 @@ export class AgyAcpHost {
 		const loadToken = Symbol("load");
 		this.#loadingToken = loadToken;
 		try {
-			const info = await transport.transport.client.loadSession({
+			const params = {
 				sessionId,
 				cwd,
 				systemPrompt: systemPrompt || undefined,
-			});
+				mcpServers: transport.transport.mcpServers,
+				additionalDirectories: transport.transport.additionalDirectories,
+			};
+			const info = transport.transport.client.resumeSession
+				? await transport.transport.client.resumeSession(params)
+				: await transport.transport.client.loadSession(params);
 			if (
 				this.#transport !== transport ||
 				this.#activeRequest !== req ||
@@ -1667,15 +1672,6 @@ export class AgyAcpHost {
 		const transcript = [...req.messages, req.writer.output];
 		const digest = computeTranscriptDigest(transcript);
 		const sessionId = this.#session?.id;
-		let checkpoint: AgyProviderPayload["checkpoint"];
-		if (sessionId) {
-			try {
-				checkpoint = recordConversationCheckpoint(this.#geminiDir, sessionId, digest);
-			} catch {
-				// Mock transports or non-persisted DBs simply omit the SQLite checkpoint.
-			}
-		}
-
 		const stopReason = res.stopReason === "max_tokens" ? "length" : "stop";
 		const accountHash = this.#currentAccountHash();
 		req.writer.finish(
@@ -1685,7 +1681,6 @@ export class AgyAcpHost {
 						type: PROVIDER_PAYLOAD_TYPE,
 						conversationId: sessionId,
 						digest,
-						...(checkpoint ? { checkpoint } : {}),
 						...(accountHash ? { accountHash } : {}),
 					}
 				: undefined,

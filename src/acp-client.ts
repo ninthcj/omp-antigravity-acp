@@ -23,6 +23,13 @@ export interface AcpSessionInfo {
 	configOptions?: AcpConfigOption[];
 }
 
+export interface AcpMcpHttpServer {
+	type: "http";
+	name: string;
+	url: string;
+	headers: Array<{ name: string; value: string }>;
+}
+
 export interface AcpPromptResponse {
 	stopReason?: string;
 	usage?: {
@@ -124,11 +131,19 @@ export class AcpClient {
 		return isPlainObject(res) ? res : {};
 	}
 
-	async newSession(params: { cwd: string; systemPrompt?: string }): Promise<AcpSessionInfo> {
+	async newSession(params: {
+		cwd: string;
+		systemPrompt?: string;
+		mcpServers?: AcpMcpHttpServer[];
+		additionalDirectories?: string[];
+	}): Promise<AcpSessionInfo> {
 		const meta = buildSystemPromptMeta(params.systemPrompt);
 		const res = await this.request("session/new", {
 			cwd: params.cwd,
-			mcpServers: [],
+			mcpServers: params.mcpServers ?? [],
+			...(params.additionalDirectories?.length
+				? { additionalDirectories: params.additionalDirectories }
+				: {}),
 			...(meta ? { _meta: meta } : {}),
 		});
 		if (!isPlainObject(res) || typeof res.sessionId !== "string") {
@@ -140,16 +155,56 @@ export class AcpClient {
 		};
 	}
 
+	async resumeSession(params: {
+		sessionId: string;
+		cwd: string;
+		systemPrompt?: string;
+		mcpServers?: AcpMcpHttpServer[];
+		additionalDirectories?: string[];
+	}): Promise<AcpSessionInfo> {
+		const meta = buildSystemPromptMeta(params.systemPrompt);
+		try {
+			const res = await this.request("session/resume", {
+				sessionId: params.sessionId,
+				cwd: params.cwd,
+				mcpServers: params.mcpServers ?? [],
+				...(params.additionalDirectories?.length
+					? { additionalDirectories: params.additionalDirectories }
+					: {}),
+				...(meta ? { _meta: meta } : {}),
+			});
+			if (!isPlainObject(res)) {
+				throw new Error("ACP session/resume returned an invalid response");
+			}
+			const resolvedId =
+				typeof res.sessionId === "string" && res.sessionId.length > 0 ? res.sessionId : params.sessionId;
+			return {
+				sessionId: resolvedId,
+				configOptions: Array.isArray(res.configOptions) ? (res.configOptions as AcpConfigOption[]) : undefined,
+			};
+		} catch (error) {
+			if (error && typeof error === "object" && "code" in error && error.code === -32601) {
+				return this.loadSession(params);
+			}
+			throw error;
+		}
+	}
+
 	async loadSession(params: {
 		sessionId: string;
 		cwd: string;
 		systemPrompt?: string;
+		mcpServers?: AcpMcpHttpServer[];
+		additionalDirectories?: string[];
 	}): Promise<AcpSessionInfo> {
 		const meta = buildSystemPromptMeta(params.systemPrompt);
 		const res = await this.request("session/load", {
 			sessionId: params.sessionId,
 			cwd: params.cwd,
-			mcpServers: [],
+			mcpServers: params.mcpServers ?? [],
+			...(params.additionalDirectories?.length
+				? { additionalDirectories: params.additionalDirectories }
+				: {}),
 			...(meta ? { _meta: meta } : {}),
 		});
 		if (!isPlainObject(res)) {
@@ -158,6 +213,29 @@ export class AcpClient {
 		const resolvedId = typeof res.sessionId === "string" && res.sessionId.length > 0 ? res.sessionId : params.sessionId;
 		return {
 			sessionId: resolvedId,
+			configOptions: Array.isArray(res.configOptions) ? (res.configOptions as AcpConfigOption[]) : undefined,
+		};
+	}
+
+	async forkSession(params: {
+		sessionId: string;
+		cwd: string;
+		mcpServers?: AcpMcpHttpServer[];
+		additionalDirectories?: string[];
+	}): Promise<AcpSessionInfo> {
+		const res = await this.request("session/fork", {
+			sessionId: params.sessionId,
+			cwd: params.cwd,
+			mcpServers: params.mcpServers ?? [],
+			...(params.additionalDirectories?.length
+				? { additionalDirectories: params.additionalDirectories }
+				: {}),
+		});
+		if (!isPlainObject(res) || typeof res.sessionId !== "string") {
+			throw new Error("ACP session/fork did not return a sessionId");
+		}
+		return {
+			sessionId: res.sessionId,
 			configOptions: Array.isArray(res.configOptions) ? (res.configOptions as AcpConfigOption[]) : undefined,
 		};
 	}

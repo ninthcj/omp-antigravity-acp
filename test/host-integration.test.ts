@@ -1,6 +1,4 @@
 import { describe, expect, test } from "bun:test";
-import { Database } from "bun:sqlite";
-import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -20,7 +18,6 @@ import type {
 	AcpSessionInfo,
 	AcpSessionUpdate,
 } from "../src/acp-client.ts";
-import { conversationDbPath } from "../src/conversation-store.ts";
 import {
 	AgyAcpHost,
 	type AcpClientLike,
@@ -105,8 +102,6 @@ interface MockTransportRecord {
 }
 
 interface MockHarnessOptions {
-	geminiDir?: string;
-	createDbOnNewSession?: boolean;
 	failLoadSession?: boolean;
 	hangInitialize?: boolean;
 	onStartTransportEnter?: () => void;
@@ -141,74 +136,6 @@ const DEFAULT_CONFIG_OPTIONS: AcpConfigOption[] = [
 		options: [{ value: "low" }, { value: "medium" }, { value: "high" }],
 	},
 ];
-
-function createAgySqliteDb(geminiDir: string, id: string, steps: number): void {
-	const dbPath = conversationDbPath(geminiDir, id);
-	const db = new Database(dbPath);
-	try {
-		db.exec(`
-			CREATE TABLE IF NOT EXISTS trajectory_meta (
-				cascade_id TEXT PRIMARY KEY,
-				trajectory_id TEXT
-			);
-			CREATE TABLE IF NOT EXISTS steps (
-				idx INTEGER PRIMARY KEY,
-				data BLOB NOT NULL
-			);
-			CREATE TABLE IF NOT EXISTS parent_references (
-				idx INTEGER PRIMARY KEY,
-				parent_idx INTEGER
-			);
-			CREATE TABLE IF NOT EXISTS gen_metadata (
-				idx INTEGER PRIMARY KEY,
-				data BLOB NOT NULL
-			);
-			CREATE TABLE IF NOT EXISTS executor_metadata (
-				idx INTEGER PRIMARY KEY,
-				data BLOB NOT NULL
-			);
-		`);
-		db.query("INSERT OR REPLACE INTO trajectory_meta (cascade_id, trajectory_id) VALUES (?, ?)").run(
-			id,
-			id,
-		);
-		for (let i = 0; i < steps; i++) {
-			db.query("INSERT OR REPLACE INTO steps (idx, data) VALUES (?, ?)").run(
-				i,
-				Buffer.from(`step-${i}`),
-			);
-			db.query("INSERT OR REPLACE INTO parent_references (idx, parent_idx) VALUES (?, ?)").run(
-				i,
-				i === 0 ? null : i - 1,
-			);
-		}
-		db.query("INSERT OR REPLACE INTO gen_metadata (idx, data) VALUES (0, ?)").run(Buffer.from("gen-0"));
-		db.query("INSERT OR REPLACE INTO executor_metadata (idx, data) VALUES (0, ?)").run(
-			Buffer.from("exec-0"),
-		);
-	} finally {
-		db.close();
-	}
-}
-
-function appendAgySqliteStep(geminiDir: string, id: string, idx: number): void {
-	const dbPath = conversationDbPath(geminiDir, id);
-	const db = new Database(dbPath);
-	try {
-		db.query("INSERT INTO steps (idx, data) VALUES (?, ?)").run(idx, Buffer.from(`step-${idx}`));
-		db.query("INSERT INTO parent_references (idx, parent_idx) VALUES (?, ?)").run(idx, idx - 1);
-		db.query("INSERT INTO gen_metadata (idx, data) VALUES (?, ?)").run(
-			idx,
-			Buffer.from(`gen-${idx}`),
-		);
-		db.query("INSERT INTO executor_metadata (idx, data) VALUES (?, ?)").run(
-			idx,
-			Buffer.from(`exec-${idx}`),
-		);
-	} finally {
-		db.close();
-	}
-}
 
 function createMockTransportFactory(options: MockHarnessOptions = {}) {
 	const transports: MockTransportRecord[] = [];
@@ -264,9 +191,6 @@ function createMockTransportFactory(options: MockHarnessOptions = {}) {
 				record.newSessionCalls.push(req);
 				sessionCounter++;
 				const sessionId = `11111111-1111-4111-8111-${String(sessionCounter).padStart(12, "0")}`;
-				if (options.createDbOnNewSession && options.geminiDir) {
-					createAgySqliteDb(options.geminiDir, sessionId, 2);
-				}
 				return { sessionId, configOptions: DEFAULT_CONFIG_OPTIONS };
 			},
 			async loadSession(req): Promise<AcpSessionInfo> {
@@ -704,20 +628,13 @@ describe("AgyAcpHost integration suite (8 failure modes)", () => {
 		}
 	});
 
-	test("5. restores SQLite checkpoint via VACUUM INTO + session/load on rewind and cleans up clone on dispose", async () => {
-		const geminiDir = await mkdtemp(path.join(tmpdir(), "omp-agy-host-restore-"));
-		await mkdir(path.join(geminiDir, "antigravity-cli", "conversations"), { recursive: true });
+	test("5. resumes persisted conversationId on restart via session/resume and uses clean acp_system_prompt replay on in-session rewind", async () => {
 		const clock = new VirtualClock();
 		let stepNum = 0;
 
 		const { startTransport, transports } = createMockTransportFactory({
-			geminiDir,
-			createDbOnNewSession: true,
 			onPrompt(transport, call) {
 				stepNum++;
-				if (stepNum === 2) {
-					appendAgySqliteStep(geminiDir, call.sessionId, 2);
-				}
 				transport.emitUpdate(call.sessionId, {
 					sessionUpdate: "agent_message_chunk",
 					content: { type: "text", text: `Reply #${stepNum}` },
@@ -727,12 +644,15 @@ describe("AgyAcpHost integration suite (8 failure modes)", () => {
 		});
 
 		const host = new AgyAcpHost({
-			geminiDir,
 			startTransport,
 			schedule: clock.schedule,
 			disableAccountWatch: true,
 		});
-		let clonedDbPath: string | undefined;
+		const restartedHost = new AgyAcpHost({
+			startTransport,
+			schedule: clock.schedule,
+			disableAccountWatch: true,
+		});
 		try {
 			const m0 = userMsg("Turn 1 prompt", 1);
 			const a1 = await runStep(host, { systemPrompt: "sys", messages: [m0] });
@@ -740,31 +660,38 @@ describe("AgyAcpHost integration suite (8 failure modes)", () => {
 			const payload1 = (a1 as AssistantMessage & { providerPayload?: Record<string, unknown> })
 				.providerPayload;
 			expect(payload1?.type).toBe(PROVIDER_PAYLOAD_TYPE);
-			expect(payload1?.checkpoint).toEqual({ steps: 2, generations: 1, executions: 1 });
+			expect(typeof payload1?.conversationId).toBe("string");
+
+			// 5a. Restarted host resumes persisted conversationId directly via session/resume
+			const m1Restart = userMsg("Resumed Turn 2 prompt", 2);
+			const a2Restart = await runStep(restartedHost, {
+				systemPrompt: "sys",
+				messages: [m0, a1, m1Restart],
+			});
+			expect(a2Restart.stopReason).toBe("stop");
+			expect(transports[1]?.loadSessionCalls.length).toBe(1);
+			expect(transports[1]?.loadSessionCalls[0]?.sessionId).toBe(payload1?.conversationId);
+			expect(JSON.stringify(transports[1]?.prompts[0]?.prompt)).toContain("Resumed Turn 2 prompt");
 
 			const m1 = userMsg("Turn 2 prompt", 3);
 			const a2 = await runStep(host, { systemPrompt: "sys", messages: [m0, a1, m1] });
 			expect(a2.stopReason).toBe("stop");
 			expect(transports[0]?.loadSessionCalls.length).toBe(0);
 
-			// Rewind back to [m0, a1] and branch with a new Turn 2 prompt!
+			// 5b. In-session rewind back to [m0, a1] must NOT dirty-resume the session that already ran Turn 2;
+			// instead it starts a clean session with Turn 1 in acp_system_prompt and only the new prompt in USER_INPUT.
 			const m1Branch = userMsg("Branched Turn 2 prompt", 5);
 			const a2Branch = await runStep(host, { systemPrompt: "sys", messages: [m0, a1, m1Branch] });
 			expect(a2Branch.stopReason).toBe("stop");
-			expect(transports[0]?.loadSessionCalls.length).toBe(1);
-			const clonedId = transports[0]?.loadSessionCalls[0]?.sessionId;
-			expect(clonedId).toBeDefined();
-			expect(clonedId).not.toBe(payload1?.conversationId);
-			if (clonedId) {
-				clonedDbPath = conversationDbPath(geminiDir, clonedId);
-				expect(existsSync(clonedDbPath)).toBe(true);
-			}
+			expect(transports[0]?.loadSessionCalls.length).toBe(0);
+			expect(transports[0]?.newSessionCalls.length).toBe(2);
+			expect(transports[0]?.newSessionCalls[1]?.systemPrompt).toContain("Turn 1 prompt");
+			expect(transports[0]?.newSessionCalls[1]?.systemPrompt).not.toContain("Turn 2 prompt");
+			expect(JSON.stringify(transports[0]?.prompts.at(-1)?.prompt)).toContain("Branched Turn 2 prompt");
+			expect(JSON.stringify(transports[0]?.prompts.at(-1)?.prompt)).not.toContain("Turn 1 prompt");
 		} finally {
 			await host.dispose();
-			if (clonedDbPath) {
-				expect(existsSync(clonedDbPath)).toBe(false);
-			}
-			await rm(geminiDir, { recursive: true, force: true });
+			await restartedHost.dispose();
 		}
 	});
 
@@ -784,8 +711,6 @@ describe("AgyAcpHost integration suite (8 failure modes)", () => {
 		});
 
 		const { startTransport, transports } = createMockTransportFactory({
-			geminiDir,
-			createDbOnNewSession: true,
 			async onPrompt(transport, call) {
 				if (transport.index === 0) {
 					// Simulate external account switch mid-turn!
@@ -822,8 +747,9 @@ describe("AgyAcpHost integration suite (8 failure modes)", () => {
 			expect(transports[0]?.closed).toBe(true);
 			expect(transports[1]?.loadSessionCalls.length).toBe(0);
 			expect(transports[1]?.newSessionCalls.length).toBe(1);
-			// Replay checkpoint sent so context is preserved across account switch
-			expect(JSON.stringify(transports[1]?.prompts[0]?.prompt)).toContain("hello acct A");
+			// Replay checkpoint placed in acp_system_prompt (no 192KB cap); USER_INPUT carries only latest prompt
+			expect(transports[1]?.newSessionCalls[0]?.systemPrompt).toContain("hello acct A");
+			expect(JSON.stringify(transports[1]?.prompts[0]?.prompt)).toContain("hello acct B");
 		} finally {
 			await host.dispose();
 			monitor.dispose();
@@ -919,13 +845,9 @@ describe("AgyAcpHost integration suite (8 failure modes)", () => {
 	});
 
 	test("8. overrides system prompt on toolChoice='none' handoff requests and falls back to fresh replay if session/load fails", async () => {
-		const geminiDir = await mkdtemp(path.join(tmpdir(), "omp-agy-host-fallback-"));
-		await mkdir(path.join(geminiDir, "antigravity-cli", "conversations"), { recursive: true });
 		const clock = new VirtualClock();
 
 		const { startTransport, transports } = createMockTransportFactory({
-			geminiDir,
-			createDbOnNewSession: true,
 			failLoadSession: true,
 			onPrompt(transport, call) {
 				transport.emitUpdate(call.sessionId, {
@@ -937,7 +859,11 @@ describe("AgyAcpHost integration suite (8 failure modes)", () => {
 		});
 
 		const host = new AgyAcpHost({
-			geminiDir,
+			startTransport,
+			schedule: clock.schedule,
+			disableAccountWatch: true,
+		});
+		const restartedHost = new AgyAcpHost({
 			startTransport,
 			schedule: clock.schedule,
 			disableAccountWatch: true,
@@ -957,25 +883,20 @@ describe("AgyAcpHost integration suite (8 failure modes)", () => {
 			expect(handoffRes.stopReason).toBe("stop");
 			expect(transports[0]?.newSessionCalls[0]?.systemPrompt).toContain("NEVER call tools");
 
-			// Advance one more turn, then rewind to [m0, m1, handoffRes] so reconcile selects SQLite restore
-			const m2 = userMsg("Follow-up turn", 3);
-			const a2 = await runStep(host, {
-				systemPrompt: "sys",
-				messages: [m0, m1, handoffRes, m2],
-			});
-			expect(a2.stopReason).toBe("stop");
-
-			// Rewind when session/load fails -> attempts loadSession, restarts transport, and succeeds via fresh replay
-			const rewindRes = await runStep(host, {
+			// Restarted host attempts session/resume on handoffRes's conversationId;
+			// when resume fails, it restarts transport and succeeds via fresh acp_system_prompt replay.
+			const resumeRes = await runStep(restartedHost, {
 				systemPrompt: "sys",
 				messages: [m0, m1, handoffRes, userMsg("branch", 5)],
 			});
-			expect(rewindRes.stopReason).toBe("stop");
-			expect(transports[0]?.loadSessionCalls.length).toBe(1);
-			expect(transports.length).toBeGreaterThanOrEqual(2);
+			expect(resumeRes.stopReason).toBe("stop");
+			expect(transports[1]?.loadSessionCalls.length).toBe(1);
+			expect(transports.length).toBe(3);
+			expect(transports[2]?.newSessionCalls[0]?.systemPrompt).toContain("Work on feature");
+			expect(JSON.stringify(transports[2]?.prompts[0]?.prompt)).toContain("branch");
 		} finally {
 			await host.dispose();
-			await rm(geminiDir, { recursive: true, force: true });
+			await restartedHost.dispose();
 		}
 	});
 });

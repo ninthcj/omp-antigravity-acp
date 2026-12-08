@@ -1,5 +1,4 @@
 import { describe, expect, test } from "bun:test";
-import { Database } from "bun:sqlite";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -12,12 +11,6 @@ import {
 	readAgyAccountFingerprint,
 } from "../src/account-switch.ts";
 import {
-	cloneConversationAtCheckpoint,
-	conversationDbPath,
-	recordConversationCheckpoint,
-	removeConversationFiles,
-} from "../src/conversation-store.ts";
-import {
 	applyAcpUsageToOutput,
 	ensureBridgeAgent,
 	resolveEffectiveSystemPrompt,
@@ -27,6 +20,7 @@ import { parseAgyModelsOutput } from "../src/models.ts";
 import {
 	buildDetachedToolResultBlocks,
 	buildReplayPromptBlocks,
+	buildReplaySplit,
 	buildToolResultDelivery,
 	computeTranscriptDigest,
 	isTextElisionMatch,
@@ -246,7 +240,7 @@ describe("reconcileConversation, elision tolerance & replay/steering", () => {
 		}
 	});
 
-	test("detects rewind/compaction divergence and selects SQLite restore when checkpoint digest matches", () => {
+	test("detects restart/divergence and selects resume_session when conversationId digest matches", () => {
 		const m0 = userMsg("step 1", 1);
 		const baseA1 = assistantMsg([{ type: "text", text: "done 1" }], undefined, 2);
 		const digest1 = computeTranscriptDigest([m0, baseA1]);
@@ -256,7 +250,6 @@ describe("reconcileConversation, elision tolerance & replay/steering", () => {
 				type: PROVIDER_PAYLOAD_TYPE,
 				conversationId: "11111111-1111-4111-8111-111111111111",
 				digest: digest1,
-				checkpoint: { steps: 2, generations: 1, executions: 1 },
 				accountHash: "abc123",
 			},
 			2,
@@ -268,12 +261,12 @@ describe("reconcileConversation, elision tolerance & replay/steering", () => {
 		// Rewind to m0, a1 and ask a different follow-up
 		const rewound = [m0, a1, userMsg("different step 2", 5)];
 		const plan = reconcileConversation(rewound, synced);
-		expect(plan.kind).toBe("restore");
-		if (plan.kind === "restore") {
+		expect(plan.kind).toBe("resume_session");
+		if (plan.kind === "resume_session") {
 			expect(plan.conversationId).toBe("11111111-1111-4111-8111-111111111111");
 			expect(plan.accountHash).toBe("abc123");
-			expect(plan.replay.length).toBe(1);
-			expect(plan.replay[0]?.content).toBe("different step 2");
+			expect(plan.input.length).toBe(1);
+			expect(plan.input[0]?.content).toBe("different step 2");
 		}
 	});
 
@@ -373,125 +366,28 @@ describe("reconcileConversation, elision tolerance & replay/steering", () => {
 	});
 });
 
-describe("conversation-store SQLite checkpoint & VACUUM INTO clone", () => {
-	function createMockAgyDb(geminiDir: string, id: string): string {
-		const dbPath = conversationDbPath(geminiDir, id);
-		const db = new Database(dbPath);
-		try {
-			db.exec(`
-				CREATE TABLE trajectory_meta (
-					cascade_id TEXT PRIMARY KEY,
-					trajectory_id TEXT
-				);
-				CREATE TABLE steps (
-					idx INTEGER PRIMARY KEY,
-					data BLOB NOT NULL
-				);
-				CREATE TABLE parent_references (
-					idx INTEGER PRIMARY KEY,
-					parent_idx INTEGER
-				);
-				CREATE TABLE gen_metadata (
-					idx INTEGER PRIMARY KEY,
-					data BLOB NOT NULL
-				);
-				CREATE TABLE executor_metadata (
-					idx INTEGER PRIMARY KEY,
-					data BLOB NOT NULL
-				);
-			`);
-			db.query("INSERT INTO trajectory_meta (cascade_id, trajectory_id) VALUES (?, ?)").run(id, id);
-			db.query("INSERT INTO steps (idx, data) VALUES (0, ?), (1, ?)").run(
-				Buffer.from("step-0"),
-				Buffer.from("step-1"),
+describe("buildReplaySplit (systemCheckpoint + latest USER_INPUT)", () => {
+	test("places full >250KB history into systemCheckpoint without truncation and keeps latest prompt clean in promptBlocks", () => {
+		const messages: Message[] = [];
+		for (let i = 0; i < 30; i++) {
+			messages.push(userMsg(`历史-${i}: ${"历史内容".repeat(500)}`, i * 2 + 1));
+			messages.push(
+				assistantMsg([{ type: "text", text: `回复-${i}: ${"结果内容".repeat(500)}` }], undefined, i * 2 + 2),
 			);
-			db.query("INSERT INTO parent_references (idx, parent_idx) VALUES (0, NULL), (1, 0)").run();
-			db.query("INSERT INTO gen_metadata (idx, data) VALUES (0, ?)").run(
-				Buffer.from("gen-0"),
-			);
-			db.query("INSERT INTO executor_metadata (idx, data) VALUES (0, ?)").run(
-				Buffer.from("exec-0"),
-			);
-		} finally {
-			db.close();
 		}
-		return dbPath;
-	}
+		messages.push(userMsg("最新提问：SLICE_25_EXACT", 999));
 
-	test("records checkpoint, clones via VACUUM INTO, truncates later rows, and rejects tampered DBs", async () => {
-		const geminiDir = await mkdtemp(path.join(tmpdir(), "omp-agy-sqlite-"));
-		await mkdir(path.join(geminiDir, "antigravity-cli", "conversations"), { recursive: true });
-		const sourceId = "11111111-1111-4111-8111-111111111111";
-		const digest = "a".repeat(64);
-		let clonedId: string | undefined;
-		try {
-			const dbPath = createMockAgyDb(geminiDir, sourceId);
-			const cp = recordConversationCheckpoint(geminiDir, sourceId, digest);
-			expect(cp).toEqual({ steps: 2, generations: 1, executions: 1 });
+		const split = buildReplaySplit(messages);
+		expect(split.systemCheckpoint).toBeDefined();
+		expect(Buffer.byteLength(split.systemCheckpoint!, "utf8")).toBeGreaterThan(250_000);
+		expect(split.systemCheckpoint).toContain("<conversation-checkpoint>");
+		expect(split.systemCheckpoint).toContain("历史-0:");
+		expect(split.systemCheckpoint).toContain("回复-29:");
+		expect(split.systemCheckpoint).toContain("</conversation-checkpoint>");
 
-			// Simulate Turn 2 appending new rows after checkpoint
-			const db = new Database(dbPath);
-			try {
-				db.query("INSERT INTO steps (idx, data) VALUES (2, ?), (3, ?)").run(
-					Buffer.from("step-2-future"),
-					Buffer.from("step-3-future"),
-				);
-				db.query("INSERT INTO parent_references (idx, parent_idx) VALUES (2, 1), (3, 2)").run();
-				db.query("INSERT INTO gen_metadata (idx, data) VALUES (1, ?)").run(
-					Buffer.from("gen-1-future"),
-				);
-				db.query("INSERT INTO executor_metadata (idx, data) VALUES (1, ?)").run(
-					Buffer.from("exec-1-future"),
-				);
-			} finally {
-				db.close();
-			}
-
-			// Clone at Turn 1 checkpoint
-			clonedId = cloneConversationAtCheckpoint(geminiDir, sourceId, cp, digest);
-			expect(clonedId).not.toBe(sourceId);
-			const clonedPath = conversationDbPath(geminiDir, clonedId);
-			expect(existsSync(clonedPath)).toBe(true);
-
-			const clonedDb = new Database(clonedPath, { readonly: true });
-			try {
-				const meta = clonedDb
-					.query("SELECT cascade_id, trajectory_id FROM trajectory_meta")
-					.get() as { cascade_id: string; trajectory_id: string };
-				expect(meta.cascade_id).toBe(clonedId);
-				expect(meta.trajectory_id).not.toBe(sourceId);
-				expect(meta.trajectory_id.length).toBe(36);
-				const stepRows = clonedDb.query("SELECT idx FROM steps ORDER BY idx").all() as Array<{ idx: number }>;
-				expect(stepRows.map(r => r.idx)).toEqual([0, 1]);
-				const genRows = clonedDb
-					.query("SELECT idx FROM gen_metadata ORDER BY idx")
-					.all() as Array<{ idx: number }>;
-				expect(genRows.map(r => r.idx)).toEqual([0]);
-				const execRows = clonedDb
-					.query("SELECT idx FROM executor_metadata ORDER BY idx")
-					.all() as Array<{ idx: number }>;
-				expect(execRows.map(r => r.idx)).toEqual([0]);
-			} finally {
-				clonedDb.close();
-			}
-
-			// Tampering with step 0 must fail fingerprint verification
-			const tamperDb = new Database(dbPath);
-			try {
-				tamperDb.query("UPDATE steps SET data = ? WHERE idx = 0").run(Buffer.from("tampered"));
-			} finally {
-				tamperDb.close();
-			}
-			expect(() => cloneConversationAtCheckpoint(geminiDir, sourceId, cp, digest)).toThrow(
-				/no longer matches/i,
-			);
-
-			// Cleanup removes cloned DB files
-			await removeConversationFiles(geminiDir, clonedId);
-			expect(existsSync(clonedPath)).toBe(false);
-		} finally {
-			await rm(geminiDir, { recursive: true, force: true });
-		}
+		const promptText = split.promptBlocks.map(b => (b.type === "text" ? b.text : "")).join("\n");
+		expect(promptText).toBe("最新提问：SLICE_25_EXACT");
+		expect(split.omittedBytes).toBe(0);
 	});
 });
 
@@ -566,88 +462,79 @@ describe("applyAcpUsageToOutput & resolveEffectiveSystemPrompt", () => {
 	});
 });
 
-describe("McpBridge framing, backpressure & disconnect propagation", () => {
-	test("handles initialize, tools/list, large >512KB responses, conversation_id extraction, and onDisconnect", async () => {
-		const bigPayload = "Z".repeat(600_000);
+describe("McpBridge Streamable HTTP MCP server & SSE progress keepalive", () => {
+	test("enforces token auth, serves initialize/tools/list/tools/call, and streams SSE notifications/progress", async () => {
 		const seenCalls: Array<{ name: string; conversationId?: string }> = [];
-		const disconnected = Promise.withResolvers<void>();
 		const bridge = new McpBridge(
-			[
-				{ name: "read", description: "read file", inputSchema: { type: "object", properties: {} } },
-				{ name: "big", description: "big response", inputSchema: { type: "object", properties: {} } },
-			],
+			[{ name: "big", description: "big tool", inputSchema: { type: "object", properties: {} } }],
 			async (name, _args, conversationId) => {
 				seenCalls.push({ name, conversationId });
-				return {
-					content: [{ type: "text", text: name === "big" ? bigPayload : `called:${name}` }],
-				};
+				await Bun.sleep(60);
+				return { content: [{ type: "text", text: `called:${name}` }] };
 			},
-			() => disconnected.resolve(),
+			{ progressKeepaliveMs: 25 },
 		);
-		const received: Record<string, unknown>[] = [];
-		let buffer = "";
-		let waiter: { target: number; resolve: () => void } | undefined;
-		const waitForCount = (target: number): Promise<void> => {
-			if (received.length >= target) return Promise.resolve();
-			const deferred = Promise.withResolvers<void>();
-			waiter = { target, resolve: deferred.resolve };
-			return deferred.promise;
+
+		const authHeaders = {
+			"content-type": "application/json",
+			"x-omp-bridge-token": bridge.token,
 		};
 
-		const socket = await Bun.connect({
-			hostname: "127.0.0.1",
-			port: bridge.port,
-			socket: {
-				data(_sock, chunk) {
-					buffer += new TextDecoder().decode(chunk);
-					for (let nl = buffer.indexOf("\n"); nl >= 0; nl = buffer.indexOf("\n")) {
-						const line = buffer.slice(0, nl).trim();
-						buffer = buffer.slice(nl + 1);
-						if (!line) continue;
-						received.push(JSON.parse(line) as Record<string, unknown>);
-						if (waiter && received.length >= waiter.target) {
-							const done = waiter.resolve;
-							waiter = undefined;
-							done();
-						}
-					}
-				},
-			},
-		});
-
 		try {
-			socket.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize" })}\n`);
-			await waitForCount(1);
-			const initFrame = received[0];
-			expect(initFrame?.id).toBe(1);
-			expect(initFrame && "result" in initFrame).toBe(true);
+			const unauth = await fetch(bridge.url, {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize" }),
+			});
+			expect(unauth.status).toBe(403);
 
-			socket.write(`${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" })}\n`);
-			await waitForCount(2);
-			expect(JSON.stringify(received[1])).toContain("\"big\"");
+			const initRes = await fetch(bridge.url, {
+				method: "POST",
+				headers: authHeaders,
+				body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize" }),
+			});
+			expect(initRes.status).toBe(200);
+			const initJson = (await initRes.json()) as { id: number; result: { capabilities: unknown } };
+			expect(initJson.id).toBe(1);
+			expect(initJson.result.capabilities).toBeDefined();
 
-			socket.write(
-				`${JSON.stringify({
+			const listRes = await fetch(bridge.url, {
+				method: "POST",
+				headers: authHeaders,
+				body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }),
+			});
+			expect(await listRes.text()).toContain("\"big\"");
+
+			const callRes = await fetch(bridge.url, {
+				method: "POST",
+				headers: { ...authHeaders, accept: "application/json, text/event-stream" },
+				body: JSON.stringify({
 					jsonrpc: "2.0",
 					id: 3,
 					method: "tools/call",
 					params: {
 						name: "big",
 						arguments: {},
-						_meta: { "antigravity.google/conversation_id": "conv-42" },
+						_meta: {
+							"antigravity.google/conversation_id": "conv-42",
+							progressToken: "pt-1",
+						},
 					},
-				})}\n`,
-			);
-			await waitForCount(3);
+				}),
+			});
+			expect(callRes.headers.get("content-type")).toContain("text/event-stream");
+			const sseBody = await callRes.text();
 			expect(seenCalls).toEqual([{ name: "big", conversationId: "conv-42" }]);
-			expect(JSON.stringify(received[2])).toContain(bigPayload);
+			expect(sseBody).toContain("notifications/progress");
+			expect(sseBody).toContain("pt-1");
+			expect(sseBody).toContain("called:big");
 
-			socket.write(`${JSON.stringify({ jsonrpc: "2.0", id: 4, method: "unknown/method" })}\n`);
-			await waitForCount(4);
-			expect(JSON.stringify(received[3])).toContain("-32601");
-
-			socket.end();
-			await disconnected.promise;
+			const unknownRes = await fetch(bridge.url, {
+				method: "POST",
+				headers: authHeaders,
+				body: JSON.stringify({ jsonrpc: "2.0", id: 4, method: "unknown/method" }),
+			});
+			expect(await unknownRes.text()).toContain("-32601");
 		} finally {
 			bridge.close();
 		}
