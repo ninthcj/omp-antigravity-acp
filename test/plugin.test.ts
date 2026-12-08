@@ -25,6 +25,7 @@ import {
 	buildReplayPromptBlocks,
 	buildReplaySplit,
 	buildToolResultDelivery,
+	computeMaxSystemCheckpointBytes,
 	computeTranscriptDigest,
 	isTextElisionMatch,
 	MCP_INLINE_TOOL_RESULT_BYTES,
@@ -705,6 +706,29 @@ describe("OMP feature compatibility fixes", () => {
 				b => b.type === "text" && b.text.includes("Continue from the latest tool result"),
 			),
 		).toBe(true);
+	});
+
+	test("buildReplaySplit bounds systemCheckpoint to context budget newest-first so agy never hits maxMessageTokens=0", () => {
+		const hugeOld = "OLD_PAYLOAD_".repeat(5000); // ~60KB
+		const messages: Message[] = [
+			userMsg("Very old turn", 1),
+			assistantMsg([{ type: "toolCall", id: "tc-old", name: "read", arguments: { path: "old.txt" } }], undefined, 2),
+			toolResultMsg("tc-old", "read", hugeOld, false, 3),
+			userMsg("Recent turn", 4),
+			assistantMsg([{ type: "text", text: "Recent answer" }], undefined, 5),
+			userMsg("Latest question", 6),
+		];
+		const split = buildReplaySplit(messages, 4_000);
+		expect(split.systemCheckpoint).toBeDefined();
+		expect(Buffer.byteLength(split.systemCheckpoint!, "utf8")).toBeLessThanOrEqual(4_200);
+		expect(split.systemCheckpoint).toContain("Recent answer");
+		expect(split.systemCheckpoint).toContain("earlier conversation history omitted");
+		expect(split.systemCheckpoint).not.toContain(hugeOld);
+		expect(split.omittedBytes).toBeGreaterThan(50_000);
+		expect(JSON.stringify(split.promptBlocks)).toContain("Latest question");
+
+		expect(computeMaxSystemCheckpointBytes(1_000_000, 50_000)).toBe(1_200_000);
+		expect(computeMaxSystemCheckpointBytes(200_000, 20_000)).toBe(230_000);
 	});
 
 	test("resolveAgyModelValue clamps effort levels and falls back to defaultLevel on suffixed rosters", () => {

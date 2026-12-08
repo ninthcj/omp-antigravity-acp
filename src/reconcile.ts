@@ -574,6 +574,27 @@ const CHECKPOINT_HEADER =
 const CHECKPOINT_CONTINUATION_PROMPT =
 	"Continue from the latest tool result or state recorded in <conversation-checkpoint> without repeating completed tool calls.";
 
+/**
+ * Conservative byte budget for `<conversation-checkpoint>` inside `acp_system_prompt`.
+ * Derived from `contextWindow * 0.50 * 2.5 bytes/token` minus base system prompt bytes,
+ * guaranteeing `agy`'s `maxMessageTokens` (contextWindow - systemPromptTokens - output/tools)
+ * always stays strongly positive even on uncompacted multi-megabyte sessions.
+ */
+export const DEFAULT_MAX_SYSTEM_CHECKPOINT_BYTES = 1_000_000;
+const MIN_SYSTEM_CHECKPOINT_BYTES = 64_000;
+
+export function computeMaxSystemCheckpointBytes(
+	contextWindow: number | undefined,
+	baseSystemPromptBytes = 0,
+): number {
+	const windowTokens =
+		typeof contextWindow === "number" && Number.isFinite(contextWindow) && contextWindow > 0
+			? contextWindow
+			: 200_000;
+	const totalSystemBudgetBytes = Math.floor(windowTokens * 0.5 * 2.5);
+	return Math.max(MIN_SYSTEM_CHECKPOINT_BYTES, totalSystemBudgetBytes - Math.max(0, baseSystemPromptBytes));
+}
+
 export interface ReplayPromptResult {
 	blocks: AcpPromptBlock[];
 	totalBytes: number;
@@ -598,29 +619,75 @@ export interface ReplaySplitResult {
  * - Trailing user/developer messages go into `promptBlocks` (`USER_INPUT`), so the user's
  *   latest request is never crowded out or silently truncated by historical replay.
  */
-export function buildReplaySplit(messages: readonly Message[]): ReplaySplitResult {
+export function buildReplaySplit(
+	messages: readonly Message[],
+	maxCheckpointBytes = DEFAULT_MAX_SYSTEM_CHECKPOINT_BYTES,
+): ReplaySplitResult {
 	let splitIdx = messages.length;
 	while (splitIdx > 0 && isUserOrDeveloperMessage(messages[splitIdx - 1]!)) {
 		splitIdx--;
 	}
 
 	let systemCheckpoint: string | undefined;
+	let checkpointOmittedBytes = 0;
 	const historicalImages: AcpPromptBlock[] = [];
 
 	if (splitIdx > 0) {
-		const parts: string[] = [CHECKPOINT_HEADER];
-		for (const msg of messages.slice(0, splitIdx)) {
+		const footerText = "</conversation-checkpoint>";
+		const framingBytes =
+			Buffer.byteLength(CHECKPOINT_HEADER, "utf8") +
+			Buffer.byteLength(footerText, "utf8") +
+			128;
+		const budget = Math.max(framingBytes + 1024, maxCheckpointBytes);
+
+		const renderedMessages = messages.slice(0, splitIdx).map(msg => {
 			const rendered = renderReplayMessageBlocks(msg);
+			const textParts: string[] = [];
+			const images: AcpPromptBlock[] = [];
 			for (const block of rendered) {
 				if (block.type === "text") {
-					parts.push(block.text);
+					textParts.push(block.text);
 				} else {
-					historicalImages.push(block);
-					parts.push("[image attached in prompt]");
+					images.push(block);
+					textParts.push("[image attached in prompt]");
 				}
 			}
+			const text = textParts.join("\n");
+			return { text, bytes: Buffer.byteLength(text, "utf8") + 1, images };
+		});
+
+		const keptReversed: Array<{ text: string; images: AcpPromptBlock[] }> = [];
+		let usedBytes = framingBytes;
+		for (let i = renderedMessages.length - 1; i >= 0; i--) {
+			const entry = renderedMessages[i]!;
+			if (usedBytes + entry.bytes <= budget) {
+				keptReversed.push({ text: entry.text, images: entry.images });
+				usedBytes += entry.bytes;
+				continue;
+			}
+			const remaining = budget - usedBytes;
+			if (keptReversed.length === 0 && remaining > 512) {
+				const truncated = truncateUtf8HeadTail(entry.text, remaining - 64);
+				keptReversed.push({ text: truncated.text, images: entry.images });
+				checkpointOmittedBytes += truncated.omittedBytes;
+				usedBytes = budget;
+			} else {
+				checkpointOmittedBytes += entry.bytes;
+			}
 		}
-		parts.push("</conversation-checkpoint>");
+		keptReversed.reverse();
+
+		const parts: string[] = [CHECKPOINT_HEADER];
+		if (checkpointOmittedBytes > 0) {
+			parts.push(
+				`[... earlier conversation history omitted (~${Math.max(1, Math.round(checkpointOmittedBytes / 1024))} KB) to fit model context budget ...]`,
+			);
+		}
+		for (const item of keptReversed) {
+			parts.push(item.text);
+			historicalImages.push(...item.images);
+		}
+		parts.push(footerText);
 		systemCheckpoint = parts.join("\n");
 	}
 
@@ -636,7 +703,7 @@ export function buildReplaySplit(messages: readonly Message[]): ReplaySplitResul
 	return {
 		...(systemCheckpoint ? { systemCheckpoint } : {}),
 		promptBlocks: bounded.blocks,
-		omittedBytes: bounded.omittedBytes,
+		omittedBytes: checkpointOmittedBytes + bounded.omittedBytes,
 	};
 }
 

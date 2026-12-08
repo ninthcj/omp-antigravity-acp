@@ -42,6 +42,7 @@ import {
 	buildDetachedToolResultBlocks,
 	buildReplaySplit,
 	buildToolResultDelivery,
+	computeMaxSystemCheckpointBytes,
 	computeTranscriptDigest,
 	contentToPromptBlocks,
 	DEFAULT_MAX_REPLAY_BYTES,
@@ -1161,7 +1162,11 @@ export class AgyAcpHost {
 			let freshPromptBlocks: AcpPromptBlock[] | undefined;
 
 			if (plan.kind === "fresh") {
-				const split = buildReplaySplit(plan.replay);
+				const maxCheckpointBytes = computeMaxSystemCheckpointBytes(
+					model.contextWindow,
+					Buffer.byteLength(systemPrompt, "utf8"),
+				);
+				const split = buildReplaySplit(plan.replay, maxCheckpointBytes);
 				freshPromptBlocks = split.promptBlocks;
 				const effectiveSystemPrompt = split.systemCheckpoint
 					? systemPrompt
