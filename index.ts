@@ -27,6 +27,70 @@ const BUNDLED_CATALOG_PROVIDERS = [
 
 const SESSION_STATE_KEY_PREFIX = `${API_ID}:host:`;
 const MAX_FALLBACK_IDLE_HOSTS = 6;
+// Matches OMP SubagentWorker idle lifetime so worker-thread subagents without
+// `providerSessionState` reclaim their ~340MB agy process promptly (resuming via
+// ACP `session/resume` if woken later).
+const FALLBACK_HOST_IDLE_MS = 60_000;
+
+class StepSemaphore {
+	#inFlight = 0;
+	readonly #limit: number;
+	readonly #waiters: Array<{ resolve: () => void; reject: (err: Error) => void }> = [];
+
+	constructor(limit: number) {
+		this.#limit = limit;
+	}
+
+	acquire(signal?: AbortSignal): Promise<void> {
+		if (signal?.aborted) {
+			const err = new Error("Request was aborted");
+			err.name = "AbortError";
+			return Promise.reject(err);
+		}
+		if (this.#inFlight < this.#limit) {
+			this.#inFlight++;
+			return Promise.resolve();
+		}
+		return new Promise<void>((resolve, reject) => {
+			const waiter = {
+				resolve: () => {
+					signal?.removeEventListener("abort", onAbort);
+					this.#inFlight++;
+					resolve();
+				},
+				reject: (err: Error) => {
+					signal?.removeEventListener("abort", onAbort);
+					reject(err);
+				},
+			};
+			const onAbort = () => {
+				const idx = this.#waiters.indexOf(waiter);
+				if (idx >= 0) this.#waiters.splice(idx, 1);
+				const err = new Error("Request was aborted");
+				err.name = "AbortError";
+				reject(err);
+			};
+			signal?.addEventListener("abort", onAbort, { once: true });
+			this.#waiters.push(waiter);
+		});
+	}
+
+	release(): void {
+		if (this.#inFlight > 0) this.#inFlight--;
+		while (this.#inFlight < this.#limit && this.#waiters.length > 0) {
+			const next = this.#waiters.shift()!;
+			next.resolve();
+		}
+	}
+}
+
+function createOptionalConcurrencyGate(): StepSemaphore | undefined {
+	const raw = process.env.PI_AGY_MAX_CONCURRENCY?.trim();
+	if (!raw) return undefined;
+	const parsed = Number.parseInt(raw, 10);
+	if (!Number.isFinite(parsed) || parsed <= 0) return undefined;
+	return new StepSemaphore(parsed);
+}
 
 type ProviderSessionStateMap = Map<string, unknown>;
 
@@ -140,6 +204,7 @@ function isEphemeralRequest(
 
 export default function (pi: ExtensionAPI) {
 	const fallbackHosts = new Map<string, AgyAcpHost>();
+	const concurrencyGate = createOptionalConcurrencyGate();
 	let warnedHashline = false;
 	let activeCalculateCost: CostCalculator = fallbackCalculateCost;
 	void loadCatalogHelpers().then(helpers => {
@@ -196,7 +261,7 @@ export default function (pi: ExtensionAPI) {
 			return { host, ephemeral: false };
 		}
 
-		// Fallback path when `providerSessionState` is not supplied by the caller.
+		// Fallback path when `providerSessionState` is not supplied (e.g. worker-thread subagents).
 		const key = sessionId!;
 		evictFallbackIdleHosts(key);
 		const existing = fallbackHosts.get(key);
@@ -206,7 +271,16 @@ export default function (pi: ExtensionAPI) {
 			}
 			return { host: existing, ephemeral: false };
 		}
-		const host = new AgyAcpHost({ calculateCost: calculateCostProxy });
+		const host: AgyAcpHost = new AgyAcpHost({
+			calculateCost: calculateCostProxy,
+			idleStopMs: FALLBACK_HOST_IDLE_MS,
+			onIdleStop: () => {
+				if (fallbackHosts.get(key) === host && !host.hasPendingTurn) {
+					fallbackHosts.delete(key);
+					void host.dispose();
+				}
+			},
+		});
 		fallbackHosts.set(key, host);
 		return { host, ephemeral: false };
 	};
@@ -234,10 +308,45 @@ export default function (pi: ExtensionAPI) {
 			const stream = new AssistantMessageEventStream();
 			const extOptions = options as ExtendedStreamOptions | undefined;
 			const { host, ephemeral } = acquireHost(context, extOptions);
-			const run = host.step(model, context, extOptions, stream);
-			if (ephemeral) {
-				void run.finally(() => host.dispose());
-			}
+			const run = (async () => {
+				let acquired = false;
+				try {
+					if (concurrencyGate) {
+						await concurrencyGate.acquire(extOptions?.signal);
+						acquired = true;
+					}
+					await host.step(model, context, extOptions, stream);
+				} catch (error) {
+					const aborted =
+						extOptions?.signal?.aborted ||
+						(error instanceof Error && error.name === "AbortError");
+					const msg = error instanceof Error ? error.message : String(error);
+					const failed: AssistantMessage = {
+						role: "assistant",
+						content: [],
+						api: model.api,
+						provider: model.provider,
+						model: model.id,
+						usage: {
+							input: 0,
+							output: 0,
+							cacheRead: 0,
+							cacheWrite: 0,
+							totalTokens: 0,
+							cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+						},
+						stopReason: aborted ? "aborted" : "error",
+						errorMessage: msg,
+						timestamp: Date.now(),
+					};
+					stream.push({ type: "error", reason: aborted ? "aborted" : "error", error: failed });
+					stream.end(failed);
+				} finally {
+					if (acquired) concurrencyGate?.release();
+					if (ephemeral) await host.dispose();
+				}
+			})();
+			void run;
 			return stream;
 		},
 	});

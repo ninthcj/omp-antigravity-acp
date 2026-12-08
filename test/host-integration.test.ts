@@ -899,4 +899,89 @@ describe("AgyAcpHost integration suite (8 failure modes)", () => {
 			await restartedHost.dispose();
 		}
 	});
+
+	test("9. recovers cleanly from toolResult-tail cold replay, validates tool args, and invokes onIdleStop", async () => {
+		const clock = new VirtualClock();
+		let idleStopped = 0;
+		let invalidArgReply: { content: Array<{ type: string; text?: string }>; isError?: boolean } | undefined;
+
+		const { startTransport, transports } = createMockTransportFactory({
+			async onPrompt(transport, call) {
+				if (transport.prompts.length === 1) {
+					// Simulate invalid tool call (missing required field `path`) followed by text recovery
+					transport.emitUpdate(call.sessionId, {
+						sessionUpdate: "tool_call",
+						title: "mcp_omp_read",
+					});
+					invalidArgReply = await transport.callTool("read", {}, call.sessionId);
+					transport.emitUpdate(call.sessionId, {
+						sessionUpdate: "agent_message_chunk",
+						content: { type: "text", text: "Recovered after arg error" },
+					});
+					call.resolve({ stopReason: "end_turn" });
+					return;
+				}
+				transport.emitUpdate(call.sessionId, {
+					sessionUpdate: "agent_message_chunk",
+					content: { type: "text", text: "Continued from toolResult" },
+				});
+				call.resolve({ stopReason: "end_turn" });
+			},
+		});
+
+		const host = new AgyAcpHost({
+			startTransport,
+			schedule: clock.schedule,
+			disableAccountWatch: true,
+			idleStopMs: 60_000,
+			onIdleStop: () => {
+				idleStopped++;
+			},
+		});
+
+		try {
+			// 9a. Cold replay ending with toolResult (e.g. account switch or crash right after tool execution)
+			const m0 = userMsg("Inspect file", 1);
+			const a0 = {
+				role: "assistant",
+				content: [{ type: "toolCall", id: "tc-9", name: "read", arguments: { path: "a.txt" } }],
+				api: "omp-antigravity-acp",
+				provider: "antigravity-acp",
+				model: "gemini-4-neon",
+				usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+				stopReason: "toolUse",
+				timestamp: 2,
+			} as unknown as Message;
+			const tr0 = toolResultMsg("tc-9", "read", "file contents here", false, 3);
+
+			const res = await runStep(host, {
+				systemPrompt: "sys",
+				messages: [m0, a0, tr0],
+				tools: [
+					{
+						name: "read",
+						description: "Read file",
+						parameters: {
+							type: "object",
+							properties: { path: { type: "string" } },
+							required: ["path"],
+						},
+					} as unknown as NonNullable<Context["tools"]>[number],
+				],
+			});
+			expect(res.stopReason).toBe("stop");
+			expect(invalidArgReply?.isError).toBe(true);
+			expect(invalidArgReply?.content[0]?.text).toContain("missing required field");
+			expect(transports[0]?.newSessionCalls[0]?.systemPrompt).toContain("file contents here");
+			expect(JSON.stringify(transports[0]?.prompts[0]?.prompt)).toContain("Continue from the latest tool result");
+
+			// 9b. Idle timeout fires onIdleStop cleanly so worker fallbackHosts reclaim their process
+			expect(idleStopped).toBe(0);
+			clock.advance(60_001);
+			expect(idleStopped).toBe(1);
+			expect(transports[0]?.closed).toBe(true);
+		} finally {
+			await host.dispose();
+		}
+	});
 });

@@ -32,9 +32,28 @@ export interface McpBridgeOptions {
 }
 
 const DEFAULT_SERVER_NAME = "omp";
-const DEFAULT_PROGRESS_KEEPALIVE_MS = 15_000;
+const DEFAULT_PROGRESS_KEEPALIVE_MS = 5_000;
 const BRIDGE_TOKEN_HEADER = "x-omp-bridge-token";
 const MCP_SESSION_ID = "omp-antigravity-acp-bridge";
+
+const activeConfigDirs = new Set<string>();
+let exitCleanupRegistered = false;
+
+function registerConfigDirForExitCleanup(dir: string): void {
+	activeConfigDirs.add(dir);
+	if (exitCleanupRegistered) return;
+	exitCleanupRegistered = true;
+	process.once("exit", () => {
+		for (const candidate of activeConfigDirs) {
+			try {
+				rmSync(candidate, { recursive: true, force: true });
+			} catch {
+				// best-effort cleanup on process exit
+			}
+		}
+		activeConfigDirs.clear();
+	});
+}
 
 function deriveServerName(tools: readonly McpToolDefinition[], explicit?: string): string {
 	if (explicit) return explicit;
@@ -77,6 +96,9 @@ export class McpBridge {
 		this.#server = Bun.serve({
 			hostname: "127.0.0.1",
 			port: 0,
+			// Disable Bun's 10s default HTTP idle timeout so long-running OMP tool calls
+			// (bash builds, subagents, web_search, interactive ask forms) never drop early.
+			idleTimeout: 0,
 			fetch: req => this.#handleHttp(req),
 		});
 
@@ -108,6 +130,7 @@ export class McpBridge {
 				{ encoding: "utf8", mode: 0o600 },
 			);
 			this.#configDir = dir;
+			registerConfigDirForExitCleanup(dir);
 		}
 	}
 
@@ -149,6 +172,7 @@ export class McpBridge {
 			// ignore stop errors
 		}
 		if (this.#configDir) {
+			activeConfigDirs.delete(this.#configDir);
 			try {
 				rmSync(this.#configDir, { recursive: true, force: true });
 			} catch {

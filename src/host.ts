@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
 import type {
@@ -10,6 +10,7 @@ import type {
 	Message,
 	Model,
 	SimpleStreamOptions,
+	Tool,
 	ToolCall,
 } from "@oh-my-pi/pi-ai";
 import {
@@ -172,6 +173,7 @@ export interface AgyAcpHostOptions {
 	announcementTimeoutMs?: number;
 	startupTimeoutMs?: number;
 	idleStopMs?: number;
+	onIdleStop?: () => void;
 	maxReplayBytes?: number;
 	schedule?: TimerScheduler;
 	startTransport?: StartTransportFn;
@@ -195,6 +197,7 @@ interface ActiveSession {
 	systemKey: string;
 	loaded: boolean;
 	agyModels?: string[];
+	agyEfforts?: string[];
 	defaultEffort?: string;
 	agyModel?: string;
 	effort?: string;
@@ -253,9 +256,38 @@ function isPotentialApiErrorPrefix(line: string): boolean {
 function toProviderError(detail: string): Error {
 	const clean = detail.trim();
 	if (RATE_LIMIT_RE.test(clean)) {
-		return new RateLimitError(`Antigravity CLI rate limited: ${clean}`);
+		return new RateLimitError(`Antigravity CLI rate limited (429): ${clean}`);
 	}
 	return new Error(`Antigravity CLI error: ${clean}`);
+}
+
+const EFFORT_LADDER = ["minimal", "low", "medium", "high", "xhigh"] as const;
+
+function normalizeEffortLevel(level: string | undefined): string | undefined {
+	if (!level) return undefined;
+	const lower = level.trim().toLowerCase();
+	if (!lower) return undefined;
+	if (lower === "max") return "xhigh";
+	return lower;
+}
+
+function pickClosestEffort(requested: string | undefined, available: readonly string[]): string | undefined {
+	if (available.length === 0) return normalizeEffortLevel(requested);
+	const normalized = normalizeEffortLevel(requested);
+	if (normalized && available.includes(normalized)) return normalized;
+	if (normalized) {
+		const idx = EFFORT_LADDER.indexOf(normalized as (typeof EFFORT_LADDER)[number]);
+		if (idx >= 0) {
+			for (let i = idx - 1; i >= 0; i--) {
+				if (available.includes(EFFORT_LADDER[i]!)) return EFFORT_LADDER[i]!;
+			}
+			for (let i = idx + 1; i < EFFORT_LADDER.length; i++) {
+				if (available.includes(EFFORT_LADDER[i]!)) return EFFORT_LADDER[i]!;
+			}
+		}
+	}
+	if (available.includes("medium")) return "medium";
+	return available[0];
 }
 
 function extractDefaultEffort(options: AcpConfigOption[] | undefined): string | undefined {
@@ -266,20 +298,142 @@ function extractDefaultEffort(options: AcpConfigOption[] | undefined): string | 
 		: undefined;
 }
 
-function resolveAgyModelValue(
+export function resolveAgyModelValue(
 	model: Model<Api>,
 	reasoning: string | undefined,
 	agyModels: readonly string[] | undefined,
 ): string {
-	if (reasoning && agyModels) {
-		const suffixed = `${model.id}-${reasoning}`;
-		if (agyModels.includes(suffixed)) return suffixed;
+	if (!agyModels?.length || agyModels.includes(model.id)) {
+		return model.id;
 	}
-	return model.id;
+	const prefix = `${model.id}-`;
+	const advertisedLevels: string[] = [];
+	for (const candidate of agyModels) {
+		if (!candidate.startsWith(prefix)) continue;
+		const suffix = candidate.slice(prefix.length);
+		if (suffix) advertisedLevels.push(suffix);
+	}
+	if (advertisedLevels.length === 0) return model.id;
+	const defaultLevel = (model as { thinking?: { defaultLevel?: string } }).thinking?.defaultLevel;
+	const chosen = pickClosestEffort(reasoning ?? defaultLevel ?? "medium", advertisedLevels);
+	return chosen ? `${model.id}-${chosen}` : model.id;
 }
 
-function normalizeTools(context: Context, toolChoice: unknown): McpToolDefinition[] {
+export function extractForcedToolName(toolChoice: unknown): string | undefined {
+	if (!isPlainObject(toolChoice)) return undefined;
+	if ((toolChoice.type === "tool" || toolChoice.type === "function") && typeof toolChoice.name === "string" && toolChoice.name) {
+		return toolChoice.name;
+	}
+	if (
+		toolChoice.type === "function" &&
+		isPlainObject(toolChoice.function) &&
+		typeof toolChoice.function.name === "string" &&
+		toolChoice.function.name
+	) {
+		return toolChoice.function.name;
+	}
+	return undefined;
+}
+
+type ToolWireSchemaFn = (tool: Tool) => unknown;
+type NormalizeSchemaForMcpFn = (schema: unknown) => unknown;
+type ValidateJsonSchemaValueFn = (
+	schema: unknown,
+	value: unknown,
+) => { success: boolean; issues?: Array<{ path?: unknown[]; message?: string }> };
+
+let toolWireSchemaFn: ToolWireSchemaFn | undefined;
+let normalizeSchemaForMcpFn: NormalizeSchemaForMcpFn | undefined;
+let validateJsonSchemaValueFn: ValidateJsonSchemaValueFn | undefined;
+let piAiSchemaHelpersLoaded = false;
+
+async function ensurePiAiSchemaHelpers(): Promise<void> {
+	if (piAiSchemaHelpersLoaded) return;
+	piAiSchemaHelpersLoaded = true;
+	try {
+		const mod = (await import("@oh-my-pi/pi-ai")) as Record<string, unknown>;
+		if (typeof mod.toolWireSchema === "function") toolWireSchemaFn = mod.toolWireSchema as ToolWireSchemaFn;
+		if (typeof mod.normalizeSchemaForMCP === "function") {
+			normalizeSchemaForMcpFn = mod.normalizeSchemaForMCP as NormalizeSchemaForMcpFn;
+		}
+		if (typeof mod.validateJsonSchemaValue === "function") {
+			validateJsonSchemaValueFn = mod.validateJsonSchemaValue as ValidateJsonSchemaValueFn;
+		}
+	} catch {
+		// Standalone test environment without @oh-my-pi/pi-ai installed; built-in fallback applies.
+	}
+}
+
+function stripUnsupportedSchemaFields(node: unknown): unknown {
+	if (Array.isArray(node)) return node.map(stripUnsupportedSchemaFields);
+	if (!isPlainObject(node)) return node;
+	const out: Record<string, unknown> = {};
+	for (const [key, val] of Object.entries(node)) {
+		if (key === "$schema") continue;
+		out[key] = stripUnsupportedSchemaFields(val);
+	}
+	return out;
+}
+
+function normalizeToolSchema(tool: Tool): Record<string, unknown> {
+	let candidate: unknown = tool.parameters;
+	if (toolWireSchemaFn || normalizeSchemaForMcpFn) {
+		try {
+			const raw = toolWireSchemaFn ? toolWireSchemaFn(tool) : tool.parameters;
+			const normalized = normalizeSchemaForMcpFn ? normalizeSchemaForMcpFn(raw) : raw;
+			if (isPlainObject(normalized)) candidate = normalized;
+		} catch {
+			// Fall back to raw JSON schema if helper rejects custom/test tool shape.
+		}
+	}
+	if (!isPlainObject(candidate)) {
+		return { type: "object", properties: {} };
+	}
+	const cleaned = stripUnsupportedSchemaFields(candidate) as Record<string, unknown>;
+	if (cleaned.type === undefined) cleaned.type = "object";
+	if (cleaned.type === "object" && !isPlainObject(cleaned.properties)) {
+		cleaned.properties = {};
+	}
+	return cleaned;
+}
+
+function validateToolArguments(tool: McpToolDefinition, args: unknown): string | undefined {
+	if (!isPlainObject(args)) {
+		return `Invalid arguments for tool "${tool.name}": expected a JSON object, received ${typeof args}.`;
+	}
+	if (validateJsonSchemaValueFn) {
+		try {
+			const result = validateJsonSchemaValueFn(tool.inputSchema, args);
+			if (result.success) return undefined;
+			const summary = (result.issues ?? [])
+				.slice(0, 8)
+				.map(issue => {
+					const loc =
+						Array.isArray(issue.path) && issue.path.length > 0 ? issue.path.join(".") : "(root)";
+					return `${loc}: ${issue.message ?? "invalid value"}`;
+				})
+				.join("; ");
+			const schemaPreview = JSON.stringify(tool.inputSchema).slice(0, 4096);
+			return `Invalid arguments for tool "${tool.name}": ${summary || "schema validation failed"}. Expected schema: ${schemaPreview}`;
+		} catch {
+			// Fall through to lightweight required-field check.
+		}
+	}
+	const required = tool.inputSchema.required;
+	if (Array.isArray(required)) {
+		const missing = required.filter(
+			key => typeof key === "string" && (args[key] === undefined || !(key in args)),
+		);
+		if (missing.length > 0) {
+			return `Invalid arguments for tool "${tool.name}": missing required field(s): ${missing.join(", ")}.`;
+		}
+	}
+	return undefined;
+}
+
+export function normalizeTools(context: Context, toolChoice: unknown): McpToolDefinition[] {
 	if (toolChoice === "none") return [];
+	const forcedName = extractForcedToolName(toolChoice);
 	const seen = new Set<string>();
 	const out: McpToolDefinition[] = [];
 	for (const tool of context.tools ?? []) {
@@ -288,10 +442,12 @@ function normalizeTools(context: Context, toolChoice: unknown): McpToolDefinitio
 		out.push({
 			name: tool.name,
 			description: tool.description ?? "",
-			inputSchema: isPlainObject(tool.parameters)
-				? (tool.parameters as Record<string, unknown>)
-				: { type: "object", properties: {} },
+			inputSchema: normalizeToolSchema(tool),
 		});
+	}
+	if (forcedName) {
+		const matched = out.filter(t => t.name === forcedName);
+		if (matched.length > 0) return matched;
 	}
 	return out;
 }
@@ -312,22 +468,37 @@ export function resolveEffectiveSystemPrompt(
 	rawSystemPrompt: string,
 	toolChoice: unknown,
 	messages: readonly Message[],
+	tools: readonly McpToolDefinition[] = [],
 ): string {
-	if (toolChoice !== "none" || DEDICATED_SUMMARY_SYSTEM_PROMPT_RE.test(rawSystemPrompt)) {
+	if (toolChoice === "none") {
+		if (DEDICATED_SUMMARY_SYSTEM_PROMPT_RE.test(rawSystemPrompt)) {
+			return rawSystemPrompt;
+		}
+		let splitIdx = messages.length;
+		while (
+			splitIdx > 0 &&
+			(messages[splitIdx - 1]!.role === "user" ||
+				(messages[splitIdx - 1]!.role as string) === "developer")
+		) {
+			splitIdx--;
+		}
+		if (splitIdx < messages.length) {
+			const trailingText = messages.slice(splitIdx).map(formatMessagePlainText).join("\n");
+			if (HANDOFF_REQUEST_RE.test(trailingText)) {
+				return NO_TOOLS_HANDOFF_SYSTEM_PROMPT;
+			}
+		}
 		return rawSystemPrompt;
 	}
-	let splitIdx = messages.length;
-	while (
-		splitIdx > 0 &&
-		(messages[splitIdx - 1]!.role === "user" ||
-			(messages[splitIdx - 1]!.role as string) === "developer")
-	) {
-		splitIdx--;
+
+	const forcedName = extractForcedToolName(toolChoice);
+	if (forcedName && tools.some(t => t.name === forcedName)) {
+		const directive = `You MUST respond by calling the \`${forcedName}\` tool with valid arguments.`;
+		return rawSystemPrompt ? `${rawSystemPrompt}\n\n${directive}` : directive;
 	}
-	if (splitIdx >= messages.length) return rawSystemPrompt;
-	const trailingText = messages.slice(splitIdx).map(formatMessagePlainText).join("\n");
-	if (HANDOFF_REQUEST_RE.test(trailingText)) {
-		return NO_TOOLS_HANDOFF_SYSTEM_PROMPT;
+	if ((toolChoice === "required" || toolChoice === "any") && tools.length > 0) {
+		const directive = "You MUST call at least one available tool in this response.";
+		return rawSystemPrompt ? `${rawSystemPrompt}\n\n${directive}` : directive;
 	}
 	return rawSystemPrompt;
 }
@@ -544,27 +715,48 @@ class StepWriter {
 	}
 }
 
-export async function ensureBridgeAgent(geminiDir: string): Promise<string> {
-	const dir = path.join(geminiDir, "config", "agents");
-	const targetPath = path.join(dir, `${AGENT_NAME}.md`);
-	await mkdir(dir, { recursive: true });
-	let existing: string | undefined;
-	try {
-		existing = await readFile(targetPath, "utf8");
-	} catch {
-		existing = undefined;
-	}
-	if (existing !== AGENT_DEFINITION) {
-		await writeFile(targetPath, AGENT_DEFINITION, "utf8");
-	}
-	// Remove legacy nested agent directory or stray antigravity-cli/agents file so agy loads only the canonical definition.
-	await Promise.all([
-		rm(path.join(dir, AGENT_NAME), { recursive: true, force: true }).catch(() => undefined),
-		rm(path.join(geminiDir, "antigravity-cli", "agents", `${AGENT_NAME}.md`), { force: true }).catch(
-			() => undefined,
-		),
-	]);
-	return targetPath;
+const ensureBridgeAgentInFlight = new Map<string, Promise<string>>();
+
+export function ensureBridgeAgent(geminiDir: string): Promise<string> {
+	const resolvedDir = path.resolve(geminiDir);
+	const pending = ensureBridgeAgentInFlight.get(resolvedDir);
+	if (pending) return pending;
+
+	const task = (async () => {
+		const dir = path.join(resolvedDir, "config", "agents");
+		const targetPath = path.join(dir, `${AGENT_NAME}.md`);
+		await mkdir(dir, { recursive: true });
+		let existing: string | undefined;
+		try {
+			existing = await readFile(targetPath, "utf8");
+		} catch {
+			existing = undefined;
+		}
+		if (existing !== AGENT_DEFINITION) {
+			const tmpPath = `${targetPath}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
+			await writeFile(tmpPath, AGENT_DEFINITION, "utf8");
+			try {
+				await rename(tmpPath, targetPath);
+			} catch (err) {
+				await rm(tmpPath, { force: true }).catch(() => undefined);
+				throw err;
+			}
+		}
+		// Remove legacy nested agent directory or stray antigravity-cli/agents file so agy loads only the canonical definition.
+		await Promise.all([
+			rm(path.join(dir, AGENT_NAME), { recursive: true, force: true }).catch(() => undefined),
+			rm(path.join(resolvedDir, "antigravity-cli", "agents", `${AGENT_NAME}.md`), { force: true }).catch(
+				() => undefined,
+			),
+		]);
+		return targetPath;
+	})().finally(() => {
+		if (ensureBridgeAgentInFlight.get(resolvedDir) === task) {
+			ensureBridgeAgentInFlight.delete(resolvedDir);
+		}
+	});
+	ensureBridgeAgentInFlight.set(resolvedDir, task);
+	return task;
 }
 
 async function defaultStartTransport(params: StartTransportParams): Promise<AgyTransport> {
@@ -696,6 +888,7 @@ export class AgyAcpHost {
 	readonly #announcementTimeoutMs: number;
 	readonly #startupTimeoutMs: number;
 	readonly #idleStopMs: number;
+	readonly #onIdleStop: (() => void) | undefined;
 	readonly #maxReplayBytes: number;
 	readonly #schedule: TimerScheduler;
 	readonly #startTransport: StartTransportFn;
@@ -735,6 +928,7 @@ export class AgyAcpHost {
 		this.#announcementTimeoutMs = options.announcementTimeoutMs ?? DEFAULT_ANNOUNCEMENT_TIMEOUT_MS;
 		this.#startupTimeoutMs = options.startupTimeoutMs ?? DEFAULT_STARTUP_TIMEOUT_MS;
 		this.#idleStopMs = options.idleStopMs ?? DEFAULT_IDLE_STOP_MS;
+		this.#onIdleStop = options.onIdleStop;
 		this.#maxReplayBytes = options.maxReplayBytes ?? DEFAULT_MAX_REPLAY_BYTES;
 		this.#schedule = options.schedule ?? defaultScheduler;
 		this.#startTransport = options.startTransport ?? defaultStartTransport;
@@ -849,6 +1043,7 @@ export class AgyAcpHost {
 		try {
 			if (signal?.aborted) onAbort();
 			req.controller.signal.throwIfAborted();
+			await ensurePiAiSchemaHelpers();
 
 			// Detect account switch before reusing any live process or session.
 			let credentialChanged = this.#switchedSinceLastStep;
@@ -873,7 +1068,7 @@ export class AgyAcpHost {
 			const rawSystemPrompt = Array.isArray(context.systemPrompt)
 				? context.systemPrompt.join("\n\n")
 				: (context.systemPrompt ?? "");
-			const systemPrompt = resolveEffectiveSystemPrompt(rawSystemPrompt, toolChoice, context.messages);
+			const systemPrompt = resolveEffectiveSystemPrompt(rawSystemPrompt, toolChoice, context.messages, tools);
 			const systemKey = systemPrompt;
 
 			const currentTransport = this.#transport;
@@ -973,6 +1168,7 @@ export class AgyAcpHost {
 					systemKey,
 					loaded: true,
 					agyModels: extractConfigOptionValues(created.configOptions, "model"),
+					agyEfforts: extractConfigOptionValues(created.configOptions, "thought_level"),
 					defaultEffort: extractDefaultEffort(created.configOptions),
 				};
 				this.#lastUsedContextTokens = 0;
@@ -1142,6 +1338,7 @@ export class AgyAcpHost {
 			this.#idleTimer = undefined;
 			if (this.#transport && !this.hasPendingTurn) {
 				this.#stopTransport();
+				this.#onIdleStop?.();
 			}
 		});
 	}
@@ -1255,6 +1452,7 @@ export class AgyAcpHost {
 				systemKey,
 				loaded: true,
 				agyModels: extractConfigOptionValues(info.configOptions, "model"),
+				agyEfforts: extractConfigOptionValues(info.configOptions, "thought_level"),
 				defaultEffort: extractDefaultEffort(info.configOptions),
 			};
 			this.#lastUsedContextTokens = 0;
@@ -1290,12 +1488,18 @@ export class AgyAcpHost {
 			});
 			session.agyModel = targetAgyModel;
 			session.agyModels = extractConfigOptionValues(res.configOptions, "model") ?? session.agyModels;
+			session.agyEfforts = extractConfigOptionValues(res.configOptions, "thought_level") ?? session.agyEfforts;
 			session.defaultEffort = extractDefaultEffort(res.configOptions) ?? session.defaultEffort;
 			session.effort = extractDefaultEffort(res.configOptions);
 		}
 		session.model = model.id;
 
-		const targetEffort = targetAgyModel === model.id ? (reasoning ?? session.defaultEffort) : undefined;
+		const rawTargetEffort = targetAgyModel === model.id ? (reasoning ?? session.defaultEffort) : undefined;
+		const targetEffort = rawTargetEffort
+			? session.agyEfforts?.length
+				? pickClosestEffort(rawTargetEffort, session.agyEfforts)
+				: normalizeEffortLevel(rawTargetEffort)
+			: undefined;
 		if (targetEffort && session.effort !== targetEffort) {
 			await client.setConfigOption({
 				sessionId: session.id,
@@ -1440,6 +1644,7 @@ export class AgyAcpHost {
 			this.#fail(new Error(`Antigravity CLI requested an unknown tool: ${shortName}`));
 			return makeMcpErrorOutput(`Unknown tool: ${shortName}; no execution occurred.`);
 		}
+		const toolDef = transport.tools.get(name)!;
 
 		const announced = this.#requireToolAnnouncement ? await this.#waitForAnnouncement(name) : true;
 		const req = this.#activeRequest;
@@ -1461,11 +1666,11 @@ export class AgyAcpHost {
 			return makeMcpErrorOutput("Tool call rejected; no execution occurred.");
 		}
 
-		if (!isPlainObject(args)) {
-			return makeMcpErrorOutput(
-				`Invalid arguments for tool "${name}": expected a JSON object, received ${typeof args}.`,
-			);
+		const validationError = validateToolArguments(toolDef, args);
+		if (validationError) {
+			return makeMcpErrorOutput(validationError);
 		}
+		const validatedArgs = args as Record<string, unknown>;
 
 		const reply = Promise.withResolvers<McpToolOutput>();
 		const parked: ParkedToolCall = {
@@ -1473,7 +1678,7 @@ export class AgyAcpHost {
 				type: "toolCall",
 				id: `agy_${randomUUID().replaceAll("-", "")}`,
 				name,
-				arguments: args,
+				arguments: validatedArgs,
 			},
 			state: "parked",
 			settle: reply.resolve,

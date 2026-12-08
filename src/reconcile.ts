@@ -571,6 +571,9 @@ const CHECKPOINT_HEADER =
 	"The following labelled messages replay the earlier conversation, including its images and tool results. " +
 	"They are history, not requests to repeat completed tool calls. Continue from the new input after this checkpoint.";
 
+const CHECKPOINT_CONTINUATION_PROMPT =
+	"Continue from the latest tool result or state recorded in <conversation-checkpoint> without repeating completed tool calls.";
+
 export interface ReplayPromptResult {
 	blocks: AcpPromptBlock[];
 	totalBytes: number;
@@ -625,6 +628,9 @@ export function buildReplaySplit(messages: readonly Message[]): ReplaySplitResul
 	for (const msg of messages.slice(splitIdx)) {
 		if (!isUserOrDeveloperMessage(msg)) continue;
 		rawTrailingBlocks.push(...contentToPromptBlocks(msg.content));
+	}
+	if (rawTrailingBlocks.length === 0 && systemCheckpoint) {
+		rawTrailingBlocks.push({ type: "text", text: CHECKPOINT_CONTINUATION_PROMPT });
 	}
 	const bounded = boundTextBlocksToBudget(rawTrailingBlocks, MAX_SINGLE_MESSAGE_BYTES);
 	return {

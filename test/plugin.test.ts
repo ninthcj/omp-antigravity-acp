@@ -13,6 +13,9 @@ import {
 import {
 	applyAcpUsageToOutput,
 	ensureBridgeAgent,
+	extractForcedToolName,
+	normalizeTools,
+	resolveAgyModelValue,
 	resolveEffectiveSystemPrompt,
 } from "../src/host.ts";
 import { McpBridge } from "../src/mcp-bridge.ts";
@@ -670,8 +673,85 @@ describe("bridge agent anti-pollution definition", () => {
 			expect(content).toContain("tools: []");
 			expect(content).toContain("inheritCustomizations: false");
 			expect(content).toContain("excludeDefaultComponents: true");
+
+			// Concurrent cold-start calls (e.g. parallel subagents) coalesce cleanly without corruption
+			const concurrent = await Promise.all([
+				ensureBridgeAgent(dir),
+				ensureBridgeAgent(dir),
+				ensureBridgeAgent(dir),
+				ensureBridgeAgent(dir),
+			]);
+			expect(new Set(concurrent).size).toBe(1);
+			expect(await Bun.file(writtenPath).text()).toBe(content);
 		} finally {
 			await rm(dir, { recursive: true, force: true });
 		}
+	});
+});
+
+describe("OMP feature compatibility fixes", () => {
+	test("buildReplaySplit emits continuation prompt when transcript ends with toolResult", () => {
+		const messages: Message[] = [
+			userMsg("Check status", 1),
+			assistantMsg([{ type: "toolCall", id: "tc-1", name: "bash", arguments: { command: "git status" } }], undefined, 2),
+			toolResultMsg("tc-1", "bash", "clean working tree", false, 3),
+		];
+		const split = buildReplaySplit(messages);
+		expect(split.systemCheckpoint).toContain("<conversation-checkpoint>");
+		expect(split.systemCheckpoint).toContain("clean working tree");
+		expect(split.promptBlocks.length).toBeGreaterThan(0);
+		expect(
+			split.promptBlocks.some(
+				b => b.type === "text" && b.text.includes("Continue from the latest tool result"),
+			),
+		).toBe(true);
+	});
+
+	test("resolveAgyModelValue clamps effort levels and falls back to defaultLevel on suffixed rosters", () => {
+		const carbonModel = {
+			id: "gemini-4-carbon",
+			thinking: { defaultLevel: "medium" },
+		} as unknown as Parameters<typeof resolveAgyModelValue>[0];
+		const suffixed = ["gemini-4-carbon-low", "gemini-4-carbon-medium", "gemini-4-carbon-high"];
+
+		expect(resolveAgyModelValue(carbonModel, undefined, suffixed)).toBe("gemini-4-carbon-medium");
+		expect(resolveAgyModelValue(carbonModel, "max", suffixed)).toBe("gemini-4-carbon-high");
+		expect(resolveAgyModelValue(carbonModel, "xhigh", suffixed)).toBe("gemini-4-carbon-high");
+		expect(resolveAgyModelValue(carbonModel, "minimal", suffixed)).toBe("gemini-4-carbon-low");
+		expect(resolveAgyModelValue(carbonModel, "high", ["gemini-4-carbon", "gemini-4-carbon-high"])).toBe(
+			"gemini-4-carbon",
+		);
+	});
+
+	test("forced toolChoice narrows advertised tools, strips $schema, and appends directive", () => {
+		const context = {
+			messages: [userMsg("Judge this", 1)],
+			tools: [
+				{
+					name: "read",
+					description: "Read file",
+					parameters: { $schema: "https://json-schema.org/draft/2020-12/schema", type: "object", properties: { path: { type: "string" } } },
+				},
+				{
+					name: "respond",
+					description: "Structured answer",
+					parameters: { $schema: "https://json-schema.org/draft/2020-12/schema", type: "object", properties: { ok: { type: "boolean" } }, required: ["ok"] },
+				},
+			],
+		} as unknown as Parameters<typeof normalizeTools>[0];
+
+		expect(extractForcedToolName({ type: "tool", name: "respond" })).toBe("respond");
+		expect(extractForcedToolName({ type: "function", name: "submit_judgment" })).toBe("submit_judgment");
+		expect(extractForcedToolName({ type: "function", function: { name: "yield" } })).toBe("yield");
+
+		const narrowed = normalizeTools(context, { type: "tool", name: "respond" });
+		expect(narrowed.map(t => t.name)).toEqual(["respond"]);
+		expect("$schema" in narrowed[0]!.inputSchema).toBe(false);
+
+		const sys = resolveEffectiveSystemPrompt("Base prompt", { type: "tool", name: "respond" }, context.messages, narrowed);
+		expect(sys).toContain("MUST respond by calling the `respond` tool");
+
+		const reqSys = resolveEffectiveSystemPrompt("Base prompt", "required", context.messages, narrowed);
+		expect(reqSys).toContain("MUST call at least one available tool");
 	});
 });
