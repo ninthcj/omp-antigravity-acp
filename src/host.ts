@@ -181,6 +181,13 @@ export interface AgyAcpHostOptions {
 	readAccountFingerprint?: AccountFingerprintReader;
 	disableAccountWatch?: boolean;
 	requireToolAnnouncement?: boolean;
+	/**
+	 * Mark this host as ephemeral (e.g. compaction:handoff, composer-prediction, recap, memory).
+	 * Ephemeral hosts NEVER call `session/resume` on an existing conversationId (which would
+	 * mutate the main conversation's persistent agy trajectory on disk) and NEVER emit a
+	 * resumable `providerPayload`.
+	 */
+	ephemeral?: boolean;
 }
 
 interface ActiveTransport {
@@ -893,6 +900,7 @@ export class AgyAcpHost {
 	readonly #schedule: TimerScheduler;
 	readonly #startTransport: StartTransportFn;
 	readonly #requireToolAnnouncement: boolean;
+	readonly #ephemeral: boolean;
 
 	readonly #accountTracker: AgyAccountTracker;
 	readonly #accountMonitor: AgyAccountMonitor | undefined;
@@ -933,6 +941,7 @@ export class AgyAcpHost {
 		this.#schedule = options.schedule ?? defaultScheduler;
 		this.#startTransport = options.startTransport ?? defaultStartTransport;
 		this.#requireToolAnnouncement = options.requireToolAnnouncement ?? true;
+		this.#ephemeral = options.ephemeral ?? false;
 
 		if (
 			this.#holdLimitMs <= 0 ||
@@ -980,6 +989,10 @@ export class AgyAcpHost {
 
 	get isBusy(): boolean {
 		return this.#activeRequest !== undefined;
+	}
+
+	get hasTools(): boolean {
+		return (this.#transport?.tools.size ?? 0) > 0;
 	}
 
 	get isAlive(): boolean {
@@ -1098,7 +1111,9 @@ export class AgyAcpHost {
 			}
 			if (
 				plan.kind === "resume_session" &&
-				(credentialChanged ||
+				(this.#ephemeral ||
+					toolChoice === "none" ||
+					credentialChanged ||
 					(this.#synced !== undefined && this.#session?.id === plan.conversationId) ||
 					(plan.accountHash !== undefined &&
 						currentAccountHash !== undefined &&
@@ -1881,7 +1896,7 @@ export class AgyAcpHost {
 		const accountHash = this.#currentAccountHash();
 		req.writer.finish(
 			stopReason,
-			sessionId
+			!this.#ephemeral && sessionId
 				? {
 						type: PROVIDER_PAYLOAD_TYPE,
 						conversationId: sessionId,

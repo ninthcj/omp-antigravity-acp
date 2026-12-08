@@ -984,4 +984,74 @@ describe("AgyAcpHost integration suite (8 failure modes)", () => {
 			await host.dispose();
 		}
 	});
+
+	test("10. ephemeral and toolChoice='none' side-channel requests NEVER session/resume or mutate the main conversation", async () => {
+		const clock = new VirtualClock();
+		const { startTransport, transports } = createMockTransportFactory({
+			onPrompt(transport, call) {
+				const text = JSON.stringify(call.prompt).includes("handoff")
+					? "## Goal\nIsolated handoff."
+					: "Main reply";
+				transport.emitUpdate(call.sessionId, {
+					sessionUpdate: "agent_message_chunk",
+					content: { type: "text", text },
+				});
+				call.resolve({ stopReason: "end_turn" });
+			},
+		});
+
+		const mainHost = new AgyAcpHost({
+			startTransport,
+			schedule: clock.schedule,
+			disableAccountWatch: true,
+		});
+		const ephemeralHost = new AgyAcpHost({
+			startTransport,
+			schedule: clock.schedule,
+			disableAccountWatch: true,
+			ephemeral: true,
+		});
+		const toolChoiceNoneHost = new AgyAcpHost({
+			startTransport,
+			schedule: clock.schedule,
+			disableAccountWatch: true,
+		});
+
+		try {
+			// Main session turn 1 establishes a conversationId in providerPayload
+			const u1 = userMsg("Implement slice 2", 1);
+			const a1 = await runStep(mainHost, { systemPrompt: "coding sys", messages: [u1] });
+			expect(a1.stopReason).toBe("stop");
+			expect(mainHost.conversationId).toBeDefined();
+
+			// Ephemeral side-channel request (e.g. compaction:handoff / composer-prediction / recap)
+			// carrying main session messages MUST NOT call session/resume on mainHost's conversationId!
+			const handoffReq = userMsg("Write a handoff document\n<output>\n## Goal\n</output>", 2);
+			const ephRes = await runStep(
+				ephemeralHost,
+				{ systemPrompt: "coding sys", messages: [u1, a1, handoffReq] },
+				{ toolChoice: "none" } as Parameters<AgyAcpHost["step"]>[2],
+			);
+			expect(ephRes.stopReason).toBe("stop");
+			expect((ephRes as unknown as { providerPayload?: unknown }).providerPayload).toBeUndefined();
+			expect(transports[1]?.loadSessionCalls.length).toBe(0);
+			expect(transports[1]?.newSessionCalls.length).toBe(1);
+			expect(transports[1]?.newSessionCalls[0]?.systemPrompt).toContain("Implement slice 2");
+
+			// Even a non-ephemeral host receiving toolChoice="none" MUST NOT session/resume an existing conversation
+			const recapReq = userMsg("Recap this session", 3);
+			const recapRes = await runStep(
+				toolChoiceNoneHost,
+				{ systemPrompt: "recap sys", messages: [u1, a1, recapReq] },
+				{ toolChoice: "none" } as Parameters<AgyAcpHost["step"]>[2],
+			);
+			expect(recapRes.stopReason).toBe("stop");
+			expect(transports[2]?.loadSessionCalls.length).toBe(0);
+			expect(transports[2]?.newSessionCalls.length).toBe(1);
+		} finally {
+			await mainHost.dispose();
+			await ephemeralHost.dispose();
+			await toolChoiceNoneHost.dispose();
+		}
+	});
 });

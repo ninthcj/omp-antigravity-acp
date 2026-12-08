@@ -241,7 +241,10 @@ export default function (pi: ExtensionAPI) {
 
 		if (isEphemeralRequest(sessionId, options)) {
 			evictFallbackIdleHosts("");
-			return { host: new AgyAcpHost({ calculateCost: calculateCostProxy }), ephemeral: true };
+			return {
+				host: new AgyAcpHost({ calculateCost: calculateCostProxy, ephemeral: true }),
+				ephemeral: true,
+			};
 		}
 
 		// Primary path: bind host lifecycle to OMP's per-session/per-subagent `providerSessionState`.
@@ -251,8 +254,11 @@ export default function (pi: ExtensionAPI) {
 			const key = `${SESSION_STATE_KEY_PREFIX}${sessionId ?? "default"}`;
 			const existing = sessionState.get(key);
 			if (existing instanceof AgyAcpHost) {
-				if (!hasTools && existing.isBusy) {
-					return { host: new AgyAcpHost({ calculateCost: calculateCostProxy }), ephemeral: true };
+				if (!hasTools && (existing.isBusy || existing.hasTools)) {
+					return {
+						host: new AgyAcpHost({ calculateCost: calculateCostProxy, ephemeral: true }),
+						ephemeral: true,
+					};
 				}
 				return { host: existing, ephemeral: false };
 			}
@@ -266,8 +272,11 @@ export default function (pi: ExtensionAPI) {
 		evictFallbackIdleHosts(key);
 		const existing = fallbackHosts.get(key);
 		if (existing) {
-			if (!hasTools && existing.isBusy) {
-				return { host: new AgyAcpHost({ calculateCost: calculateCostProxy }), ephemeral: true };
+			if (!hasTools && (existing.isBusy || existing.hasTools)) {
+				return {
+					host: new AgyAcpHost({ calculateCost: calculateCostProxy, ephemeral: true }),
+					ephemeral: true,
+				};
 			}
 			return { host: existing, ephemeral: false };
 		}
