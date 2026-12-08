@@ -13,11 +13,20 @@ export const PROVIDER_PAYLOAD_TYPE = "ompAntigravityAcp";
 export const MCP_INLINE_TOOL_RESULT_BYTES = 8 * 1024;
 
 /**
- * Default replay budget for cold-start `<conversation-checkpoint>` blocks.
- * Keeps latest turns below agy's prompt truncation / ACP stdin frame ceiling.
+ * Empirically measured hard UTF-8 byte cap in `agy` for a single `USER_INPUT` step:
+ * `agy` silently truncates anything beyond 192,000 UTF-8 bytes from the tail with
+ * `\n<truncated N bytes>`, which drops the latest user prompt if replay exceeds it.
  */
-export const DEFAULT_MAX_REPLAY_BYTES = 256 * 1024;
-const MAX_SINGLE_MESSAGE_BYTES = 768 * 1024;
+export const AGY_USER_INPUT_MAX_BYTES = 192_000;
+const AGY_USER_INPUT_WRAPPER_RESERVE = 12_000;
+
+/**
+ * Default total UTF-8 byte budget for an ACP `session/prompt` payload (checkpoint +
+ * trailing user input combined), leaving headroom for agy's `<USER_REQUEST>`,
+ * `<ADDITIONAL_METADATA>`, and `<USER_SETTINGS_CHANGE>` wrappers below 192,000 bytes.
+ */
+export const DEFAULT_MAX_REPLAY_BYTES = AGY_USER_INPUT_MAX_BYTES - AGY_USER_INPUT_WRAPPER_RESERVE;
+const MAX_SINGLE_MESSAGE_BYTES = DEFAULT_MAX_REPLAY_BYTES;
 
 export interface AgyProviderPayload {
 	type: typeof PROVIDER_PAYLOAD_TYPE;
@@ -433,17 +442,87 @@ export function contentToPromptBlocks(content: Message["content"]): AcpPromptBlo
 	return blocks;
 }
 
+function sliceUtf8Prefix(buf: Buffer, maxBytes: number): string {
+	let end = Math.min(buf.length, Math.max(0, maxBytes));
+	// If buf[end] is a UTF-8 continuation byte (10xxxxxx), `end` fell inside a multi-byte char;
+	// back up to its leading byte so subarray(0, end) ends cleanly on the prior codepoint.
+	if (end < buf.length) {
+		while (end > 0 && (buf[end]! & 0xc0) === 0x80) {
+			end--;
+		}
+	}
+	return buf.subarray(0, end).toString("utf8");
+}
+
+function sliceUtf8Suffix(buf: Buffer, maxBytes: number): string {
+	let start = Math.max(0, buf.length - Math.max(0, maxBytes));
+	// Advance past any UTF-8 continuation bytes (10xxxxxx) at the cut boundary.
+	while (start < buf.length && (buf[start]! & 0xc0) === 0x80) {
+		start++;
+	}
+	return buf.subarray(start).toString("utf8");
+}
+
 function truncateOversizedText(text: string, maxBytes: number): { text: string; omittedBytes: number } {
 	const totalBytes = Buffer.byteLength(text, "utf8");
 	if (totalBytes <= maxBytes) return { text, omittedBytes: 0 };
-	const marker = `\n[... middle truncated to fit ACP JSON-RPC frame cap ...]\n`;
-	const budget = Math.max(1024, maxBytes - Buffer.byteLength(marker, "utf8"));
+	const marker = `\n[... middle truncated to stay below agy 192KB USER_INPUT cap ...]\n`;
+	const markerBytes = Buffer.byteLength(marker, "utf8");
+	if (maxBytes <= markerBytes + 16) {
+		const buf = Buffer.from(text, "utf8");
+		const kept = sliceUtf8Suffix(buf, Math.max(0, maxBytes));
+		return { text: kept, omittedBytes: Math.max(0, totalBytes - Buffer.byteLength(kept, "utf8")) };
+	}
+	const budget = maxBytes - markerBytes;
 	const headBudget = Math.floor(budget * 0.45);
 	const tailBudget = budget - headBudget;
 	const buf = Buffer.from(text, "utf8");
-	const head = buf.subarray(0, headBudget).toString("utf8");
-	const tail = buf.subarray(buf.length - tailBudget).toString("utf8");
-	return { text: `${head}${marker}${tail}`, omittedBytes: totalBytes - (headBudget + tailBudget) };
+	const head = sliceUtf8Prefix(buf, headBudget);
+	const tail = sliceUtf8Suffix(buf, tailBudget);
+	const keptBytes = Buffer.byteLength(head, "utf8") + Buffer.byteLength(tail, "utf8");
+	return { text: `${head}${marker}${tail}`, omittedBytes: Math.max(0, totalBytes - keptBytes) };
+}
+
+function boundTextBlocksToBudget(
+	blocks: readonly AcpPromptBlock[],
+	maxBytes: number,
+): { blocks: AcpPromptBlock[]; omittedBytes: number } {
+	const totalBytes = measureTextBlocksBytes(blocks);
+	if (totalBytes <= maxBytes) {
+		return { blocks: [...blocks], omittedBytes: 0 };
+	}
+
+	const textIndices: number[] = [];
+	for (let i = 0; i < blocks.length; i++) {
+		if (blocks[i]!.type === "text") textIndices.push(i);
+	}
+	if (textIndices.length === 0) {
+		return { blocks: [...blocks], omittedBytes: 0 };
+	}
+
+	const perBlockOverhead = 2 * textIndices.length;
+	const usableBudget = Math.max(0, maxBytes - perBlockOverhead);
+	const out: AcpPromptBlock[] = [...blocks];
+	let omittedBytes = 0;
+
+	// Keep later blocks (e.g. the user's newest instructions) prioritized if multiple text blocks exist.
+	let remaining = usableBudget;
+	for (let k = textIndices.length - 1; k >= 0; k--) {
+		const idx = textIndices[k]!;
+		const block = blocks[idx]!;
+		if (block.type !== "text") continue;
+		const blockBytes = Buffer.byteLength(block.text, "utf8");
+		const share = k === 0 ? remaining : Math.min(blockBytes, remaining);
+		if (blockBytes <= share) {
+			remaining -= blockBytes;
+		} else {
+			const truncated = truncateOversizedText(block.text, share);
+			out[idx] = { type: "text", text: truncated.text };
+			omittedBytes += truncated.omittedBytes;
+			remaining = Math.max(0, remaining - Buffer.byteLength(truncated.text, "utf8"));
+		}
+	}
+	return { blocks: out, omittedBytes };
 }
 
 function renderReplayMessageBlocks(msg: Message): AcpPromptBlock[] {
@@ -511,9 +590,9 @@ export interface ReplayPromptResult {
 
 /**
  * Serialize replay messages (for `fresh` or `restore` plans) into ACP prompt blocks.
- * Trailing user/developer messages are sent directly; earlier messages are wrapped in
- * `<conversation-checkpoint>` and trimmed from the oldest side if they exceed `maxReplayBytes`
- * so account switches or cold restarts on long sessions stay below agy's frame cap.
+ * Trailing user/developer messages are budgeted FIRST so the latest user request can NEVER
+ * be pushed past agy's 192,000-byte `USER_INPUT` cap; earlier history fills only the
+ * remaining budget inside `<conversation-checkpoint>` from newest to oldest.
  */
 export function buildReplayPromptBlocks(
 	messages: readonly Message[],
@@ -527,25 +606,62 @@ export function buildReplayPromptBlocks(
 	const blocks: AcpPromptBlock[] = [];
 	let omittedBytes = 0;
 
-	if (splitIdx > 0) {
+	// 1. Reserve budget for trailing user/developer prompt blocks FIRST.
+	const rawTrailingBlocks: AcpPromptBlock[] = [];
+	for (const msg of messages.slice(splitIdx)) {
+		if (!isUserOrDeveloperMessage(msg)) continue;
+		rawTrailingBlocks.push(...contentToPromptBlocks(msg.content));
+	}
+	const boundedTrailing = boundTextBlocksToBudget(
+		rawTrailingBlocks,
+		Math.min(maxReplayBytes, MAX_SINGLE_MESSAGE_BYTES),
+	);
+	omittedBytes += boundedTrailing.omittedBytes;
+	const trailingBytes = measureTextBlocksBytes(boundedTrailing.blocks);
+
+	// 2. Give `<conversation-checkpoint>` ONLY the remaining budget below `maxReplayBytes`.
+	const checkpointBudget = Math.max(0, maxReplayBytes - trailingBytes);
+	const footerText = "</conversation-checkpoint>";
+	const framingBytes =
+		Buffer.byteLength(CHECKPOINT_HEADER, "utf8") +
+		Buffer.byteLength(footerText, "utf8") +
+		96; // Reserve for omission notice + block separators.
+
+	if (splitIdx > 0 && checkpointBudget > framingBytes) {
 		const renderedMessages = messages.slice(0, splitIdx).map(msg => {
 			const msgBlocks = renderReplayMessageBlocks(msg);
 			return { blocks: msgBlocks, bytes: measureTextBlocksBytes(msgBlocks) };
 		});
 
-		const headerBytes = Buffer.byteLength(CHECKPOINT_HEADER, "utf8") + 64;
 		const kept: AcpPromptBlock[][] = [];
-		let usedBytes = headerBytes;
+		let usedBytes = framingBytes;
 		let omittedCount = 0;
 
 		for (let i = renderedMessages.length - 1; i >= 0; i--) {
 			const item = renderedMessages[i]!;
-			if (usedBytes + item.bytes <= maxReplayBytes) {
+			if (usedBytes + item.bytes <= checkpointBudget) {
 				kept.push(item.blocks);
 				usedBytes += item.bytes;
 			} else {
-				omittedCount++;
-				omittedBytes += item.bytes;
+				if (kept.length === 0) {
+					const remaining = checkpointBudget - usedBytes;
+					if (remaining > 256) {
+						const bounded = boundTextBlocksToBudget(item.blocks, remaining);
+						kept.push(bounded.blocks);
+						usedBytes += measureTextBlocksBytes(bounded.blocks);
+						omittedBytes += bounded.omittedBytes;
+						for (let j = i - 1; j >= 0; j--) {
+							omittedCount++;
+							omittedBytes += renderedMessages[j]!.bytes;
+						}
+						break;
+					}
+				}
+				for (let j = i; j >= 0; j--) {
+					omittedCount++;
+					omittedBytes += renderedMessages[j]!.bytes;
+				}
+				break;
 			}
 		}
 		kept.reverse();
@@ -560,21 +676,14 @@ export function buildReplayPromptBlocks(
 		for (const msgBlocks of kept) {
 			blocks.push(...msgBlocks);
 		}
-		blocks.push({ type: "text", text: "</conversation-checkpoint>" });
-	}
-
-	for (const msg of messages.slice(splitIdx)) {
-		if (!isUserOrDeveloperMessage(msg)) continue;
-		for (const block of contentToPromptBlocks(msg.content)) {
-			if (block.type === "text") {
-				const bounded = truncateOversizedText(block.text, MAX_SINGLE_MESSAGE_BYTES);
-				omittedBytes += bounded.omittedBytes;
-				blocks.push({ type: "text", text: bounded.text });
-			} else {
-				blocks.push(block);
-			}
+		blocks.push({ type: "text", text: footerText });
+	} else if (splitIdx > 0) {
+		for (const msg of messages.slice(0, splitIdx)) {
+			omittedBytes += measureTextBlocksBytes(renderReplayMessageBlocks(msg));
 		}
 	}
+
+	blocks.push(...boundedTrailing.blocks);
 
 	return {
 		blocks,
@@ -632,6 +741,17 @@ export function buildToolResultDelivery(toolResult: ToolResultMessage): {
 	const steeredBlocks: AcpPromptBlock[] = steerWhole
 		? contentToPromptBlocks(toolResult.content)
 		: imageBlocks;
+	const footer = "</tool_result>";
+	const bodyBudget = Math.max(
+		1024,
+		MAX_SINGLE_MESSAGE_BYTES -
+			Buffer.byteLength(tagHeader, "utf8") -
+			Buffer.byteLength(footer, "utf8") -
+			16,
+	);
+	const boundedSteered = steerWhole
+		? boundTextBlocksToBudget(steeredBlocks, bodyBudget).blocks
+		: steeredBlocks;
 
 	return {
 		mcp: {
@@ -640,8 +760,8 @@ export function buildToolResultDelivery(toolResult: ToolResultMessage): {
 		},
 		prompt: [
 			{ type: "text", text: tagHeader },
-			...steeredBlocks,
-			{ type: "text", text: "</tool_result>" },
+			...boundedSteered,
+			{ type: "text", text: footer },
 		],
 	};
 }
@@ -655,9 +775,18 @@ export function buildDetachedToolResultBlocks(toolResult: ToolResultMessage): Ac
 		`The previous turn was cancelled before the tool transport deadline while the host continued running \`${toolResult.toolName}\`. ` +
 		`That execution has now finished. This is its actual result; do not repeat the completed call.\n` +
 		`<tool_result id="${toolResult.toolCallId}" name="${toolResult.toolName}"${errorAttr}>`;
+	const footer = "</tool_result>";
+	const bodyBudget = Math.max(
+		1024,
+		MAX_SINGLE_MESSAGE_BYTES -
+			Buffer.byteLength(header, "utf8") -
+			Buffer.byteLength(footer, "utf8") -
+			16,
+	);
+	const boundedBody = boundTextBlocksToBudget(contentToPromptBlocks(toolResult.content), bodyBudget).blocks;
 	return [
 		{ type: "text", text: header },
-		...contentToPromptBlocks(toolResult.content),
-		{ type: "text", text: "</tool_result>" },
+		...boundedBody,
+		{ type: "text", text: footer },
 	];
 }

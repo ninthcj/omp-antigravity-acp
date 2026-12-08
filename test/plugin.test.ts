@@ -324,6 +324,53 @@ describe("reconcileConversation, elision tolerance & replay/steering", () => {
 		expect(joined).toContain("recent-2");
 		expect(joined).toContain("current prompt");
 	});
+
+	test("buildReplayPromptBlocks keeps combined checkpoint + trailing prompt strictly below agy 192,000-byte cap", () => {
+		const messages: Message[] = [];
+		for (let i = 0; i < 40; i++) {
+			messages.push(userMsg(`历史消息-${i}: ${"测试历史内容".repeat(400)}`, i * 2 + 1));
+			messages.push(
+				assistantMsg([{ type: "text", text: `历史回复-${i}: ${"结果数据".repeat(400)}` }], undefined, i * 2 + 2),
+			);
+		}
+		const latestPrompt = `第一段：Slice 2.5 源头快修并重跑 runs/slice2_ja/\n${"关键约束条件。".repeat(2500)}END_MARKER`;
+		messages.push(userMsg(latestPrompt, 999));
+
+		const { blocks, totalBytes, omittedBytes } = buildReplayPromptBlocks(messages);
+		expect(omittedBytes).toBeGreaterThan(0);
+		expect(totalBytes).toBeLessThanOrEqual(180_000);
+		const joined = blocks.map(b => (b.type === "text" ? b.text : "")).join("\n");
+		expect(Buffer.byteLength(joined, "utf8")).toBeLessThan(192_000);
+		expect(joined).toContain("第一段：Slice 2.5 源头快修并重跑 runs/slice2_ja/");
+		expect(joined).toContain("END_MARKER");
+		expect(joined).not.toContain("\uFFFD");
+	});
+
+	test("buildToolResultDelivery and buildDetachedToolResultBlocks bound >200KB outputs below agy 192KB cap cleanly", () => {
+		const hugeToolResult: ToolResultMessage = {
+			role: "toolResult",
+			toolCallId: "tc-huge",
+			toolName: "read",
+			content: [{ type: "text", text: `HEAD_MARKER\n${"中文输出内容".repeat(20_000)}\nTAIL_MARKER` }],
+			isError: false,
+			timestamp: 10,
+		};
+		const steered = buildToolResultDelivery(hugeToolResult);
+		const steeredJoined = steered.prompt.map(b => (b.type === "text" ? b.text : "")).join("\n");
+		expect(Buffer.byteLength(steeredJoined, "utf8")).toBeLessThan(192_000);
+		expect(steeredJoined).toContain("HEAD_MARKER");
+		expect(steeredJoined).toContain("TAIL_MARKER");
+		expect(steeredJoined.endsWith("</tool_result>")).toBe(true);
+		expect(steeredJoined).not.toContain("\uFFFD");
+
+		const detached = buildDetachedToolResultBlocks(hugeToolResult);
+		const detachedJoined = detached.map(b => (b.type === "text" ? b.text : "")).join("\n");
+		expect(Buffer.byteLength(detachedJoined, "utf8")).toBeLessThan(192_000);
+		expect(detachedJoined).toContain("HEAD_MARKER");
+		expect(detachedJoined).toContain("TAIL_MARKER");
+		expect(detachedJoined.endsWith("</tool_result>")).toBe(true);
+		expect(detachedJoined).not.toContain("\uFFFD");
+	});
 });
 
 describe("conversation-store SQLite checkpoint & VACUUM INTO clone", () => {
