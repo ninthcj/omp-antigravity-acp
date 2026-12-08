@@ -1,4 +1,5 @@
 import type { Subprocess } from "bun";
+import { isPlainObject } from "./utils.ts";
 
 export interface AcpConfigOptionValue {
 	value: string;
@@ -7,6 +8,7 @@ export interface AcpConfigOptionValue {
 
 export interface AcpConfigOption {
 	id: string;
+	type?: string;
 	currentValue?: string;
 	options?: Array<AcpConfigOptionValue | { group?: string; options?: AcpConfigOptionValue[] }>;
 }
@@ -16,6 +18,11 @@ export interface AcpSessionUpdate {
 	update: Record<string, unknown>;
 }
 
+export interface AcpSessionInfo {
+	sessionId: string;
+	configOptions?: AcpConfigOption[];
+}
+
 export interface AcpPromptResponse {
 	stopReason?: string;
 	usage?: {
@@ -23,6 +30,7 @@ export interface AcpPromptResponse {
 		outputTokens?: number;
 		cachedReadTokens?: number;
 		cachedWriteTokens?: number;
+		thoughtTokens?: number;
 		totalTokens?: number;
 	};
 }
@@ -30,10 +38,6 @@ export interface AcpPromptResponse {
 interface PendingRequest {
 	resolve: (result: unknown) => void;
 	reject: (error: Error) => void;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-	return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
 export function extractConfigOptionValues(
@@ -55,8 +59,29 @@ export function extractConfigOptionValues(
 	return values.length > 0 ? values : undefined;
 }
 
+export function extractConfigOptionCurrentValue(
+	options: AcpConfigOption[] | undefined,
+	configId: string,
+): string | undefined {
+	const target = options?.find(opt => opt.id === configId);
+	return typeof target?.currentValue === "string" && target.currentValue.length > 0
+		? target.currentValue
+		: undefined;
+}
+
+function buildSystemPromptMeta(systemPrompt?: string): Record<string, unknown> | undefined {
+	if (!systemPrompt) return undefined;
+	return { antigravity: { systemPrompt: { append: systemPrompt } } };
+}
+
 /**
- * Minimal stdio NDJSON JSON-RPC 2.0 client for `agy acp`.
+ * Zero-dependency stdio NDJSON JSON-RPC 2.0 client for `agy acp`.
+ *
+ * Hard invariants:
+ * - Serialized async write queue with explicit `stdin.flush()` to prevent dropped/interleaved frames.
+ * - Both stdout EOF and process exit trigger `#handleClose`, ensuring no pending RPC hangs forever.
+ * - Unknown server-to-client requests with an `id` receive JSON-RPC `-32601` instead of being silently dropped.
+ * - `session/request_permission` replies `cancelled` so native `agy` tools never run outside OMP's MCP bridge.
  */
 export class AcpClient {
 	readonly #proc: Subprocess<"pipe", "pipe", "ignore" | "pipe">;
@@ -65,6 +90,7 @@ export class AcpClient {
 	readonly #onClose: (reason: Error) => void;
 	#nextId = 1;
 	#closed = false;
+	#writeChain: Promise<void> = Promise.resolve();
 
 	constructor(
 		proc: Subprocess<"pipe", "pipe", "ignore" | "pipe">,
@@ -82,34 +108,69 @@ export class AcpClient {
 		return this.#closed;
 	}
 
+	get exited(): Promise<number> {
+		return this.#proc.exited;
+	}
+
 	async initialize(): Promise<Record<string, unknown>> {
 		const res = await this.request("initialize", {
 			protocolVersion: 1,
-			clientCapabilities: {},
-			clientInfo: { name: "omp-antigravity-acp", version: "0.1.0" },
+			clientCapabilities: {
+				fs: { readTextFile: false, writeTextFile: false },
+				terminal: false,
+			},
+			clientInfo: { name: "omp-antigravity-acp", version: "0.2.0" },
 		});
-		return isRecord(res) ? res : {};
+		return isPlainObject(res) ? res : {};
 	}
 
-	async newSession(params: {
-		cwd: string;
-		systemPrompt?: string;
-	}): Promise<{ sessionId: string; configOptions?: AcpConfigOption[] }> {
-		const meta = params.systemPrompt
-			? { antigravity: { systemPrompt: { append: params.systemPrompt } } }
-			: undefined;
+	async newSession(params: { cwd: string; systemPrompt?: string }): Promise<AcpSessionInfo> {
+		const meta = buildSystemPromptMeta(params.systemPrompt);
 		const res = await this.request("session/new", {
 			cwd: params.cwd,
 			mcpServers: [],
 			...(meta ? { _meta: meta } : {}),
 		});
-		if (!isRecord(res) || typeof res.sessionId !== "string") {
+		if (!isPlainObject(res) || typeof res.sessionId !== "string") {
 			throw new Error("ACP session/new did not return a sessionId");
 		}
 		return {
 			sessionId: res.sessionId,
 			configOptions: Array.isArray(res.configOptions) ? (res.configOptions as AcpConfigOption[]) : undefined,
 		};
+	}
+
+	async loadSession(params: {
+		sessionId: string;
+		cwd: string;
+		systemPrompt?: string;
+	}): Promise<AcpSessionInfo> {
+		const meta = buildSystemPromptMeta(params.systemPrompt);
+		const res = await this.request("session/load", {
+			sessionId: params.sessionId,
+			cwd: params.cwd,
+			mcpServers: [],
+			...(meta ? { _meta: meta } : {}),
+		});
+		if (!isPlainObject(res)) {
+			throw new Error("ACP session/load returned an invalid response");
+		}
+		const resolvedId = typeof res.sessionId === "string" && res.sessionId.length > 0 ? res.sessionId : params.sessionId;
+		return {
+			sessionId: resolvedId,
+			configOptions: Array.isArray(res.configOptions) ? (res.configOptions as AcpConfigOption[]) : undefined,
+		};
+	}
+
+	async closeSession(params: { sessionId: string }): Promise<void> {
+		try {
+			await this.request("session/close", { sessionId: params.sessionId });
+		} catch (error) {
+			if (error && typeof error === "object" && "code" in error && error.code === -32601) {
+				return;
+			}
+			throw error;
+		}
 	}
 
 	async setConfigOption(params: {
@@ -120,7 +181,7 @@ export class AcpClient {
 		const res = await this.request("session/set_config_option", params);
 		return {
 			configOptions:
-				isRecord(res) && Array.isArray(res.configOptions)
+				isPlainObject(res) && Array.isArray(res.configOptions)
 					? (res.configOptions as AcpConfigOption[])
 					: undefined,
 		};
@@ -131,11 +192,11 @@ export class AcpClient {
 		prompt: Array<Record<string, unknown>>;
 	}): Promise<AcpPromptResponse> {
 		const res = await this.request("session/prompt", params);
-		return isRecord(res) ? (res as AcpPromptResponse) : {};
+		return isPlainObject(res) ? (res as AcpPromptResponse) : {};
 	}
 
-	cancel(sessionId: string): void {
-		this.notify("session/cancel", { sessionId });
+	async cancel(params: { sessionId: string }): Promise<void> {
+		await this.notify("session/cancel", { sessionId: params.sessionId });
 	}
 
 	request(method: string, params: Record<string, unknown>): Promise<unknown> {
@@ -143,13 +204,19 @@ export class AcpClient {
 		const id = this.#nextId++;
 		return new Promise((resolve, reject) => {
 			this.#pending.set(id, { resolve, reject });
-			this.#writeJson({ jsonrpc: "2.0", id, method, params });
+			void this.#writeJson({ jsonrpc: "2.0", id, method, params }).catch(error => {
+				const pending = this.#pending.get(id);
+				if (pending) {
+					this.#pending.delete(id);
+					pending.reject(error instanceof Error ? error : new Error(String(error)));
+				}
+			});
 		});
 	}
 
-	notify(method: string, params: Record<string, unknown>): void {
-		if (this.#closed) return;
-		this.#writeJson({ jsonrpc: "2.0", method, params });
+	notify(method: string, params: Record<string, unknown>): Promise<void> {
+		if (this.#closed) return Promise.resolve();
+		return this.#writeJson({ jsonrpc: "2.0", method, params });
 	}
 
 	close(): void {
@@ -159,19 +226,28 @@ export class AcpClient {
 		for (const pending of this.#pending.values()) pending.reject(err);
 		this.#pending.clear();
 		try {
-			this.#proc.kill();
+			this.#proc.kill("SIGKILL");
 		} catch {
 			// already exited
 		}
 	}
 
-	#writeJson(payload: Record<string, unknown>): void {
-		try {
-			this.#proc.stdin.write(`${JSON.stringify(payload)}\n`);
-			void this.#proc.stdin.flush();
-		} catch (error) {
-			this.#handleClose(error instanceof Error ? error : new Error(String(error)));
-		}
+	#writeJson(payload: Record<string, unknown>): Promise<void> {
+		const line = `${JSON.stringify(payload)}\n`;
+		const task = this.#writeChain.then(async () => {
+			if (this.#closed) throw new Error("ACP process is closed");
+			try {
+				this.#proc.stdin.write(line);
+				await this.#proc.stdin.flush();
+			} catch (error) {
+				const err = error instanceof Error ? error : new Error(String(error));
+				this.#handleClose(err);
+				throw err;
+			}
+		});
+		// Keep writeChain alive for subsequent callers even if one write fails
+		this.#writeChain = task.catch(() => undefined);
+		return task;
 	}
 
 	async #readLoop(): Promise<void> {
@@ -181,7 +257,10 @@ export class AcpClient {
 		try {
 			while (!this.#closed) {
 				const { value, done } = await reader.read();
-				if (done) break;
+				if (done) {
+					this.#handleClose(new Error("Antigravity ACP stdout closed unexpectedly"));
+					break;
+				}
 				buffer += decoder.decode(value, { stream: true });
 				for (let nl = buffer.indexOf("\n"); nl >= 0; nl = buffer.indexOf("\n")) {
 					const line = buffer.slice(0, nl).trim();
@@ -197,8 +276,12 @@ export class AcpClient {
 	}
 
 	async #watchExit(): Promise<void> {
-		const code = await this.#proc.exited;
-		this.#handleClose(new Error(`agy acp exited with code ${code}`));
+		try {
+			const code = await this.#proc.exited;
+			this.#handleClose(new Error(`Antigravity CLI exited with code ${code}`));
+		} catch (error) {
+			this.#handleClose(error instanceof Error ? error : new Error(String(error)));
+		}
 	}
 
 	#handleLine(line: string): void {
@@ -208,18 +291,22 @@ export class AcpClient {
 		} catch {
 			return;
 		}
-		if (!isRecord(parsed)) return;
+		if (!isPlainObject(parsed)) return;
 
+		// JSON-RPC response to one of our pending requests
 		if (typeof parsed.id === "number" && !("method" in parsed)) {
 			const pending = this.#pending.get(parsed.id);
 			if (!pending) return;
 			this.#pending.delete(parsed.id);
-			if (isRecord(parsed.error)) {
+			if (isPlainObject(parsed.error)) {
 				const msg =
 					typeof parsed.error.message === "string"
 						? parsed.error.message
 						: JSON.stringify(parsed.error);
-				pending.reject(new Error(msg));
+				const err = new Error(msg) as Error & { code?: unknown; data?: unknown };
+				if ("code" in parsed.error) err.code = parsed.error.code;
+				if ("data" in parsed.error) err.data = parsed.error.data;
+				pending.reject(err);
 			} else {
 				pending.resolve(parsed.result);
 			}
@@ -229,32 +316,33 @@ export class AcpClient {
 		const method = typeof parsed.method === "string" ? parsed.method : undefined;
 		if (!method) return;
 
-		if (method === "session/update" && isRecord(parsed.params)) {
+		if (method === "session/update" && isPlainObject(parsed.params)) {
 			const sessionId = typeof parsed.params.sessionId === "string" ? parsed.params.sessionId : "";
-			const update = isRecord(parsed.params.update) ? parsed.params.update : undefined;
+			const update = isPlainObject(parsed.params.update) ? parsed.params.update : undefined;
 			if (sessionId && update) {
 				this.#onUpdate({ sessionId, update });
 			}
 			return;
 		}
 
-		if (
-			method === "session/request_permission" &&
-			(typeof parsed.id === "number" || typeof parsed.id === "string")
-		) {
-			const params = isRecord(parsed.params) ? parsed.params : {};
-			const options = Array.isArray(params.options) ? params.options : [];
-			const allow = options.find(
-				opt => isRecord(opt) && (opt.kind === "allow_always" || opt.kind === "allow_once"),
-			);
-			const optionId =
-				isRecord(allow) && typeof allow.optionId === "string" ? allow.optionId : "allow_once";
-			this.#writeJson({
+		const hasId = typeof parsed.id === "number" || typeof parsed.id === "string";
+		if (!hasId) return;
+
+		if (method === "session/request_permission") {
+			void this.#writeJson({
 				jsonrpc: "2.0",
 				id: parsed.id,
-				result: { outcome: { outcome: "selected", optionId } },
-			});
+				result: { outcome: { outcome: "cancelled" } },
+			}).catch(() => undefined);
+			return;
 		}
+
+		// Explicitly reject unknown server-to-client requests so agy never hangs waiting for a reply.
+		void this.#writeJson({
+			jsonrpc: "2.0",
+			id: parsed.id,
+			error: { code: -32601, message: `Method not found: ${method}` },
+		}).catch(() => undefined);
 	}
 
 	#handleClose(reason: Error): void {

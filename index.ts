@@ -1,15 +1,14 @@
+import * as piAi from "@oh-my-pi/pi-ai";
 import {
 	AssistantMessageEventStream,
-	calculateCost,
-	getBundledModel,
 	type Api,
+	type AssistantMessage,
 	type Context,
 	type Model,
 	type SimpleStreamOptions,
 } from "@oh-my-pi/pi-ai";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
-import { watchAgyAccountChanges } from "./src/account-switch.ts";
-import { AgyAcpHost } from "./src/host.ts";
+import { AgyAcpHost, type CostCalculator } from "./src/host.ts";
 import {
 	API_ID,
 	discoverAgyModels,
@@ -26,13 +25,84 @@ const BUNDLED_CATALOG_PROVIDERS = [
 	"openrouter",
 ] as const;
 
-function lookupOmpBundledMetadata(modelId: string): ModelMetadataReference | undefined {
+const SESSION_STATE_KEY_PREFIX = `${API_ID}:host:`;
+const MAX_FALLBACK_IDLE_HOSTS = 6;
+
+type ProviderSessionStateMap = Map<string, unknown>;
+
+type ExtendedStreamOptions = SimpleStreamOptions & {
+	providerSessionState?: ProviderSessionStateMap;
+	toolChoice?: unknown;
+	cwd?: string;
+};
+
+type BundledModelGetter = (provider: string, modelId: string) => unknown;
+
+interface CatalogHelpers {
+	calculateCost: CostCalculator;
+	getBundledModel?: BundledModelGetter;
+}
+
+function fallbackCalculateCost(model: Model<Api>, usage: AssistantMessage["usage"]): void {
+	const cost = model.cost;
+	if (!cost) return;
+	const input = (usage.input * (cost.input ?? 0)) / 1_000_000;
+	const output = (usage.output * (cost.output ?? 0)) / 1_000_000;
+	const cacheRead = (usage.cacheRead * (cost.cacheRead ?? 0)) / 1_000_000;
+	const cacheWrite = (usage.cacheWrite * (cost.cacheWrite ?? 0)) / 1_000_000;
+	usage.cost = {
+		input,
+		output,
+		cacheRead,
+		cacheWrite,
+		total: input + output + cacheRead + cacheWrite,
+	};
+}
+
+let cachedCatalogHelpers: Promise<CatalogHelpers> | undefined;
+
+function loadCatalogHelpers(): Promise<CatalogHelpers> {
+	if (cachedCatalogHelpers) return cachedCatalogHelpers;
+	cachedCatalogHelpers = (async () => {
+		const piAiNs = piAi as Record<string, unknown>;
+		let calc = typeof piAiNs.calculateCost === "function" ? (piAiNs.calculateCost as CostCalculator) : undefined;
+		let getter =
+			typeof piAiNs.getBundledModel === "function"
+				? (piAiNs.getBundledModel as BundledModelGetter)
+				: undefined;
+
+		if (!calc || !getter) {
+			try {
+				// `@oh-my-pi/pi-catalog` only exists in newer OMP builds (older builds export these on `@oh-my-pi/pi-ai`),
+				// so a static import would fail to load under older OMP versions.
+				const catalog = (await import("@oh-my-pi/pi-catalog")) as Record<string, unknown>;
+				if (!calc && typeof catalog.calculateCost === "function") {
+					calc = catalog.calculateCost as CostCalculator;
+				}
+				if (!getter && typeof catalog.getBundledModel === "function") {
+					getter = catalog.getBundledModel as BundledModelGetter;
+				}
+			} catch {
+				// Older OMP or standalone test environment without @oh-my-pi/pi-catalog.
+			}
+		}
+		return {
+			calculateCost: calc ?? fallbackCalculateCost,
+			...(getter ? { getBundledModel: getter } : {}),
+		};
+	})();
+	return cachedCatalogHelpers;
+}
+
+function lookupOmpBundledMetadata(
+	modelId: string,
+	getBundledModelFn?: BundledModelGetter,
+): ModelMetadataReference | undefined {
+	if (!getBundledModelFn) return undefined;
 	for (const provider of BUNDLED_CATALOG_PROVIDERS) {
 		try {
-			const match = getBundledModel(provider as never, modelId as never);
+			const match = getBundledModelFn(provider, modelId);
 			if (match) {
-				// Inherit the full OMP bundled model metadata directly (pricing tiers, capabilities,
-				// snapcompactShape, compat, etc.) without hand-picking a partial allowlist.
 				const copy: Record<string, unknown> = Object.assign({}, match);
 				delete copy.id;
 				delete copy.name;
@@ -49,7 +119,6 @@ function lookupOmpBundledMetadata(modelId: string): ModelMetadataReference | und
 	}
 	return undefined;
 }
-const MAX_IDLE_HOSTS = 6;
 
 function hasHashlineEditTool(context: Context): boolean {
 	for (const tool of context.tools ?? []) {
@@ -60,65 +129,87 @@ function hasHashlineEditTool(context: Context): boolean {
 	return false;
 }
 
-export default function (pi: ExtensionAPI) {
-	const hosts = new Map<string, AgyAcpHost>();
-	let warnedHashline = false;
+function isEphemeralRequest(
+	sessionId: string | undefined,
+	options: ExtendedStreamOptions | undefined,
+): boolean {
+	if (options?.toolChoice === "none") return true;
+	if (typeof sessionId === "string" && /:side:(?!conversation:)/.test(sessionId)) return true;
+	return !sessionId && !options?.providerSessionState;
+}
 
-	const evictIdleHosts = (preserveKey: string): void => {
+export default function (pi: ExtensionAPI) {
+	const fallbackHosts = new Map<string, AgyAcpHost>();
+	let warnedHashline = false;
+	let activeCalculateCost: CostCalculator = fallbackCalculateCost;
+	void loadCatalogHelpers().then(helpers => {
+		activeCalculateCost = helpers.calculateCost;
+	});
+	const calculateCostProxy: CostCalculator = (model, usage) => activeCalculateCost(model, usage);
+
+	const evictFallbackIdleHosts = (preserveKey: string): void => {
 		const idle: Array<[string, AgyAcpHost]> = [];
-		for (const [k, h] of hosts) {
+		for (const [k, h] of fallbackHosts) {
 			if (k === preserveKey) continue;
-			if (!h.isBusy && h.isAlive) {
+			if (!h.hasPendingTurn && h.isAlive) {
 				idle.push([k, h]);
-			} else if (!h.isBusy && !h.isAlive) {
-				hosts.delete(k);
+			} else if (!h.hasPendingTurn && !h.isAlive) {
+				fallbackHosts.delete(k);
 			}
 		}
-		if (idle.length <= MAX_IDLE_HOSTS) return;
+		if (idle.length <= MAX_FALLBACK_IDLE_HOSTS) return;
 		idle.sort((a, b) => a[1].lastUsedAt - b[1].lastUsedAt);
-		const excess = idle.length - MAX_IDLE_HOSTS;
+		const excess = idle.length - MAX_FALLBACK_IDLE_HOSTS;
 		for (let i = 0; i < excess; i++) {
 			const [k, h] = idle[i]!;
-			h.close();
-			hosts.delete(k);
+			void h.dispose();
+			fallbackHosts.delete(k);
 		}
 	};
 
 	const acquireHost = (
-		sessionId: string | undefined,
 		context: Context,
-		options?: SimpleStreamOptions,
+		options: ExtendedStreamOptions | undefined,
 	): { host: AgyAcpHost; ephemeral: boolean } => {
-		const toolChoice = (options as { toolChoice?: unknown } | undefined)?.toolChoice;
-		const hasTools = toolChoice !== "none" && (context.tools?.length ?? 0) > 0;
-		if (!sessionId || (toolChoice === "none" && sessionId.includes(":side:"))) {
-			evictIdleHosts("");
-			return { host: new AgyAcpHost({ calculateCost }), ephemeral: true };
+		const sessionId = options?.sessionId;
+		const hasTools = options?.toolChoice !== "none" && (context.tools?.length ?? 0) > 0;
+
+		if (isEphemeralRequest(sessionId, options)) {
+			evictFallbackIdleHosts("");
+			return { host: new AgyAcpHost({ calculateCost: calculateCostProxy }), ephemeral: true };
 		}
-		evictIdleHosts(sessionId);
-		const existing = hosts.get(sessionId);
+
+		// Primary path: bind host lifecycle to OMP's per-session/per-subagent `providerSessionState`.
+		// OMP automatically closes/disposes entries when the owning session or subagent terminates.
+		const sessionState = options?.providerSessionState;
+		if (sessionState instanceof Map) {
+			const key = `${SESSION_STATE_KEY_PREFIX}${sessionId ?? "default"}`;
+			const existing = sessionState.get(key);
+			if (existing instanceof AgyAcpHost) {
+				if (!hasTools && existing.isBusy) {
+					return { host: new AgyAcpHost({ calculateCost: calculateCostProxy }), ephemeral: true };
+				}
+				return { host: existing, ephemeral: false };
+			}
+			const host = new AgyAcpHost({ calculateCost: calculateCostProxy });
+			sessionState.set(key, host);
+			return { host, ephemeral: false };
+		}
+
+		// Fallback path when `providerSessionState` is not supplied by the caller.
+		const key = sessionId!;
+		evictFallbackIdleHosts(key);
+		const existing = fallbackHosts.get(key);
 		if (existing) {
-			// Only isolate tool-less auxiliary calls (e.g. split-turn compaction Promise.all,
-			// title-generator, branch summary) when the primary session host is busy.
-			// Tool-bearing turns for the same sessionId must ALWAYS stay on the primary slot so
-			// an aborted tool call (e.g. streaming edit abort) resets cleanly instead of leaking
-			// an ephemeral agy process on every subsequent step.
 			if (!hasTools && existing.isBusy) {
-				return { host: new AgyAcpHost({ calculateCost }), ephemeral: true };
+				return { host: new AgyAcpHost({ calculateCost: calculateCostProxy }), ephemeral: true };
 			}
 			return { host: existing, ephemeral: false };
 		}
-		// Tool-less one-shot calls with their own sessionId still close cleanly via 30s idle TTL.
-		const host = new AgyAcpHost({ calculateCost });
-		hosts.set(sessionId, host);
+		const host = new AgyAcpHost({ calculateCost: calculateCostProxy });
+		fallbackHosts.set(key, host);
 		return { host, ephemeral: false };
 	};
-
-	const stopAccountWatch = watchAgyAccountChanges(() => {
-		for (const host of hosts.values()) {
-			void host.checkAccountSwitch();
-		}
-	});
 
 	pi.registerProvider(PROVIDER_ID, {
 		baseUrl: "http://127.0.0.1",
@@ -126,7 +217,11 @@ export default function (pi: ExtensionAPI) {
 		api: API_ID as Api,
 		models: FALLBACK_MODELS,
 		fetchDynamicModels: async () => {
-			const discovered = await discoverAgyModels(undefined, lookupOmpBundledMetadata);
+			const helpers = await loadCatalogHelpers();
+			activeCalculateCost = helpers.calculateCost;
+			const discovered = await discoverAgyModels(undefined, id =>
+				lookupOmpBundledMetadata(id, helpers.getBundledModel),
+			);
 			return discovered.length > 0 ? discovered : FALLBACK_MODELS;
 		},
 		streamSimple: (model: Model<Api>, context: Context, options?: SimpleStreamOptions) => {
@@ -137,50 +232,35 @@ export default function (pi: ExtensionAPI) {
 				);
 			}
 			const stream = new AssistantMessageEventStream();
-			const { host, ephemeral } = acquireHost(options?.sessionId, context, options);
-			const run = host.step(model, context, options, stream);
+			const extOptions = options as ExtendedStreamOptions | undefined;
+			const { host, ephemeral } = acquireHost(context, extOptions);
+			const run = host.step(model, context, extOptions, stream);
 			if (ephemeral) {
-				void run.finally(() => host.close());
+				void run.finally(() => host.dispose());
 			}
 			return stream;
 		},
 	});
 
 	pi.on(
-		"auto_retry_start",
+		"session_shutdown",
 		(
 			event: { sessionId?: string } | undefined,
-			ctx?: { model?: { provider?: string }; sessionManager?: { getSessionId?: () => string | undefined } },
+			ctx?: { sessionManager?: { getSessionId?: () => string | undefined } },
 		) => {
-			if (ctx?.model && ctx.model.provider !== PROVIDER_ID) return;
 			const targetSessionId = event?.sessionId ?? ctx?.sessionManager?.getSessionId?.();
 			if (targetSessionId) {
-				hosts.get(targetSessionId)?.close();
+				const host = fallbackHosts.get(targetSessionId);
+				if (host) {
+					fallbackHosts.delete(targetSessionId);
+					void host.dispose();
+				}
 				return;
 			}
-			// Without an exact sessionId, never kill unrelated busy sessions/subagents.
-			for (const host of hosts.values()) {
-				if (!host.isBusy) {
-					host.close();
-				}
+			for (const host of fallbackHosts.values()) {
+				void host.dispose();
 			}
+			fallbackHosts.clear();
 		},
 	);
-
-	pi.on("auto_compaction_end", (_event: unknown, ctx?: { model?: { provider?: string } }) => {
-		if (ctx?.model && ctx.model.provider !== PROVIDER_ID) return;
-		for (const host of hosts.values()) {
-			if (!host.isBusy) {
-				host.close();
-			}
-		}
-	});
-
-	pi.on("session_shutdown", () => {
-		stopAccountWatch();
-		for (const host of hosts.values()) {
-			host.close();
-		}
-		hosts.clear();
-	});
 }

@@ -1,0 +1,981 @@
+import { describe, expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
+import { existsSync } from "node:fs";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import type {
+	Api,
+	AssistantMessage,
+	AssistantMessageEventStream,
+	Context,
+	Message,
+	Model,
+	ToolResultMessage,
+} from "@oh-my-pi/pi-ai";
+import { AgyAccountMonitor } from "../src/account-switch.ts";
+import type {
+	AcpConfigOption,
+	AcpPromptResponse,
+	AcpSessionInfo,
+	AcpSessionUpdate,
+} from "../src/acp-client.ts";
+import { conversationDbPath } from "../src/conversation-store.ts";
+import {
+	AgyAcpHost,
+	type AcpClientLike,
+	type AgyTransport,
+	type StartTransportParams,
+} from "../src/host.ts";
+import type { McpToolOutput } from "../src/mcp-bridge.ts";
+import { MCP_INLINE_TOOL_RESULT_BYTES, PROVIDER_PAYLOAD_TYPE } from "../src/reconcile.ts";
+import type { AcpPromptBlock } from "../src/reconcile.ts";
+import type { ScheduledTimer, TimerScheduler } from "../src/utils.ts";
+
+class VirtualClock {
+	now = 0;
+	#nextId = 1;
+	readonly #timers = new Map<number, { fireAt: number; fn: () => void }>();
+	#timerWaiter: (() => void) | undefined;
+
+	readonly schedule: TimerScheduler = (ms, fn): ScheduledTimer => {
+		const id = this.#nextId++;
+		this.#timers.set(id, { fireAt: this.now + Math.max(0, ms), fn });
+		if (this.#timerWaiter) {
+			const wake = this.#timerWaiter;
+			this.#timerWaiter = undefined;
+			wake();
+		}
+		return {
+			cancel: () => {
+				this.#timers.delete(id);
+			},
+		};
+	};
+
+	async waitForScheduledTimer(): Promise<void> {
+		if (this.#timers.size > 0) return;
+		const deferred = Promise.withResolvers<void>();
+		this.#timerWaiter = deferred.resolve;
+		await deferred.promise;
+	}
+
+	advance(ms: number): void {
+		const target = this.now + ms;
+		while (true) {
+			let nextId: number | undefined;
+			let nextFireAt = Number.POSITIVE_INFINITY;
+			for (const [id, entry] of this.#timers) {
+				if (entry.fireAt <= target && entry.fireAt < nextFireAt) {
+					nextFireAt = entry.fireAt;
+					nextId = id;
+				}
+			}
+			if (nextId === undefined) break;
+			const entry = this.#timers.get(nextId);
+			this.#timers.delete(nextId);
+			if (!entry) continue;
+			this.now = entry.fireAt;
+			entry.fn();
+		}
+		this.now = target;
+	}
+}
+
+interface MockPromptCall {
+	sessionId: string;
+	prompt: AcpPromptBlock[];
+	resolve: (res: AcpPromptResponse) => void;
+	reject: (err: Error) => void;
+}
+
+interface MockTransportRecord {
+	readonly index: number;
+	readonly params: StartTransportParams;
+	readonly newSessionCalls: Array<{ cwd: string; systemPrompt?: string }>;
+	readonly loadSessionCalls: Array<{ sessionId: string; cwd: string; systemPrompt?: string }>;
+	readonly closeSessionCalls: string[];
+	readonly cancelCalls: string[];
+	readonly setConfigCalls: Array<{ sessionId: string; configId: string; value: string }>;
+	readonly prompts: MockPromptCall[];
+	closed: boolean;
+	emitUpdate: (sessionId: string, update: Record<string, unknown>) => void;
+	callTool: (name: string, args: unknown, conversationId?: string) => Promise<McpToolOutput>;
+	crash: (reason: string) => void;
+}
+
+interface MockHarnessOptions {
+	geminiDir?: string;
+	createDbOnNewSession?: boolean;
+	failLoadSession?: boolean;
+	hangInitialize?: boolean;
+	onStartTransportEnter?: () => void;
+	onPrompt?: (
+		transport: MockTransportRecord,
+		call: MockPromptCall,
+	) => void | Promise<void>;
+}
+
+const TEST_MODEL: Model<Api> = {
+	id: "gemini-4-neon",
+	name: "Gemini 4 Neon",
+	api: "antigravity-acp" as Api,
+	provider: "antigravity-acp",
+	baseUrl: "http://127.0.0.1",
+	reasoning: true,
+	input: ["text", "image"],
+	cost: { input: 1, output: 2, cacheRead: 0.1, cacheWrite: 0 },
+	contextWindow: 1_000_000,
+	maxTokens: 65_536,
+};
+
+const DEFAULT_CONFIG_OPTIONS: AcpConfigOption[] = [
+	{
+		id: "model",
+		currentValue: "gemini-4-neon",
+		options: [{ value: "gemini-4-neon" }, { value: "claude-opus-5-5" }],
+	},
+	{
+		id: "reasoning_effort",
+		currentValue: "high",
+		options: [{ value: "low" }, { value: "medium" }, { value: "high" }],
+	},
+];
+
+function createAgySqliteDb(geminiDir: string, id: string, steps: number): void {
+	const dbPath = conversationDbPath(geminiDir, id);
+	const db = new Database(dbPath);
+	try {
+		db.exec(`
+			CREATE TABLE IF NOT EXISTS trajectory_meta (
+				cascade_id TEXT PRIMARY KEY,
+				trajectory_id TEXT
+			);
+			CREATE TABLE IF NOT EXISTS steps (
+				idx INTEGER PRIMARY KEY,
+				data BLOB NOT NULL
+			);
+			CREATE TABLE IF NOT EXISTS parent_references (
+				idx INTEGER PRIMARY KEY,
+				parent_idx INTEGER
+			);
+			CREATE TABLE IF NOT EXISTS gen_metadata (
+				idx INTEGER PRIMARY KEY,
+				data BLOB NOT NULL
+			);
+			CREATE TABLE IF NOT EXISTS executor_metadata (
+				idx INTEGER PRIMARY KEY,
+				data BLOB NOT NULL
+			);
+		`);
+		db.query("INSERT OR REPLACE INTO trajectory_meta (cascade_id, trajectory_id) VALUES (?, ?)").run(
+			id,
+			id,
+		);
+		for (let i = 0; i < steps; i++) {
+			db.query("INSERT OR REPLACE INTO steps (idx, data) VALUES (?, ?)").run(
+				i,
+				Buffer.from(`step-${i}`),
+			);
+			db.query("INSERT OR REPLACE INTO parent_references (idx, parent_idx) VALUES (?, ?)").run(
+				i,
+				i === 0 ? null : i - 1,
+			);
+		}
+		db.query("INSERT OR REPLACE INTO gen_metadata (idx, data) VALUES (0, ?)").run(Buffer.from("gen-0"));
+		db.query("INSERT OR REPLACE INTO executor_metadata (idx, data) VALUES (0, ?)").run(
+			Buffer.from("exec-0"),
+		);
+	} finally {
+		db.close();
+	}
+}
+
+function appendAgySqliteStep(geminiDir: string, id: string, idx: number): void {
+	const dbPath = conversationDbPath(geminiDir, id);
+	const db = new Database(dbPath);
+	try {
+		db.query("INSERT INTO steps (idx, data) VALUES (?, ?)").run(idx, Buffer.from(`step-${idx}`));
+		db.query("INSERT INTO parent_references (idx, parent_idx) VALUES (?, ?)").run(idx, idx - 1);
+		db.query("INSERT INTO gen_metadata (idx, data) VALUES (?, ?)").run(
+			idx,
+			Buffer.from(`gen-${idx}`),
+		);
+		db.query("INSERT INTO executor_metadata (idx, data) VALUES (?, ?)").run(
+			idx,
+			Buffer.from(`exec-${idx}`),
+		);
+	} finally {
+		db.close();
+	}
+}
+
+function createMockTransportFactory(options: MockHarnessOptions = {}) {
+	const transports: MockTransportRecord[] = [];
+	let sessionCounter = 0;
+
+	const startTransport = async (params: StartTransportParams): Promise<AgyTransport> => {
+		options.onStartTransportEnter?.();
+		if (options.hangInitialize) {
+			await new Promise<void>((_resolve, reject) => {
+				if (params.signal.aborted) {
+					reject(new Error("Aborted during initialize"));
+					return;
+				}
+				params.signal.addEventListener("abort", () => reject(new Error("Aborted during initialize")), {
+					once: true,
+				});
+			});
+		}
+
+		const closed = Promise.withResolvers<void>();
+		const record: MockTransportRecord = {
+			index: transports.length,
+			params,
+			newSessionCalls: [],
+			loadSessionCalls: [],
+			closeSessionCalls: [],
+			cancelCalls: [],
+			setConfigCalls: [],
+			prompts: [],
+			closed: false,
+			emitUpdate(sessionId, update) {
+				params.onUpdate({ sessionId, update });
+			},
+			callTool(name, args, conversationId) {
+				return params.onCall(name, args, conversationId);
+			},
+			crash(reason) {
+				if (record.closed) return;
+				record.closed = true;
+				const err = new Error(reason);
+				for (const p of record.prompts) p.reject(err);
+				closed.resolve();
+				params.onDisconnect(err);
+			},
+		};
+		transports.push(record);
+
+		const client: AcpClientLike = {
+			async initialize() {
+				return { protocolVersion: 1 };
+			},
+			async newSession(req): Promise<AcpSessionInfo> {
+				record.newSessionCalls.push(req);
+				sessionCounter++;
+				const sessionId = `11111111-1111-4111-8111-${String(sessionCounter).padStart(12, "0")}`;
+				if (options.createDbOnNewSession && options.geminiDir) {
+					createAgySqliteDb(options.geminiDir, sessionId, 2);
+				}
+				return { sessionId, configOptions: DEFAULT_CONFIG_OPTIONS };
+			},
+			async loadSession(req): Promise<AcpSessionInfo> {
+				record.loadSessionCalls.push(req);
+				if (options.failLoadSession) {
+					throw new Error("Simulated session/load failure");
+				}
+				return { sessionId: req.sessionId, configOptions: DEFAULT_CONFIG_OPTIONS };
+			},
+			async closeSession(req) {
+				record.closeSessionCalls.push(req.sessionId);
+			},
+			async setConfigOption(req) {
+				record.setConfigCalls.push(req);
+				return { configOptions: DEFAULT_CONFIG_OPTIONS };
+			},
+			prompt(req): Promise<AcpPromptResponse> {
+				const deferred = Promise.withResolvers<AcpPromptResponse>();
+				const call: MockPromptCall = {
+					sessionId: req.sessionId,
+					prompt: req.prompt,
+					resolve: deferred.resolve,
+					reject: deferred.reject,
+				};
+				record.prompts.push(call);
+				void options.onPrompt?.(record, call);
+				return deferred.promise;
+			},
+			async cancel(req) {
+				record.cancelCalls.push(req.sessionId);
+				const active = record.prompts[record.prompts.length - 1];
+				if (active) {
+					active.resolve({ stopReason: "cancelled" });
+				}
+			},
+			close() {
+				if (record.closed) return;
+				record.closed = true;
+				closed.resolve();
+			},
+		};
+
+		return {
+			client,
+			closed: closed.promise,
+			close: () => client.close(),
+		};
+	};
+
+	return { startTransport, transports };
+}
+
+class TestEventStream {
+	readonly events: unknown[] = [];
+	readonly #done = Promise.withResolvers<AssistantMessage>();
+
+	push(event: unknown): void {
+		this.events.push(event);
+	}
+
+	end(result: AssistantMessage): void {
+		this.#done.resolve(result);
+	}
+
+	result(): Promise<AssistantMessage> {
+		return this.#done.promise;
+	}
+}
+
+async function runStep(
+	host: AgyAcpHost,
+	context: Context,
+	options?: Parameters<AgyAcpHost["step"]>[2],
+): Promise<AssistantMessage> {
+	const stream = new TestEventStream();
+	const stepPromise = host.step(
+		TEST_MODEL,
+		context,
+		options,
+		stream as unknown as AssistantMessageEventStream,
+	);
+	const result = await stream.result();
+	await stepPromise;
+	return result;
+}
+
+function userMsg(content: string | Array<Record<string, unknown>>, timestamp = 1): Message {
+	return { role: "user", content, timestamp } as unknown as Message;
+}
+
+function toolResultMsg(
+	toolCallId: string,
+	toolName: string,
+	content: Array<Record<string, unknown>>,
+	isError = false,
+	timestamp = 3,
+): ToolResultMessage {
+	return {
+		role: "toolResult",
+		toolCallId,
+		toolName,
+		content,
+		isError,
+		timestamp,
+	} as unknown as ToolResultMessage;
+}
+
+async function flushMicrotasks(rounds = 32): Promise<void> {
+	for (let i = 0; i < rounds; i++) {
+		await Promise.resolve();
+	}
+}
+
+describe("AgyAcpHost integration suite (8 failure modes)", () => {
+	test("1. intercepts split ⚠️ API error / 429 mid-stream without leaking warning banner", async () => {
+		const clock = new VirtualClock();
+		const { startTransport, transports } = createMockTransportFactory({
+			onPrompt(transport, call) {
+				// Emit split warning banner across multiple chunks
+				transport.emitUpdate(call.sessionId, {
+					sessionUpdate: "agent_message_chunk",
+					content: { type: "text", text: "⚠️ API error " },
+				});
+				transport.emitUpdate(call.sessionId, {
+					sessionUpdate: "agent_message_chunk",
+					content: { type: "text", text: "(attempt 1): code 429 RESOURCE_EXHAUSTED\n" },
+				});
+			},
+		});
+
+		const host = new AgyAcpHost({
+			startTransport,
+			schedule: clock.schedule,
+			disableAccountWatch: true,
+		});
+		try {
+			const res = await runStep(host, {
+				systemPrompt: "Be helpful.",
+				messages: [userMsg("hello")],
+			});
+			expect(res.stopReason).toBe("error");
+			expect(res.errorMessage).toMatch(/rate limit|RESOURCE_EXHAUSTED|429/i);
+			// Raw warning text must NOT leak into content blocks
+			const textBlocks = res.content.filter(b => b.type === "text");
+			expect(textBlocks.length).toBe(0);
+			expect(transports[0]?.closed).toBe(true);
+		} finally {
+			await host.dispose();
+		}
+	});
+
+	test("2a. long-running tool at 140s completes inline with NO blind 120s kill", async () => {
+		const clock = new VirtualClock();
+		let mcpReply: McpToolOutput | undefined;
+		const { startTransport } = createMockTransportFactory({
+			async onPrompt(transport, call) {
+				transport.emitUpdate(call.sessionId, {
+					sessionUpdate: "tool_call",
+					title: "mcp_ide-tools_bash",
+				});
+				mcpReply = await transport.callTool("bash", { command: "sleep 140" }, call.sessionId);
+				transport.emitUpdate(call.sessionId, {
+					sessionUpdate: "agent_message_chunk",
+					content: { type: "text", text: "Command finished cleanly." },
+				});
+				call.resolve({ stopReason: "end_turn" });
+			},
+		});
+
+		const host = new AgyAcpHost({
+			startTransport,
+			schedule: clock.schedule,
+			disableAccountWatch: true,
+		});
+		const tools = [
+			{
+				name: "bash",
+				description: "Run bash",
+				parameters: { type: "object", properties: { command: { type: "string" } } } as never,
+			},
+		];
+		try {
+			const m0 = userMsg("run long build", 1);
+			const turn1 = await runStep(host, { systemPrompt: "sys", messages: [m0], tools });
+			expect(turn1.stopReason).toBe("toolUse");
+			const tc = turn1.content.find(b => b.type === "toolCall");
+			expect(tc?.type).toBe("toolCall");
+			if (!tc || tc.type !== "toolCall") throw new Error("Expected toolCall");
+
+			// Advance virtual clock 140s (> old 120s blind kill, < 165s holdLimitMs)
+			clock.advance(140_000);
+			await flushMicrotasks();
+			expect(mcpReply).toBeUndefined();
+
+			const tr = toolResultMsg(tc.id, "bash", [{ type: "text", text: "BUILD OK" }], false, 3);
+			const turn2 = await runStep(host, {
+				systemPrompt: "sys",
+				messages: [m0, turn1, tr],
+				tools,
+			});
+			expect(turn2.stopReason).toBe("stop");
+			expect(mcpReply?.content[0]).toEqual({ type: "text", text: "BUILD OK" });
+			expect(turn2.content.find(b => b.type === "text")).toMatchObject({
+				text: "Command finished cleanly.",
+			});
+		} finally {
+			await host.dispose();
+		}
+	});
+
+	test("2b. tool exceeding 165s holdLimitMs detaches via session/cancel and delivers result on next turn", async () => {
+		const clock = new VirtualClock();
+		let promptNum = 0;
+		const detachedMcpReply = Promise.withResolvers<McpToolOutput>();
+		const { startTransport, transports } = createMockTransportFactory({
+			async onPrompt(transport, call) {
+				promptNum++;
+				if (promptNum === 1) {
+					transport.emitUpdate(call.sessionId, {
+						sessionUpdate: "tool_call",
+						title: "mcp_ide-tools_bash",
+					});
+					const out = await transport.callTool("bash", { command: "sleep 200" }, call.sessionId);
+					detachedMcpReply.resolve(out);
+					// Prompt 1 was cancelled by detach; do not resolve again.
+					return;
+				}
+				transport.emitUpdate(call.sessionId, {
+					sessionUpdate: "agent_message_chunk",
+					content: { type: "text", text: "Received detached result!" },
+				});
+				call.resolve({ stopReason: "end_turn" });
+			},
+		});
+
+		const host = new AgyAcpHost({
+			startTransport,
+			schedule: clock.schedule,
+			disableAccountWatch: true,
+		});
+		const tools = [
+			{
+				name: "bash",
+				description: "Run bash",
+				parameters: { type: "object", properties: { command: { type: "string" } } } as never,
+			},
+		];
+		try {
+			const m0 = userMsg("run 200s build", 1);
+			const turn1 = await runStep(host, { systemPrompt: "sys", messages: [m0], tools });
+			expect(turn1.stopReason).toBe("toolUse");
+			const tc = turn1.content.find(b => b.type === "toolCall");
+			if (!tc || tc.type !== "toolCall") throw new Error("Expected toolCall");
+
+			// Exceed 165s hold limit -> triggers clean detach + session/cancel
+			clock.advance(166_000);
+			const reply = await detachedMcpReply.promise;
+
+			expect(transports[0]?.cancelCalls.length).toBe(1);
+			expect(reply.isError).toBe(true);
+
+			// Tool finally finishes at 200s -> OMP calls step() with toolResult
+			clock.advance(34_000);
+			const tr = toolResultMsg(tc.id, "bash", [{ type: "text", text: "DONE AT 200S" }], false, 3);
+			const turn2 = await runStep(host, {
+				systemPrompt: "sys",
+				messages: [m0, turn1, tr],
+				tools,
+			});
+
+			// Same transport & same session, detached result delivered as follow-up prompt!
+			expect(transports.length).toBe(1);
+			expect(promptNum).toBe(2);
+			expect(JSON.stringify(transports[0]?.prompts[1]?.prompt)).toContain("DONE AT 200S");
+			expect(turn2.stopReason).toBe("stop");
+			expect(turn2.content.find(b => b.type === "text")).toMatchObject({
+				text: "Received detached result!",
+			});
+		} finally {
+			await host.dispose();
+		}
+	});
+
+	test("3. steers >8KB tool output and binary image blocks via ACP prompt without truncating", async () => {
+		const clock = new VirtualClock();
+		const hugeText = "L".repeat(MCP_INLINE_TOOL_RESULT_BYTES + 4096);
+		let mcpReply: McpToolOutput | undefined;
+		let steeringPromptBlocks: AcpPromptBlock[] | undefined;
+		let steeringCall: MockPromptCall | undefined;
+
+		const { startTransport } = createMockTransportFactory({
+			async onPrompt(transport, call) {
+				if (transport.prompts.length === 1) {
+					transport.emitUpdate(call.sessionId, {
+						sessionUpdate: "tool_call",
+						title: "mcp_ide-tools_read",
+					});
+					mcpReply = await transport.callTool("read", { path: "big.png" }, call.sessionId);
+					// Real agy streams continuation & resolves the superseding steering prompt
+					const active = steeringCall ?? call;
+					transport.emitUpdate(call.sessionId, {
+						sessionUpdate: "agent_message_chunk",
+						content: { type: "text", text: "Analyzed huge output and image." },
+					});
+					active.resolve({ stopReason: "end_turn" });
+				} else {
+					// Real agy accepts steering by immediately resolving the superseded prior prompt
+					steeringPromptBlocks = call.prompt;
+					steeringCall = call;
+					transport.prompts[0]?.resolve({ stopReason: "end_turn" });
+				}
+			},
+		});
+
+		const host = new AgyAcpHost({
+			startTransport,
+			schedule: clock.schedule,
+			disableAccountWatch: true,
+		});
+		const tools = [
+			{
+				name: "read",
+				description: "Read file",
+				parameters: { type: "object", properties: { path: { type: "string" } } } as never,
+			},
+		];
+		try {
+			const m0 = userMsg("inspect big file", 1);
+			const turn1 = await runStep(host, { systemPrompt: "sys", messages: [m0], tools });
+			const tc = turn1.content.find(b => b.type === "toolCall");
+			if (!tc || tc.type !== "toolCall") throw new Error("Expected toolCall");
+
+			const tr = toolResultMsg(
+				tc.id,
+				"read",
+				[
+					{ type: "text", text: hugeText },
+					{ type: "image", data: "iVBORw0KGgo=", mimeType: "image/png" },
+				],
+				false,
+				3,
+			);
+			const turn2 = await runStep(host, {
+				systemPrompt: "sys",
+				messages: [m0, turn1, tr],
+				tools,
+			});
+
+			expect(turn2.stopReason).toBe("stop");
+			const mcpFirst = mcpReply?.content[0];
+			expect(mcpFirst?.type === "text" ? mcpFirst.text : "").toContain(tc.id);
+			expect(steeringPromptBlocks?.some(b => b.type === "image")).toBe(true);
+			expect(
+				steeringPromptBlocks?.some(b => b.type === "text" && b.text.includes(hugeText)),
+			).toBe(true);
+		} finally {
+			await host.dispose();
+		}
+	});
+
+	test("4. queues concurrent MCP tool calls and yields them sequentially without loss", async () => {
+		const clock = new VirtualClock();
+		const settled: Array<{ name: string; text: string }> = [];
+
+		const { startTransport } = createMockTransportFactory({
+			async onPrompt(transport, call) {
+				transport.emitUpdate(call.sessionId, {
+					sessionUpdate: "tool_call",
+					title: "mcp_ide-tools_read",
+				});
+				transport.emitUpdate(call.sessionId, {
+					sessionUpdate: "tool_call",
+					title: "mcp_ide-tools_grep",
+				});
+				const [r1, r2] = await Promise.all([
+					transport.callTool("read", { path: "a.ts" }, call.sessionId),
+					transport.callTool("grep", { pattern: "foo" }, call.sessionId),
+				]);
+				settled.push({
+					name: "read",
+					text: r1.content[0]?.type === "text" ? r1.content[0].text : "",
+				});
+				settled.push({
+					name: "grep",
+					text: r2.content[0]?.type === "text" ? r2.content[0].text : "",
+				});
+				transport.emitUpdate(call.sessionId, {
+					sessionUpdate: "agent_message_chunk",
+					content: { type: "text", text: "Both tools completed." },
+				});
+				call.resolve({ stopReason: "end_turn" });
+			},
+		});
+
+		const host = new AgyAcpHost({
+			startTransport,
+			schedule: clock.schedule,
+			disableAccountWatch: true,
+		});
+		const tools = [
+			{ name: "read", description: "Read", parameters: { type: "object", properties: {} } as never },
+			{ name: "grep", description: "Grep", parameters: { type: "object", properties: {} } as never },
+		];
+		try {
+			const m0 = userMsg("read and grep", 1);
+			const turn1 = await runStep(host, { systemPrompt: "sys", messages: [m0], tools });
+			const tc1 = turn1.content.find(b => b.type === "toolCall");
+			if (!tc1 || tc1.type !== "toolCall") throw new Error("Expected first toolCall");
+			expect(tc1.name).toBe("read");
+
+			const tr1 = toolResultMsg(tc1.id, "read", [{ type: "text", text: "CONTENT_A" }], false, 3);
+			const turn2 = await runStep(host, {
+				systemPrompt: "sys",
+				messages: [m0, turn1, tr1],
+				tools,
+			});
+			expect(turn2.stopReason).toBe("toolUse");
+			const tc2 = turn2.content.find(b => b.type === "toolCall");
+			if (!tc2 || tc2.type !== "toolCall") throw new Error("Expected second toolCall");
+			expect(tc2.name).toBe("grep");
+
+			const tr2 = toolResultMsg(tc2.id, "grep", [{ type: "text", text: "MATCH_FOO" }], false, 5);
+			const turn3 = await runStep(host, {
+				systemPrompt: "sys",
+				messages: [m0, turn1, tr1, turn2, tr2],
+				tools,
+			});
+			expect(turn3.stopReason).toBe("stop");
+			expect(settled).toEqual([
+				{ name: "read", text: "CONTENT_A" },
+				{ name: "grep", text: "MATCH_FOO" },
+			]);
+		} finally {
+			await host.dispose();
+		}
+	});
+
+	test("5. restores SQLite checkpoint via VACUUM INTO + session/load on rewind and cleans up clone on dispose", async () => {
+		const geminiDir = await mkdtemp(path.join(tmpdir(), "omp-agy-host-restore-"));
+		await mkdir(path.join(geminiDir, "antigravity-cli", "conversations"), { recursive: true });
+		const clock = new VirtualClock();
+		let stepNum = 0;
+
+		const { startTransport, transports } = createMockTransportFactory({
+			geminiDir,
+			createDbOnNewSession: true,
+			onPrompt(transport, call) {
+				stepNum++;
+				if (stepNum === 2) {
+					appendAgySqliteStep(geminiDir, call.sessionId, 2);
+				}
+				transport.emitUpdate(call.sessionId, {
+					sessionUpdate: "agent_message_chunk",
+					content: { type: "text", text: `Reply #${stepNum}` },
+				});
+				call.resolve({ stopReason: "end_turn" });
+			},
+		});
+
+		const host = new AgyAcpHost({
+			geminiDir,
+			startTransport,
+			schedule: clock.schedule,
+			disableAccountWatch: true,
+		});
+		let clonedDbPath: string | undefined;
+		try {
+			const m0 = userMsg("Turn 1 prompt", 1);
+			const a1 = await runStep(host, { systemPrompt: "sys", messages: [m0] });
+			expect(a1.stopReason).toBe("stop");
+			const payload1 = (a1 as AssistantMessage & { providerPayload?: Record<string, unknown> })
+				.providerPayload;
+			expect(payload1?.type).toBe(PROVIDER_PAYLOAD_TYPE);
+			expect(payload1?.checkpoint).toEqual({ steps: 2, generations: 1, executions: 1 });
+
+			const m1 = userMsg("Turn 2 prompt", 3);
+			const a2 = await runStep(host, { systemPrompt: "sys", messages: [m0, a1, m1] });
+			expect(a2.stopReason).toBe("stop");
+			expect(transports[0]?.loadSessionCalls.length).toBe(0);
+
+			// Rewind back to [m0, a1] and branch with a new Turn 2 prompt!
+			const m1Branch = userMsg("Branched Turn 2 prompt", 5);
+			const a2Branch = await runStep(host, { systemPrompt: "sys", messages: [m0, a1, m1Branch] });
+			expect(a2Branch.stopReason).toBe("stop");
+			expect(transports[0]?.loadSessionCalls.length).toBe(1);
+			const clonedId = transports[0]?.loadSessionCalls[0]?.sessionId;
+			expect(clonedId).toBeDefined();
+			expect(clonedId).not.toBe(payload1?.conversationId);
+			if (clonedId) {
+				clonedDbPath = conversationDbPath(geminiDir, clonedId);
+				expect(existsSync(clonedDbPath)).toBe(true);
+			}
+		} finally {
+			await host.dispose();
+			if (clonedDbPath) {
+				expect(existsSync(clonedDbPath)).toBe(false);
+			}
+			await rm(geminiDir, { recursive: true, force: true });
+		}
+	});
+
+	test("6. defers account switch during active turn, restarts transport on next turn, and refuses cross-account checkpoint", async () => {
+		const geminiDir = await mkdtemp(path.join(tmpdir(), "omp-agy-host-acct-"));
+		await mkdir(path.join(geminiDir, "antigravity-cli", "conversations"), { recursive: true });
+		const clock = new VirtualClock();
+		let currentSub = "sub:acct-A";
+
+		const monitor = new AgyAccountMonitor({
+			disableFsWatch: true,
+			keyringPollMs: 600_000,
+			readFingerprint: async () => ({
+				id: currentSub,
+				email: currentSub === "sub:acct-A" ? "a@example.com" : "b@example.com",
+			}),
+		});
+
+		const { startTransport, transports } = createMockTransportFactory({
+			geminiDir,
+			createDbOnNewSession: true,
+			async onPrompt(transport, call) {
+				if (transport.index === 0) {
+					// Simulate external account switch mid-turn!
+					currentSub = "sub:acct-B";
+					await monitor.probe();
+				}
+				transport.emitUpdate(call.sessionId, {
+					sessionUpdate: "agent_message_chunk",
+					content: { type: "text", text: `From transport ${transport.index}` },
+				});
+				call.resolve({ stopReason: "end_turn" });
+			},
+		});
+
+		const host = new AgyAcpHost({
+			geminiDir,
+			startTransport,
+			schedule: clock.schedule,
+			accountMonitor: monitor,
+		});
+		try {
+			await monitor.probe();
+			const m0 = userMsg("hello acct A", 1);
+			const a1 = await runStep(host, { systemPrompt: "sys", messages: [m0] });
+			// Turn 1 finished cleanly despite mid-turn account switch!
+			expect(a1.stopReason).toBe("stop");
+			expect(transports.length).toBe(1);
+
+			// Turn 2 must restart transport under new account AND NOT load acct A's checkpoint!
+			const m1 = userMsg("hello acct B", 3);
+			const a2 = await runStep(host, { systemPrompt: "sys", messages: [m0, a1, m1] });
+			expect(a2.stopReason).toBe("stop");
+			expect(transports.length).toBe(2);
+			expect(transports[0]?.closed).toBe(true);
+			expect(transports[1]?.loadSessionCalls.length).toBe(0);
+			expect(transports[1]?.newSessionCalls.length).toBe(1);
+			// Replay checkpoint sent so context is preserved across account switch
+			expect(JSON.stringify(transports[1]?.prompts[0]?.prompt)).toContain("hello acct A");
+		} finally {
+			await host.dispose();
+			monitor.dispose();
+			await rm(geminiDir, { recursive: true, force: true });
+		}
+	});
+
+	test("7. handles startup timeout (60s), mid-stream crash, and AbortSignal cleanly without hanging", async () => {
+		const clock = new VirtualClock();
+
+		// 7a. Startup timeout
+		const enteredStart = Promise.withResolvers<void>();
+		const hangingFactory = createMockTransportFactory({
+			hangInitialize: true,
+			onStartTransportEnter: () => enteredStart.resolve(),
+		});
+		const timeoutHost = new AgyAcpHost({
+			startTransport: hangingFactory.startTransport,
+			schedule: clock.schedule,
+			startupTimeoutMs: 5_000,
+			disableAccountWatch: true,
+		});
+		try {
+			const stream = new TestEventStream();
+			const stepP = timeoutHost.step(
+				TEST_MODEL,
+				{ systemPrompt: "sys", messages: [userMsg("hi")] },
+				undefined,
+				stream as unknown as AssistantMessageEventStream,
+			);
+			await enteredStart.promise;
+			await clock.waitForScheduledTimer();
+			clock.advance(5_001);
+			const res = await stream.result();
+			await stepP;
+			expect(res.stopReason).toBe("error");
+			expect(res.errorMessage).toMatch(/timed out/i);
+		} finally {
+			await timeoutHost.dispose();
+		}
+
+		// 7b. Mid-stream crash
+		const crashFactory = createMockTransportFactory({
+			onPrompt(transport, call) {
+				transport.emitUpdate(call.sessionId, {
+					sessionUpdate: "agent_message_chunk",
+					content: { type: "text", text: "partial..." },
+				});
+				transport.crash("agy segfaulted");
+			},
+		});
+		const crashHost = new AgyAcpHost({
+			startTransport: crashFactory.startTransport,
+			schedule: clock.schedule,
+			disableAccountWatch: true,
+		});
+		try {
+			const res = await runStep(crashHost, { systemPrompt: "sys", messages: [userMsg("crash me")] });
+			expect(res.stopReason).toBe("error");
+			expect(res.errorMessage).toContain("agy segfaulted");
+		} finally {
+			await crashHost.dispose();
+		}
+
+		// 7c. AbortSignal
+		const abortFactory = createMockTransportFactory({
+			onPrompt() {
+				// Leave prompt pending until aborted
+			},
+		});
+		const abortHost = new AgyAcpHost({
+			startTransport: abortFactory.startTransport,
+			schedule: clock.schedule,
+			disableAccountWatch: true,
+		});
+		try {
+			const ac = new AbortController();
+			const stream = new TestEventStream();
+			const stepP = abortHost.step(
+				TEST_MODEL,
+				{ systemPrompt: "sys", messages: [userMsg("abort me")] },
+				{ signal: ac.signal },
+				stream as unknown as AssistantMessageEventStream,
+			);
+			await flushMicrotasks();
+			ac.abort(new Error("User cancelled"));
+			const res = await stream.result();
+			await stepP;
+			expect(res.stopReason).toBe("aborted");
+		} finally {
+			await abortHost.dispose();
+		}
+	});
+
+	test("8. overrides system prompt on toolChoice='none' handoff requests and falls back to fresh replay if session/load fails", async () => {
+		const geminiDir = await mkdtemp(path.join(tmpdir(), "omp-agy-host-fallback-"));
+		await mkdir(path.join(geminiDir, "antigravity-cli", "conversations"), { recursive: true });
+		const clock = new VirtualClock();
+
+		const { startTransport, transports } = createMockTransportFactory({
+			geminiDir,
+			createDbOnNewSession: true,
+			failLoadSession: true,
+			onPrompt(transport, call) {
+				transport.emitUpdate(call.sessionId, {
+					sessionUpdate: "agent_message_chunk",
+					content: { type: "text", text: "## Goal\nDone." },
+				});
+				call.resolve({ stopReason: "end_turn" });
+			},
+		});
+
+		const host = new AgyAcpHost({
+			geminiDir,
+			startTransport,
+			schedule: clock.schedule,
+			disableAccountWatch: true,
+		});
+		try {
+			// Handoff with toolChoice: "none" must replace coding-agent system prompt
+			const m0 = userMsg("Work on feature", 1);
+			const m1 = userMsg("Write a handoff document\n<output>\n## Goal\n</output>", 2);
+			const handoffRes = await runStep(
+				host,
+				{
+					systemPrompt: "Follow AGENTS.md. Always use tools.",
+					messages: [m0, m1],
+				},
+				{ toolChoice: "none" } as Parameters<AgyAcpHost["step"]>[2],
+			);
+			expect(handoffRes.stopReason).toBe("stop");
+			expect(transports[0]?.newSessionCalls[0]?.systemPrompt).toContain("NEVER call tools");
+
+			// Advance one more turn, then rewind to [m0, m1, handoffRes] so reconcile selects SQLite restore
+			const m2 = userMsg("Follow-up turn", 3);
+			const a2 = await runStep(host, {
+				systemPrompt: "sys",
+				messages: [m0, m1, handoffRes, m2],
+			});
+			expect(a2.stopReason).toBe("stop");
+
+			// Rewind when session/load fails -> attempts loadSession, restarts transport, and succeeds via fresh replay
+			const rewindRes = await runStep(host, {
+				systemPrompt: "sys",
+				messages: [m0, m1, handoffRes, userMsg("branch", 5)],
+			});
+			expect(rewindRes.stopReason).toBe("stop");
+			expect(transports[0]?.loadSessionCalls.length).toBe(1);
+			expect(transports.length).toBeGreaterThanOrEqual(2);
+		} finally {
+			await host.dispose();
+			await rm(geminiDir, { recursive: true, force: true });
+		}
+	});
+});
