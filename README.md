@@ -15,7 +15,6 @@ Standalone [Oh My Pi (OMP)](https://github.com/can1357/oh-my-pi) provider extens
 
 - [Oh My Pi (OMP)](https://omp.sh)
 - Local `agy` CLI signed in (`agy --version`, `agy models`)
-- `nc` (netcat) on `$PATH` (required by `agy acp --ide-mcp-port`)
 
 ## Install
 
@@ -44,17 +43,27 @@ Run with any discovered model:
 omp --model antigravity-acp/gemini-4-neon
 ```
 
-### Important: Avoiding false 429 on OMP's `hashline` edit tool
+### Important: Recommended OMP Edit Configuration (`sloppy` + `streamingAbort: false`)
 
-Google's Antigravity backend currently returns false `429 RESOURCE_EXHAUSTED` responses for OMP's default `hashline` edit tool schema. (The default OMP identity sentence is already stripped automatically by this extension.)
+Empirical testing and session-log audits on `antigravity-acp` established two critical OMP settings:
 
-Configure `edit.modelVariants` in `~/.omp/agent/config.yml` to use `apply_patch` for Antigravity models while keeping `hashline` for your other providers:
+1. **Use `sloppy` instead of `hashline` or `apply_patch` for Gemini 4 models**:
+   - OMP's default `hashline` edit schema triggers Google Antigravity false `429 RESOURCE_EXHAUSTED` / hangs.
+   - `apply_patch` passes Google's WAF, but forces verbatim old-line recitation across every hunk, resulting in high failure rates on multi-hunk / long-line / large-block edits (~24.4% on `gemini-4-neon`, ~47.7% on `gemini-4-hydrogen`).
+   - OMP's native `sloppy` mode passes Google's WAF cleanly while avoiding old-body recitation (`*** Replace Block: <opener>` rewrites whole blocks without repeating old lines; `*** Find` / `*** Replace` / `*** Insert After` matches short unique substrings).
+2. **Set `edit.streamingAbort: false`**:
+   - `agy` delivers complete MCP `tools/call` arguments in one shot rather than streaming tokens incrementally.
+   - With `streamingAbort: true`, OMP's asynchronous preview pass finishes *after* the `edit` tool has already executed and returned `isError: true`, causing a race condition that aborts the **next** live turn (`content=[]`), kills the warm `agy` process, invalidates server-side cache, and forces a full `fresh` cold-replay.
+
+Recommended `~/.omp/agent/config.yml`:
 
 ```yaml
 edit:
+  streamingAbort: false
   modelVariants:
-    "gemini-4": apply_patch
-    "claude-": apply_patch
+    "gemini-4-neon": sloppy
+    "gemini-4-carbon": sloppy
+    "gemini-4-hydrogen": sloppy
 ```
 
 ## Architecture
@@ -62,7 +71,7 @@ edit:
 - `index.ts` — registers the `antigravity-acp` provider via OMP's public `pi.registerProvider` API.
 - `src/models.ts` — parses `agy models` output and groups effort-suffixed entries.
 - `src/acp-client.ts` — zero-dependency stdio NDJSON JSON-RPC 2.0 client for `agy acp`.
-- `src/mcp-bridge.ts` — loopback NDJSON TCP MCP server (`--ide-mcp-port`) that parks tool calls across OMP turns.
+- `src/mcp-bridge.ts` — loopback Streamable HTTP MCP server (with token auth and SSE progress keepalives) that parks tool calls across OMP turns.
 - `src/host.ts` — warm ACP session lifecycle, tool-call parking/resuming, usage/thinking/text streaming.
 - `src/account-switch.ts` — event-driven watcher for external account switches.
 
