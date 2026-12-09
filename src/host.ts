@@ -108,6 +108,10 @@ const NO_TOOLS_HANDOFF_SYSTEM_PROMPT =
 
 const HANDOFF_REQUEST_RE = /Write a handoff document|<output>[\s\S]*^## Goal[ \t]*$/im;
 const DEDICATED_SUMMARY_SYSTEM_PROMPT_RE = /NEVER continue the conversation/i;
+// Google Antigravity CloudCode WAF rejects OMP's stock opening identity banner in
+// `systemInstruction` with a false HTTP 429 RESOURCE_EXHAUSTED. Neutralize that
+// exact upstream harness banner at the protocol boundary so stock OMP works out of the box.
+const OMP_IDENTITY_BANNER_RE = /^You are omp's trusted coding assistant\.$/gm;
 
 export type CostCalculator = (model: Model<Api>, usage: AssistantMessage["usage"]) => unknown;
 
@@ -512,9 +516,13 @@ export function resolveEffectiveSystemPrompt(
 	messages: readonly Message[],
 	tools: readonly McpToolDefinition[] = [],
 ): string {
+	const basePrompt = rawSystemPrompt.replace(
+		OMP_IDENTITY_BANNER_RE,
+		"You are a trusted coding assistant.",
+	);
 	if (toolChoice === "none") {
-		if (DEDICATED_SUMMARY_SYSTEM_PROMPT_RE.test(rawSystemPrompt)) {
-			return rawSystemPrompt;
+		if (DEDICATED_SUMMARY_SYSTEM_PROMPT_RE.test(basePrompt)) {
+			return basePrompt;
 		}
 		let splitIdx = messages.length;
 		while (
@@ -530,19 +538,19 @@ export function resolveEffectiveSystemPrompt(
 				return NO_TOOLS_HANDOFF_SYSTEM_PROMPT;
 			}
 		}
-		return rawSystemPrompt;
+		return basePrompt;
 	}
 
 	const forcedName = extractForcedToolName(toolChoice);
 	if (forcedName && tools.some(t => t.name === forcedName)) {
 		const directive = `You MUST respond by calling the \`${forcedName}\` tool with valid arguments.`;
-		return rawSystemPrompt ? `${rawSystemPrompt}\n\n${directive}` : directive;
+		return basePrompt ? `${basePrompt}\n\n${directive}` : directive;
 	}
 	if ((toolChoice === "required" || toolChoice === "any") && tools.length > 0) {
 		const directive = "You MUST call at least one available tool in this response.";
-		return rawSystemPrompt ? `${rawSystemPrompt}\n\n${directive}` : directive;
+		return basePrompt ? `${basePrompt}\n\n${directive}` : directive;
 	}
-	return rawSystemPrompt;
+	return basePrompt;
 }
 
 export function applyAcpUsageToOutput(

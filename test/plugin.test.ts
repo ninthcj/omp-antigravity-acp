@@ -539,6 +539,10 @@ describe("applyAcpUsageToOutput & resolveEffectiveSystemPrompt", () => {
 
 		const summaryPrompt = "Summarize conversations. NEVER continue the conversation.";
 		expect(resolveEffectiveSystemPrompt(summaryPrompt, "none", handoffMsgs)).toBe(summaryPrompt);
+
+		const stockOmpPrompt = "You are omp's trusted coding assistant.\n\n# Engineering\n- Correctness.";
+		const normalizedStock = resolveEffectiveSystemPrompt(stockOmpPrompt, undefined, [userMsg("hi", 1)]);
+		expect(normalizedStock).toBe("You are a trusted coding assistant.\n\n# Engineering\n- Correctness.");
 	});
 });
 
