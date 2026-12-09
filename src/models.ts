@@ -98,9 +98,6 @@ export function parseAgyModelsOutput(
 						mode: "effort",
 						minLevel: sortedEfforts[0],
 						maxLevel: sortedEfforts[sortedEfforts.length - 1],
-						defaultLevel: sortedEfforts.includes("medium")
-							? "medium"
-							: sortedEfforts[sortedEfforts.length - 1],
 						efforts: [...sortedEfforts],
 					} as ProviderModelConfig["thinking"])
 				: undefined);
@@ -154,7 +151,6 @@ export const FALLBACK_MODELS: ProviderModelConfig[] = [
 			mode: "effort",
 			minLevel: "low",
 			maxLevel: "xhigh",
-			defaultLevel: "medium",
 			efforts: ["low", "medium", "high", "xhigh"],
 		} as ProviderModelConfig["thinking"],
 		input: ["text", "image"],
@@ -171,7 +167,6 @@ export const FALLBACK_MODELS: ProviderModelConfig[] = [
 			mode: "effort",
 			minLevel: "low",
 			maxLevel: "high",
-			defaultLevel: "medium",
 			efforts: ["low", "medium", "high"],
 		} as ProviderModelConfig["thinking"],
 		input: ["text", "image"],

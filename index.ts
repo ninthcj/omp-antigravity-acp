@@ -175,6 +175,11 @@ function lookupOmpBundledMetadata(
 				delete copy.baseUrl;
 				// Stateful agy ACP sessions must not receive OMP one-token cache-warming replays.
 				delete copy.promptCache;
+				if (copy.thinking && typeof copy.thinking === "object") {
+					const thinkingCopy = { ...(copy.thinking as Record<string, unknown>) };
+					delete thinkingCopy.defaultLevel;
+					copy.thinking = thinkingCopy;
+				}
 				return copy as ModelMetadataReference;
 			}
 		} catch {
@@ -290,7 +295,11 @@ export default function (pi: ExtensionAPI) {
 		baseUrl: "http://127.0.0.1",
 		apiKey: "external",
 		api: API_ID as Api,
-		models: FALLBACK_MODELS,
+		// Keep static models empty so OMP's startup fast-path uses the full cached
+		// catalog in models.db (262K maxTokens, real cost, native rules) instead of
+		// shadowing it with minimal placeholders; fetchDynamicModels still falls back
+		// to FALLBACK_MODELS if `agy models` fails.
+		models: [],
 		fetchDynamicModels: async () => {
 			const helpers = await loadCatalogHelpers();
 			activeCalculateCost = helpers.calculateCost;
@@ -303,7 +312,7 @@ export default function (pi: ExtensionAPI) {
 			if (!warnedHashline && hasHashlineEditTool(context)) {
 				warnedHashline = true;
 				console.warn(
-					"[antigravity-acp] Detected OMP hashline edit mode, which Google Antigravity may reject with false 429 RESOURCE_EXHAUSTED. Set edit.modelVariants to apply_patch for Antigravity models in ~/.omp/agent/config.yml.",
+					"[antigravity-acp] Detected OMP hashline edit mode, which Google Antigravity may reject with false 429 RESOURCE_EXHAUSTED. Set edit.modelVariants to sloppy (or apply_patch) for Antigravity models in ~/.omp/agent/config.yml.",
 				);
 			}
 			const stream = new AssistantMessageEventStream();
