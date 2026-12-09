@@ -1,4 +1,10 @@
 import { createHash } from "node:crypto";
+import { homedir } from "node:os";
+import path from "node:path";
+
+export function defaultGeminiDir(): string {
+	return process.env.PI_AGY_GEMINI_DIR?.trim() || path.join(homedir(), ".gemini");
+}
 
 /**
  * Canonical plain-object type guard shared across this standalone package.

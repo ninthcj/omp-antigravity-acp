@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
-import { homedir, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import {
 	AcpClient,
@@ -15,6 +15,7 @@ import { resolveAgyBinary } from "./models.ts";
 import {
 	API_ERROR_RE,
 	createAbortError,
+	defaultGeminiDir,
 	detachedSpawnOption,
 	isQuotaOrAuthError,
 	killProcessTree,
@@ -23,12 +24,10 @@ import {
 	withTimeout,
 } from "./utils.ts";
 
+export { defaultGeminiDir };
+
 const DEFAULT_STARTUP_TIMEOUT_MS = 45_000;
 const DEFAULT_IDLE_STOP_MS = 120_000;
-
-export function defaultGeminiDir(): string {
-	return process.env.PI_AGY_GEMINI_DIR?.trim() || path.join(homedir(), ".gemini");
-}
 
 export interface IsolatedAgentSpec {
 	name: string;

@@ -1,6 +1,5 @@
 import { randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
-import { homedir } from "node:os";
 import path from "node:path";
 import type {
 	Api,
@@ -56,6 +55,7 @@ import {
 	API_ERROR_RE,
 	canonicalJson,
 	createAbortError,
+	defaultGeminiDir,
 	defaultScheduler,
 	detachedSpawnOption,
 	isAbortError,
@@ -90,9 +90,6 @@ const AGY_MCP_HARD_DEADLINE_MS = 180_000;
 
 const MCP_TOOL_TITLE_RE = /\bmcp_(?:omp(?:_[a-f0-9]+)?|ide-tools)_(\S+)/;
 
-function defaultGeminiDir(): string {
-	return path.join(homedir(), ".gemini");
-}
 const PARTIAL_WARNING_TAIL_RE = /(?:^|\n)[^\S\n]*\u26A0[^\n]*\s*$/;
 const MAX_POISONED_SESSION_IDS = 32;
 const LEADING_WARNING_RE = /^[^\S\n]*(?:\u26A0\uFE0F?[^\S\n]*)?/;

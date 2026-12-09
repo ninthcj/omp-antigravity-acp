@@ -4,7 +4,7 @@ import { watch as fsWatch, type FSWatcher } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
-import { isPlainObject } from "./utils.ts";
+import { defaultGeminiDir, isPlainObject } from "./utils.ts";
 
 export interface AgyAccountFingerprint {
 	/** Immutable Google account `sub` (or hashed refresh token / app storage fallback). */
@@ -22,9 +22,10 @@ export interface AgyAccountSwitchEvent {
 export type AccountFingerprintReader = () => Promise<AgyAccountFingerprint | undefined>;
 
 export function defaultAgyOauthTokenPaths(): string[] {
+	const geminiDir = defaultGeminiDir();
 	return [
-		path.join(homedir(), ".gemini", "antigravity-cli", "antigravity-oauth-token"),
-		path.join(homedir(), ".gemini", "jetski-standalone-oauth-token"),
+		path.join(geminiDir, "antigravity-cli", "antigravity-oauth-token"),
+		path.join(geminiDir, "jetski-standalone-oauth-token"),
 	];
 }
 

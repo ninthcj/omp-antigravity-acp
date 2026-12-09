@@ -8,6 +8,7 @@ import { AcpClient } from "../src/acp-client.ts";
 import {
 	AgyAccountMonitor,
 	AgyAccountTracker,
+	defaultAgyOauthTokenPaths,
 	readAgyAccountFingerprint,
 } from "../src/account-switch.ts";
 import {
@@ -20,7 +21,9 @@ import {
 	resolveEffectiveSystemPrompt,
 } from "../src/host.ts";
 import { McpBridge } from "../src/mcp-bridge.ts";
+import { defaultGeminiDir as isolatedDefaultGeminiDir } from "../src/isolated-agent.ts";
 import { parseAgyModelsOutput } from "../src/models.ts";
+import { defaultGeminiDir } from "../src/utils.ts";
 import {
 	buildDetachedToolResultBlocks,
 	buildReplayPromptBlocks,
@@ -881,5 +884,27 @@ describe("OMP feature compatibility fixes", () => {
 				toolChoice: "none",
 			}),
 		).toBe(true);
+	});
+
+	test("defaultGeminiDir and defaultAgyOauthTokenPaths consistently honor PI_AGY_GEMINI_DIR", () => {
+		const prev = process.env.PI_AGY_GEMINI_DIR;
+		try {
+			process.env.PI_AGY_GEMINI_DIR = "  /tmp/custom-gemini-dir  ";
+			expect(defaultGeminiDir()).toBe("/tmp/custom-gemini-dir");
+			expect(isolatedDefaultGeminiDir()).toBe("/tmp/custom-gemini-dir");
+			expect(defaultAgyOauthTokenPaths()).toEqual([
+				path.join("/tmp/custom-gemini-dir", "antigravity-cli", "antigravity-oauth-token"),
+				path.join("/tmp/custom-gemini-dir", "jetski-standalone-oauth-token"),
+			]);
+
+			process.env.PI_AGY_GEMINI_DIR = "   ";
+			expect(defaultGeminiDir().endsWith(`${path.sep}.gemini`)).toBe(true);
+		} finally {
+			if (prev === undefined) {
+				delete process.env.PI_AGY_GEMINI_DIR;
+			} else {
+				process.env.PI_AGY_GEMINI_DIR = prev;
+			}
+		}
 	});
 });
