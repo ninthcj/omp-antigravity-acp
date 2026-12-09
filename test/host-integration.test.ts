@@ -1054,4 +1054,45 @@ describe("AgyAcpHost integration suite (8 failure modes)", () => {
 			await toolChoiceNoneHost.dispose();
 		}
 	});
+
+	test("ephemeral one-shot toolUse (e.g. Sharpshooter extract) omits providerPayload and closes transport cleanly on dispose", async () => {
+		const clock = new VirtualClock();
+		let mcpReply: McpToolOutput | undefined;
+		const { startTransport, transports } = createMockTransportFactory({
+			async onPrompt(transport, call) {
+				transport.emitUpdate(call.sessionId, {
+					sessionUpdate: "tool_call",
+					title: "mcp_ide-tools_record_deltas",
+				});
+				mcpReply = await transport.callTool("record_deltas", { deltas: [] }, call.sessionId);
+				call.resolve({ stopReason: "end_turn" });
+			},
+		});
+
+		const host = new AgyAcpHost({
+			startTransport,
+			schedule: clock.schedule,
+			disableAccountWatch: true,
+			ephemeral: true,
+		});
+		const tools = [
+			{
+				name: "record_deltas",
+				description: "Record deltas",
+				parameters: { type: "object", properties: { deltas: { type: "array" } }, required: ["deltas"] } as never,
+			},
+		];
+		const res = await runStep(
+			host,
+			{ systemPrompt: "Extract deltas", messages: [userMsg("use sqlite")], tools },
+			{ toolChoice: "required" } as Parameters<AgyAcpHost["step"]>[2],
+		);
+		expect(res.stopReason).toBe("toolUse");
+		expect((res as unknown as { providerPayload?: unknown }).providerPayload).toBeUndefined();
+		expect(res.content.some(b => b.type === "toolCall" && b.name === "record_deltas")).toBe(true);
+
+		await host.dispose();
+		expect(transports[0]?.closed).toBe(true);
+		expect(mcpReply?.isError).toBe(true);
+	});
 });

@@ -8,7 +8,7 @@ import {
 	type SimpleStreamOptions,
 } from "@oh-my-pi/pi-ai";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
-import { AgyAcpHost, type CostCalculator } from "./src/host.ts";
+import { AgyAcpHost, isEphemeralRequest, type CostCalculator } from "./src/host.ts";
 import {
 	API_ID,
 	discoverAgyModels,
@@ -193,17 +193,9 @@ function hasHashlineEditTool(context: Context): boolean {
 	return false;
 }
 
-function isEphemeralRequest(
-	sessionId: string | undefined,
-	options: ExtendedStreamOptions | undefined,
-): boolean {
-	if (options?.toolChoice === "none") return true;
-	if (typeof sessionId === "string" && /:side:(?!conversation:)/.test(sessionId)) return true;
-	return !sessionId && !options?.providerSessionState;
-}
-
 export default function (pi: ExtensionAPI) {
 	const fallbackHosts = new Map<string, AgyAcpHost>();
+	const pendingDispose = new WeakSet<AgyAcpHost>();
 	const concurrencyGate = createOptionalConcurrencyGate();
 	let warnedHashline = false;
 	let activeCalculateCost: CostCalculator = fallbackCalculateCost;
@@ -239,7 +231,7 @@ export default function (pi: ExtensionAPI) {
 		const sessionId = options?.sessionId;
 		const hasTools = options?.toolChoice !== "none" && (context.tools?.length ?? 0) > 0;
 
-		if (isEphemeralRequest(sessionId, options)) {
+		if (isEphemeralRequest(context, options)) {
 			evictFallbackIdleHosts("");
 			return {
 				host: new AgyAcpHost({ calculateCost: calculateCostProxy, ephemeral: true }),
@@ -352,13 +344,21 @@ export default function (pi: ExtensionAPI) {
 					stream.end(failed);
 				} finally {
 					if (acquired) concurrencyGate?.release();
-					if (ephemeral) await host.dispose();
+					if (ephemeral || pendingDispose.delete(host)) await host.dispose();
 				}
 			})();
 			void run;
 			return stream;
 		},
 	});
+
+	const retireFallbackHost = (host: AgyAcpHost): void => {
+		if (host.isBusy) {
+			pendingDispose.add(host);
+			return;
+		}
+		void host.dispose();
+	};
 
 	pi.on(
 		"session_shutdown",
@@ -371,12 +371,12 @@ export default function (pi: ExtensionAPI) {
 				const host = fallbackHosts.get(targetSessionId);
 				if (host) {
 					fallbackHosts.delete(targetSessionId);
-					void host.dispose();
+					retireFallbackHost(host);
 				}
 				return;
 			}
 			for (const host of fallbackHosts.values()) {
-				void host.dispose();
+				retireFallbackHost(host);
 			}
 			fallbackHosts.clear();
 		},

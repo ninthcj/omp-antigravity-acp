@@ -343,6 +343,40 @@ export function extractForcedToolName(toolChoice: unknown): string | undefined {
 	return undefined;
 }
 
+export function isForcedToolChoice(toolChoice: unknown): boolean {
+	return (
+		toolChoice === "required" ||
+		toolChoice === "any" ||
+		extractForcedToolName(toolChoice) !== undefined
+	);
+}
+
+export function isEphemeralRequest(
+	context: Context,
+	options:
+		| (SimpleStreamOptions & {
+				providerSessionState?: Map<string, unknown>;
+				toolChoice?: unknown;
+		  })
+		| undefined,
+): boolean {
+	const sessionId = options?.sessionId;
+	if (options?.toolChoice === "none") return true;
+	if (typeof sessionId === "string" && /:side:(?!conversation:)/.test(sessionId)) return true;
+
+	if (options?.providerSessionState instanceof Map) return false;
+	if (!sessionId) return true;
+
+	// One-shot structured extraction calls (e.g. Sharpshooter extract/consolidate, job_widget)
+	// run via `completeSimple` without `providerSessionState` and never send a `toolResult` back.
+	if (isForcedToolChoice(options?.toolChoice)) return true;
+
+	// One-shot text-only helpers (e.g. Mnemopi extract) pass no tools and no prior assistant turns.
+	const hasTools = (context.tools?.length ?? 0) > 0;
+	const hasAssistantHistory = context.messages.some(m => m.role === "assistant");
+	return !hasTools && !hasAssistantHistory;
+}
+
 type ToolWireSchemaFn = (tool: Tool) => unknown;
 type NormalizeSchemaForMcpFn = (schema: unknown) => unknown;
 type ValidateJsonSchemaValueFn = (
@@ -1732,12 +1766,17 @@ export class AgyAcpHost {
 		const transcript = [...req.messages, req.writer.output];
 		const digest = computeTranscriptDigest(transcript);
 		const accountHash = this.#currentAccountHash();
-		req.writer.finish("toolUse", {
-			type: PROVIDER_PAYLOAD_TYPE,
-			conversationId: sessionId,
-			digest,
-			...(accountHash ? { accountHash } : {}),
-		});
+		req.writer.finish(
+			"toolUse",
+			!this.#ephemeral
+				? {
+						type: PROVIDER_PAYLOAD_TYPE,
+						conversationId: sessionId,
+						digest,
+						...(accountHash ? { accountHash } : {}),
+					}
+				: undefined,
+		);
 		this.#synced = snapshotSyncedHistory(transcript, parked.call.id);
 		req.done.resolve();
 		if (parked.expired) {

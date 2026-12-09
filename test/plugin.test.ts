@@ -14,6 +14,7 @@ import {
 	applyAcpUsageToOutput,
 	ensureBridgeAgent,
 	extractForcedToolName,
+	isEphemeralRequest,
 	normalizeTools,
 	resolveAgyModelValue,
 	resolveEffectiveSystemPrompt,
@@ -777,5 +778,55 @@ describe("OMP feature compatibility fixes", () => {
 
 		const reqSys = resolveEffectiveSystemPrompt("Base prompt", "required", context.messages, narrowed);
 		expect(reqSys).toContain("MUST call at least one available tool");
+	});
+
+	test("isEphemeralRequest isolates one-shot helper calls without providerSessionState while preserving stateful sessions", () => {
+		const dummyTool = {
+			name: "record_deltas",
+			description: "Record deltas",
+			parameters: { type: "object", properties: {} },
+		};
+		const withTool = { messages: [userMsg("extract", 1)], tools: [dummyTool] } as unknown as Parameters<
+			typeof isEphemeralRequest
+		>[0];
+		const textOnlyFirst = { messages: [userMsg("summarize", 1)] } as unknown as Parameters<
+			typeof isEphemeralRequest
+		>[0];
+		const textOnlyMulti = {
+			messages: [userMsg("hi", 1), assistantMsg([{ type: "text", text: "hello" }], undefined, 2), userMsg("next", 3)],
+		} as unknown as Parameters<typeof isEphemeralRequest>[0];
+
+		// Sharpshooter extract/consolidate & forced-tool completeSimple calls (no providerSessionState)
+		expect(isEphemeralRequest(withTool, { sessionId: "sess-1", toolChoice: "required" })).toBe(true);
+		expect(isEphemeralRequest(withTool, { sessionId: "sess-1", toolChoice: "any" })).toBe(true);
+		expect(
+			isEphemeralRequest(withTool, { sessionId: "sess-1", toolChoice: { type: "tool", name: "record_deltas" } }),
+		).toBe(true);
+
+		// Mnemopi extract / text-only one-shot helpers (no tools, no assistant history, no providerSessionState)
+		expect(isEphemeralRequest(textOnlyFirst, { sessionId: "sess-1" })).toBe(true);
+		// Multi-turn text-only session with prior assistant history stays stateful
+		expect(isEphemeralRequest(textOnlyMulti, { sessionId: "sess-1" })).toBe(false);
+
+		// Subagent or tool-enabled loop without providerSessionState and non-forced toolChoice stays stateful
+		expect(isEphemeralRequest(withTool, { sessionId: "sub-1" })).toBe(false);
+
+		// Main agent session with providerSessionState stays stateful even with forced toolChoice
+		const stateMap = new Map<string, unknown>();
+		expect(
+			isEphemeralRequest(withTool, {
+				sessionId: "sess-1",
+				providerSessionState: stateMap,
+				toolChoice: "required",
+			}),
+		).toBe(false);
+		// toolChoice: "none" is always ephemeral even with providerSessionState
+		expect(
+			isEphemeralRequest(textOnlyMulti, {
+				sessionId: "sess-1",
+				providerSessionState: stateMap,
+				toolChoice: "none",
+			}),
+		).toBe(true);
 	});
 });
