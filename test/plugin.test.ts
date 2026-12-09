@@ -24,9 +24,8 @@ import { parseAgyModelsOutput } from "../src/models.ts";
 import {
 	buildDetachedToolResultBlocks,
 	buildReplayPromptBlocks,
-	buildReplaySplit,
 	buildToolResultDelivery,
-	computeMaxSystemCheckpointBytes,
+	computeStructuralTranscriptDigest,
 	computeTranscriptDigest,
 	isTextElisionMatch,
 	MCP_INLINE_TOOL_RESULT_BYTES,
@@ -371,28 +370,104 @@ describe("reconcileConversation, elision tolerance & replay/steering", () => {
 	});
 });
 
-describe("buildReplaySplit (systemCheckpoint + latest USER_INPUT)", () => {
-	test("places full >250KB history into systemCheckpoint without truncation and keeps latest prompt clean in promptBlocks", () => {
-		const messages: Message[] = [];
-		for (let i = 0; i < 30; i++) {
-			messages.push(userMsg(`历史-${i}: ${"历史内容".repeat(500)}`, i * 2 + 1));
-			messages.push(
-				assistantMsg([{ type: "text", text: `回复-${i}: ${"结果内容".repeat(500)}` }], undefined, i * 2 + 2),
-			);
+describe("reconcileConversation read-supersede & cross-restart structural digest", () => {
+	test("tolerates [Superseded by a newer read of this file] in-memory without dropping warm resume", () => {
+		const m0 = userMsg("read AGENTS.md", 1);
+		const a0 = assistantMsg([{ type: "toolCall", id: "tc-r1", name: "read", arguments: { path: "AGENTS.md" } }], undefined, 2);
+		const tr0 = toolResultMsg("tc-r1", "read", [{ type: "text", text: "1. Original AGENTS content" }], false, 3);
+		const a1 = assistantMsg([{ type: "text", text: "Read it." }], undefined, 4);
+		const synced = snapshotSyncedHistory([m0, a0, tr0, a1]);
+
+		// OMP replaces earlier read of the same file in-place without setting prunedAt
+		const supersededTr0 = toolResultMsg(
+			"tc-r1",
+			"read",
+			[{ type: "text", text: "[Superseded by a newer read of this file]" }],
+			false,
+			3,
+		);
+		const plan = reconcileConversation([m0, a0, supersededTr0, a1, userMsg("next turn", 5)], synced);
+		expect(plan.kind).toBe("resume");
+		if (plan.kind === "resume") {
+			expect(plan.input.map(m => m.content)).toEqual(["next turn"]);
 		}
-		messages.push(userMsg("最新提问：SLICE_25_EXACT", 999));
+	});
 
-		const split = buildReplaySplit(messages);
-		expect(split.systemCheckpoint).toBeDefined();
-		expect(Buffer.byteLength(split.systemCheckpoint!, "utf8")).toBeGreaterThan(250_000);
-		expect(split.systemCheckpoint).toContain("<conversation-checkpoint>");
-		expect(split.systemCheckpoint).toContain("历史-0:");
-		expect(split.systemCheckpoint).toContain("回复-29:");
-		expect(split.systemCheckpoint).toContain("</conversation-checkpoint>");
+	test("resumes session across restart via structureDigest after prunedAt, read-supersede, thinking strip, and image omission, while rejecting edited history", () => {
+		const m0 = userMsg([
+			{ type: "text", text: "inspect file" },
+			{ type: "image", data: "AAAA", mimeType: "image/png" },
+		], 1);
+		const a0 = assistantMsg(
+			[
+				{ type: "thinking", thinking: "internal chain of thought" },
+				{ type: "toolCall", id: "tc-1", name: "read", arguments: { path: "a.ts" } },
+			],
+			undefined,
+			2,
+		);
+		const tr0 = toolResultMsg("tc-1", "read", [{ type: "text", text: "huge file body" }], false, 3);
+		const baseA1 = assistantMsg(
+			[
+				{ type: "thinking", thinking: "more thought" },
+				{ type: "text", text: "Analysis complete." },
+			],
+			undefined,
+			4,
+		);
+		const originalPrefix = [m0, a0, tr0, baseA1];
+		const a1 = assistantMsg(
+			baseA1.content as Array<Record<string, unknown>>,
+			{
+				type: PROVIDER_PAYLOAD_TYPE,
+				conversationId: "22222222-2222-4222-8222-222222222222",
+				digest: computeTranscriptDigest(originalPrefix),
+				structureDigest: computeStructuralTranscriptDigest(originalPrefix),
+				accountHash: "acct1",
+			},
+			4,
+		);
 
-		const promptText = split.promptBlocks.map(b => (b.type === "text" ? b.text : "")).join("\n");
-		expect(promptText).toBe("最新提问：SLICE_25_EXACT");
-		expect(split.omittedBytes).toBe(0);
+		// Simulate /restart where OMP stripped thinking, omitted old image, and superseded/pruned toolResult
+		const restoredM0 = userMsg([
+			{ type: "text", text: "inspect file" },
+			{ type: "text", text: "[image omitted: provider image limit]" },
+		], 1);
+		const restoredA0 = assistantMsg(
+			[{ type: "toolCall", id: "tc-1", name: "read", arguments: { path: "a.ts" } }],
+			undefined,
+			2,
+		);
+		const restoredTr0 = toolResultMsg(
+			"tc-1",
+			"read",
+			[{ type: "text", text: "[Superseded by a newer read of this file]" }],
+			false,
+			3,
+		);
+		const restoredA1 = assistantMsg(
+			[{ type: "text", text: "Analysis complete." }],
+			(a1 as unknown as { providerPayload: Record<string, unknown> }).providerPayload,
+			4,
+		);
+
+		const plan = reconcileConversation(
+			[restoredM0, restoredA0, restoredTr0, restoredA1, userMsg("follow up after restart", 5)],
+			undefined,
+		);
+		expect(plan.kind).toBe("resume_session");
+		if (plan.kind === "resume_session") {
+			expect(plan.conversationId).toBe("22222222-2222-4222-8222-222222222222");
+			expect(plan.input.map(m => m.content)).toEqual(["follow up after restart"]);
+		}
+
+		// Real divergence (edited user prompt) MUST NOT match structureDigest
+		const editedM0 = userMsg([{ type: "text", text: "inspect DIFFERENT file" }], 1);
+		const diverged = reconcileConversation(
+			[editedM0, restoredA0, restoredTr0, restoredA1, userMsg("follow up", 5)],
+			undefined,
+		);
+		expect(diverged.kind).toBe("fresh");
 	});
 });
 
@@ -692,44 +767,18 @@ describe("bridge agent anti-pollution definition", () => {
 });
 
 describe("OMP feature compatibility fixes", () => {
-	test("buildReplaySplit emits continuation prompt when transcript ends with toolResult", () => {
+	test("buildReplayPromptBlocks emits continuation prompt in USER_INPUT when transcript ends with toolResult", () => {
 		const messages: Message[] = [
 			userMsg("Check status", 1),
 			assistantMsg([{ type: "toolCall", id: "tc-1", name: "bash", arguments: { command: "git status" } }], undefined, 2),
-			toolResultMsg("tc-1", "bash", "clean working tree", false, 3),
+			toolResultMsg("tc-1", "bash", [{ type: "text", text: "clean working tree" }], false, 3),
 		];
-		const split = buildReplaySplit(messages);
-		expect(split.systemCheckpoint).toContain("<conversation-checkpoint>");
-		expect(split.systemCheckpoint).toContain("clean working tree");
-		expect(split.promptBlocks.length).toBeGreaterThan(0);
-		expect(
-			split.promptBlocks.some(
-				b => b.type === "text" && b.text.includes("Continue from the latest tool result"),
-			),
-		).toBe(true);
-	});
-
-	test("buildReplaySplit bounds systemCheckpoint to context budget newest-first so agy never hits maxMessageTokens=0", () => {
-		const hugeOld = "OLD_PAYLOAD_".repeat(5000); // ~60KB
-		const messages: Message[] = [
-			userMsg("Very old turn", 1),
-			assistantMsg([{ type: "toolCall", id: "tc-old", name: "read", arguments: { path: "old.txt" } }], undefined, 2),
-			toolResultMsg("tc-old", "read", hugeOld, false, 3),
-			userMsg("Recent turn", 4),
-			assistantMsg([{ type: "text", text: "Recent answer" }], undefined, 5),
-			userMsg("Latest question", 6),
-		];
-		const split = buildReplaySplit(messages, 4_000);
-		expect(split.systemCheckpoint).toBeDefined();
-		expect(Buffer.byteLength(split.systemCheckpoint!, "utf8")).toBeLessThanOrEqual(4_200);
-		expect(split.systemCheckpoint).toContain("Recent answer");
-		expect(split.systemCheckpoint).toContain("earlier conversation history omitted");
-		expect(split.systemCheckpoint).not.toContain(hugeOld);
-		expect(split.omittedBytes).toBeGreaterThan(50_000);
-		expect(JSON.stringify(split.promptBlocks)).toContain("Latest question");
-
-		expect(computeMaxSystemCheckpointBytes(1_000_000, 50_000)).toBe(1_200_000);
-		expect(computeMaxSystemCheckpointBytes(200_000, 20_000)).toBe(230_000);
+		const replay = buildReplayPromptBlocks(messages);
+		const joined = replay.blocks.map(b => (b.type === "text" ? b.text : "")).join("\n");
+		expect(joined).toContain("<conversation-checkpoint>");
+		expect(joined).toContain("clean working tree");
+		expect(joined).toContain("Continue from the latest tool result");
+		expect(replay.totalBytes).toBeLessThan(192_000);
 	});
 
 	test("resolveAgyModelValue clamps effort levels and falls back to defaultLevel on suffixed rosters", () => {

@@ -628,7 +628,7 @@ describe("AgyAcpHost integration suite (8 failure modes)", () => {
 		}
 	});
 
-	test("5. resumes persisted conversationId on restart via session/resume and uses clean acp_system_prompt replay on in-session rewind", async () => {
+	test("5. resumes persisted conversationId on restart via session/resume and uses clean USER_INPUT replay on in-session rewind", async () => {
 		const clock = new VirtualClock();
 		let stepNum = 0;
 
@@ -679,16 +679,18 @@ describe("AgyAcpHost integration suite (8 failure modes)", () => {
 			expect(transports[0]?.loadSessionCalls.length).toBe(0);
 
 			// 5b. In-session rewind back to [m0, a1] must NOT dirty-resume the session that already ran Turn 2;
-			// instead it starts a clean session with Turn 1 in acp_system_prompt and only the new prompt in USER_INPUT.
+			// instead it starts a clean session with Turn 1 replayed in USER_INPUT (never in systemPrompt).
 			const m1Branch = userMsg("Branched Turn 2 prompt", 5);
 			const a2Branch = await runStep(host, { systemPrompt: "sys", messages: [m0, a1, m1Branch] });
 			expect(a2Branch.stopReason).toBe("stop");
 			expect(transports[0]?.loadSessionCalls.length).toBe(0);
 			expect(transports[0]?.newSessionCalls.length).toBe(2);
-			expect(transports[0]?.newSessionCalls[1]?.systemPrompt).toContain("Turn 1 prompt");
-			expect(transports[0]?.newSessionCalls[1]?.systemPrompt).not.toContain("Turn 2 prompt");
-			expect(JSON.stringify(transports[0]?.prompts.at(-1)?.prompt)).toContain("Branched Turn 2 prompt");
-			expect(JSON.stringify(transports[0]?.prompts.at(-1)?.prompt)).not.toContain("Turn 1 prompt");
+			expect(transports[0]?.newSessionCalls[1]?.systemPrompt).toBe("sys");
+			const branchPrompt = JSON.stringify(transports[0]?.prompts.at(-1)?.prompt);
+			expect(branchPrompt).toContain("Turn 1 prompt");
+			expect(branchPrompt).not.toContain('"Turn 2 prompt"');
+			expect(branchPrompt).not.toContain("Reply #2");
+			expect(branchPrompt).toContain("Branched Turn 2 prompt");
 		} finally {
 			await host.dispose();
 			await restartedHost.dispose();
@@ -747,9 +749,12 @@ describe("AgyAcpHost integration suite (8 failure modes)", () => {
 			expect(transports[0]?.closed).toBe(true);
 			expect(transports[1]?.loadSessionCalls.length).toBe(0);
 			expect(transports[1]?.newSessionCalls.length).toBe(1);
-			// Replay checkpoint placed in acp_system_prompt (no 192KB cap); USER_INPUT carries only latest prompt
-			expect(transports[1]?.newSessionCalls[0]?.systemPrompt).toContain("hello acct A");
-			expect(JSON.stringify(transports[1]?.prompts[0]?.prompt)).toContain("hello acct B");
+			// Replay checkpoint MUST stay in USER_INPUT (never injected into systemPrompt)
+			expect(transports[1]?.newSessionCalls[0]?.systemPrompt).toBe("sys");
+			const replayPrompt = JSON.stringify(transports[1]?.prompts[0]?.prompt);
+			expect(replayPrompt).toContain("<conversation-checkpoint>");
+			expect(replayPrompt).toContain("hello acct A");
+			expect(replayPrompt).toContain("hello acct B");
 		} finally {
 			await host.dispose();
 			monitor.dispose();
@@ -884,7 +889,7 @@ describe("AgyAcpHost integration suite (8 failure modes)", () => {
 			expect(transports[0]?.newSessionCalls[0]?.systemPrompt).toContain("NEVER call tools");
 
 			// Restarted host attempts session/resume on handoffRes's conversationId;
-			// when resume fails, it restarts transport and succeeds via fresh acp_system_prompt replay.
+			// when resume fails, it restarts transport and succeeds via fresh USER_INPUT replay.
 			const resumeRes = await runStep(restartedHost, {
 				systemPrompt: "sys",
 				messages: [m0, m1, handoffRes, userMsg("branch", 5)],
@@ -892,8 +897,10 @@ describe("AgyAcpHost integration suite (8 failure modes)", () => {
 			expect(resumeRes.stopReason).toBe("stop");
 			expect(transports[1]?.loadSessionCalls.length).toBe(1);
 			expect(transports.length).toBe(3);
-			expect(transports[2]?.newSessionCalls[0]?.systemPrompt).toContain("Work on feature");
-			expect(JSON.stringify(transports[2]?.prompts[0]?.prompt)).toContain("branch");
+			expect(transports[2]?.newSessionCalls[0]?.systemPrompt).toBe("sys");
+			const fallbackPrompt = JSON.stringify(transports[2]?.prompts[0]?.prompt);
+			expect(fallbackPrompt).toContain("Work on feature");
+			expect(fallbackPrompt).toContain("branch");
 		} finally {
 			await host.dispose();
 			await restartedHost.dispose();
@@ -972,8 +979,10 @@ describe("AgyAcpHost integration suite (8 failure modes)", () => {
 			expect(res.stopReason).toBe("stop");
 			expect(invalidArgReply?.isError).toBe(true);
 			expect(invalidArgReply?.content[0]?.text).toContain("missing required field");
-			expect(transports[0]?.newSessionCalls[0]?.systemPrompt).toContain("file contents here");
-			expect(JSON.stringify(transports[0]?.prompts[0]?.prompt)).toContain("Continue from the latest tool result");
+			expect(transports[0]?.newSessionCalls[0]?.systemPrompt).toBe("sys");
+			const toolTailPrompt = JSON.stringify(transports[0]?.prompts[0]?.prompt);
+			expect(toolTailPrompt).toContain("file contents here");
+			expect(toolTailPrompt).toContain("Continue from the latest tool result");
 
 			// 9b. Idle timeout fires onIdleStop cleanly so worker fallbackHosts reclaim their process
 			expect(idleStopped).toBe(0);
@@ -1036,7 +1045,8 @@ describe("AgyAcpHost integration suite (8 failure modes)", () => {
 			expect((ephRes as unknown as { providerPayload?: unknown }).providerPayload).toBeUndefined();
 			expect(transports[1]?.loadSessionCalls.length).toBe(0);
 			expect(transports[1]?.newSessionCalls.length).toBe(1);
-			expect(transports[1]?.newSessionCalls[0]?.systemPrompt).toContain("Implement slice 2");
+			expect(transports[1]?.newSessionCalls[0]?.systemPrompt).not.toContain("Implement slice 2");
+			expect(JSON.stringify(transports[1]?.prompts[0]?.prompt)).toContain("Implement slice 2");
 
 			// Even a non-ephemeral host receiving toolChoice="none" MUST NOT session/resume an existing conversation
 			const recapReq = userMsg("Recap this session", 3);
@@ -1094,5 +1104,87 @@ describe("AgyAcpHost integration suite (8 failure modes)", () => {
 		await host.dispose();
 		expect(transports[0]?.closed).toBe(true);
 		expect(mcpReply?.isError).toBe(true);
+	});
+
+	test("11. fails cleanly on agy 1.5.25 leading-newline trailing 429 warning with zero leaked text and resumes across restart after read-supersede", async () => {
+		const clock = new VirtualClock();
+		let mode: "rate_limit" | "normal" = "rate_limit";
+
+		const { startTransport, transports } = createMockTransportFactory({
+			onPrompt(transport, call) {
+				if (mode === "rate_limit") {
+					transport.emitUpdate(call.sessionId, {
+						sessionUpdate: "agent_message_chunk",
+						content: {
+							type: "text",
+							text: "\n⚠ RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota).\n",
+						},
+					});
+					call.resolve({ stopReason: "end_turn" });
+					return;
+				}
+				transport.emitUpdate(call.sessionId, {
+					sessionUpdate: "agent_message_chunk",
+					content: { type: "text", text: "Resumed cleanly!" },
+				});
+				call.resolve({ stopReason: "end_turn" });
+			},
+		});
+
+		const host1 = new AgyAcpHost({
+			startTransport,
+			schedule: clock.schedule,
+			disableAccountWatch: true,
+		});
+		const host2 = new AgyAcpHost({
+			startTransport,
+			schedule: clock.schedule,
+			disableAccountWatch: true,
+		});
+		try {
+			// 11a. Leading-newline ⚠ warning from agy 1.5.25+ fails as 429 without leaking "\n" text block
+			const rlRes = await runStep(host1, { systemPrompt: "sys", messages: [userMsg("hi")] });
+			expect(rlRes.stopReason).toBe("error");
+			expect(rlRes.errorMessage).toMatch(/rate limit|RESOURCE_EXHAUSTED|429/i);
+			expect(rlRes.content.filter(b => b.type === "text")).toEqual([]);
+
+			// 11b. Normal turn records structureDigest; restarted host resumes via session/load even after toolResult supersede
+			mode = "normal";
+			const u1 = userMsg("read file", 1);
+			const aCall = {
+				role: "assistant",
+				content: [{ type: "toolCall", id: "tc-sup", name: "read", arguments: { path: "AGENTS.md" } }],
+				timestamp: 2,
+			} as unknown as Message;
+			const trOriginal = toolResultMsg("tc-sup", "read", [{ type: "text", text: "full file contents" }], false, 3);
+			const a1 = await runStep(host1, { systemPrompt: "sys-v1", messages: [u1, aCall, trOriginal] });
+			expect(a1.stopReason).toBe("stop");
+			const payload = (a1 as unknown as { providerPayload?: { conversationId?: string; structureDigest?: string } })
+				.providerPayload;
+			expect(payload?.conversationId).toBeDefined();
+			expect(payload?.structureDigest).toBeDefined();
+
+			// Restarted host receives transcript where OMP superseded earlier read in-place
+			const trSuperseded = toolResultMsg(
+				"tc-sup",
+				"read",
+				[{ type: "text", text: "[Superseded by a newer read of this file]" }],
+				false,
+				3,
+			);
+			const a2 = await runStep(host2, {
+				systemPrompt: "sys-v2-updated-agents",
+				messages: [u1, aCall, trSuperseded, a1, userMsg("after restart", 5)],
+			});
+			expect(a2.stopReason).toBe("stop");
+			const restartTransport = transports[transports.length - 1]!;
+			expect(restartTransport.loadSessionCalls.length).toBe(1);
+			expect(restartTransport.loadSessionCalls[0]?.sessionId).toBe(payload!.conversationId);
+			expect(restartTransport.loadSessionCalls[0]?.systemPrompt).toBe("sys-v2-updated-agents");
+			expect(restartTransport.newSessionCalls.length).toBe(0);
+		} finally {
+			await host1.dispose();
+			await host2.dispose();
+		}
 	});
 });

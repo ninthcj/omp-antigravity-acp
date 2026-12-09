@@ -40,9 +40,9 @@ import {
 	type AcpPromptBlock,
 	type AgyProviderPayload,
 	buildDetachedToolResultBlocks,
-	buildReplaySplit,
+	buildReplayPromptBlocks,
 	buildToolResultDelivery,
-	computeMaxSystemCheckpointBytes,
+	computeStructuralTranscriptDigest,
 	computeTranscriptDigest,
 	contentToPromptBlocks,
 	DEFAULT_MAX_REPLAY_BYTES,
@@ -91,7 +91,7 @@ function defaultGeminiDir(): string {
 const API_ERROR_RE =
 	/(?:^|\n)[^\S\n]*(?:\u26A0\uFE0F?[^\S\n]*)?API error \(attempt \d+\):[^\S\n]*([^\n]+)/;
 const TRAILING_WARNING_RE = /^\s*\u26A0\uFE0F?[^\S\n]*([^\n]+?)\s*$/;
-const PARTIAL_WARNING_TAIL_RE = /(?<=^|\n)[^\S\n]*\u26A0[^\n]*\s*$/;
+const PARTIAL_WARNING_TAIL_RE = /(?:^|\n)[^\S\n]*\u26A0[^\n]*\s*$/;
 const RATE_LIMIT_RE = /\bRESOURCE_EXHAUSTED\b|\bcode 429\b|\b[Qq]uota reached\b|\b429\b/i;
 const LEADING_WARNING_RE = /^[^\S\n]*(?:\u26A0\uFE0F?[^\S\n]*)?/;
 const API_ERROR_PREFIX = "API error (attempt ";
@@ -836,6 +836,9 @@ async function defaultStartTransport(params: StartTransportParams): Promise<AgyT
 					// Defer agy's internal ~100K checkpoint compaction so OMP owns context compaction
 					// and agy never injects its own internal compaction summary harness mid-session.
 					AGY_CLI_AUTO_COMPACT_OVERRIDE: process.env.AGY_CLI_AUTO_COMPACT_OVERRIDE ?? "95%",
+					// Let OMP own API retries/backoff/UI status; agy 1.5.25+ retries silently up to
+					// 8 times (~170s with zero ACP output), making 429/transient errors look hung.
+					AGY_CLI_MODEL_API_MAX_RETRIES: process.env.AGY_CLI_MODEL_API_MAX_RETRIES ?? "0",
 				},
 			},
 		);
@@ -1196,23 +1199,16 @@ export class AgyAcpHost {
 			let freshPromptBlocks: AcpPromptBlock[] | undefined;
 
 			if (plan.kind === "fresh") {
-				const maxCheckpointBytes = computeMaxSystemCheckpointBytes(
-					model.contextWindow,
-					Buffer.byteLength(systemPrompt, "utf8"),
-				);
-				const split = buildReplaySplit(plan.replay, maxCheckpointBytes);
-				freshPromptBlocks = split.promptBlocks;
-				const effectiveSystemPrompt = split.systemCheckpoint
-					? systemPrompt
-						? `${systemPrompt}\n\n${split.systemCheckpoint}`
-						: split.systemCheckpoint
-					: systemPrompt;
+				// Keep untrusted conversation history out of systemInstruction (avoids CloudCode
+				// systemPrompt WAF false-429s, prompt-injection elevation, and maxMessageTokens=0).
+				const replay = buildReplayPromptBlocks(plan.replay, this.#maxReplayBytes);
+				freshPromptBlocks = replay.blocks;
 				const activeTransport = this.#requireTransport();
 				await this.#awaitSetup(this.#closeCurrentSession());
 				const created = await this.#awaitSetup(
 					activeTransport.transport.client.newSession({
 						cwd,
-						systemPrompt: effectiveSystemPrompt || undefined,
+						systemPrompt: systemPrompt || undefined,
 						mcpServers: activeTransport.transport.mcpServers,
 						additionalDirectories: activeTransport.transport.additionalDirectories,
 					}),
@@ -1765,6 +1761,7 @@ export class AgyAcpHost {
 		}
 		const transcript = [...req.messages, req.writer.output];
 		const digest = computeTranscriptDigest(transcript);
+		const structureDigest = computeStructuralTranscriptDigest(transcript);
 		const accountHash = this.#currentAccountHash();
 		req.writer.finish(
 			"toolUse",
@@ -1773,6 +1770,7 @@ export class AgyAcpHost {
 						type: PROVIDER_PAYLOAD_TYPE,
 						conversationId: sessionId,
 						digest,
+						structureDigest,
 						...(accountHash ? { accountHash } : {}),
 					}
 				: undefined,
@@ -1935,6 +1933,7 @@ export class AgyAcpHost {
 
 		const transcript = [...req.messages, req.writer.output];
 		const digest = computeTranscriptDigest(transcript);
+		const structureDigest = computeStructuralTranscriptDigest(transcript);
 		const sessionId = this.#session?.id;
 		const stopReason = res.stopReason === "max_tokens" ? "length" : "stop";
 		const accountHash = this.#currentAccountHash();
@@ -1945,6 +1944,7 @@ export class AgyAcpHost {
 						type: PROVIDER_PAYLOAD_TYPE,
 						conversationId: sessionId,
 						digest,
+						structureDigest,
 						...(accountHash ? { accountHash } : {}),
 					}
 				: undefined,

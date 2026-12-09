@@ -73,8 +73,8 @@ edit:
 - `src/models.ts` —— 解析 `agy models` 输出并按推理强度分组。
 - `src/acp-client.ts` —— 零依赖的 `agy acp` stdio NDJSON JSON-RPC 2.0 客户端。
 - `src/mcp-bridge.ts` —— 回环 Streamable HTTP MCP 服务（带随机 token 鉴权与 SSE 进度保活），跨 OMP 回合挂起/恢复工具调用。
-- `src/reconcile.ts` —— 会话历史对账、`session/resume` 续传与按模型上下文窗口动态限额的冷重放 `<conversation-checkpoint>` 构建。
-- `src/host.ts` —— 热 ACP 会话生命周期、工具调用挂起/续传、思维链/文本/用量流式转发。
+- `src/reconcile.ts` —— 会话历史对账、兼容裁剪/重复读取替换的 `session/resume` 结构指纹续传，以及限定在 `USER_INPUT` 内的 `<conversation-checkpoint>` 冷重放构建（绝不将不可信历史写入 `systemPrompt`）。
+- `src/host.ts` —— 热 ACP 会话生命周期（默认注入 `AGY_CLI_MODEL_API_MAX_RETRIES=0`，由 OMP 统一掌控重试与状态展示）、工具调用挂起/续传、思维链/文本/用量流式转发。
 - `src/account-switch.ts` —— 事件驱动的外部切号监听器。
 
 ## 测试

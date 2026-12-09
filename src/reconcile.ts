@@ -31,6 +31,7 @@ export interface AgyProviderPayload {
 	type: typeof PROVIDER_PAYLOAD_TYPE;
 	conversationId: string;
 	digest: string;
+	structureDigest?: string;
 	accountHash?: string;
 }
 
@@ -71,6 +72,16 @@ export type ReconcilePlan =
 const OMITTED_ALL_IMAGES_MARKER = "[image omitted: provider image limit]";
 const OMITTED_IMAGES_COUNT_RE = /^\[(\d+) images? omitted: provider image limit\]$/;
 const SHAKEN_MARKER_RE = /\[shaken ~\d+ tokens(?: — recover: [^\]]+ \(region \d+\))?\]/g;
+const SUPERSEDED_READ_MARKER = "[Superseded by a newer read of this file]";
+
+function isSupersededToolResult(msg: ToolResultMessage): boolean {
+	if (typeof msg.content === "string") {
+		return msg.content === SUPERSEDED_READ_MARKER;
+	}
+	if (!Array.isArray(msg.content) || msg.content.length !== 1) return false;
+	const only = msg.content[0];
+	return isPlainObject(only) && only.type === "text" && only.text === SUPERSEDED_READ_MARKER;
+}
 
 function parseOmittedImageCount(text: string): number | undefined {
 	const match = OMITTED_IMAGES_COUNT_RE.exec(text);
@@ -171,6 +182,47 @@ export function computeTranscriptDigest(messages: readonly Message[]): string {
 	const hash = createHash("sha256");
 	for (const msg of messages) {
 		hash.update(canonicalJson(normalizeMessageForDigest(msg)));
+		hash.update("\n");
+	}
+	return hash.digest("hex");
+}
+
+function normalizeMessageForStructuralDigest(msg: Message): Record<string, unknown> {
+	if (msg.role === "toolResult") {
+		return {
+			role: msg.role,
+			toolCallId: msg.toolCallId,
+			toolName: msg.toolName,
+			isError: Boolean(msg.isError),
+		};
+	}
+
+	const stripped = stripImageOmissionMarkers(extractNormalizedParts(msg)).parts;
+	const stableParts = stripped.flatMap(part => {
+		switch (part.type) {
+			case "text":
+				return [{ type: "text", text: part.text }];
+			case "toolCall":
+				return [{ type: "toolCall", value: part.value }];
+			case "thinking":
+			case "image":
+				return [];
+		}
+	});
+	return { role: msg.role, content: stableParts };
+}
+
+/**
+ * Pruning/supersede/thinking-invariant structural digest for cross-restart `session/resume`.
+ * Stays stable when OMP prunes old tool results (`prunedAt`), supersedes duplicate file reads
+ * (`[Superseded by a newer read of this file]`), strips historical thinking blocks, or omits
+ * old images — while still detecting any edited user/assistant text, changed tool call, or
+ * reordered/rewound transcript.
+ */
+export function computeStructuralTranscriptDigest(messages: readonly Message[]): string {
+	const hash = createHash("sha256");
+	for (const msg of messages) {
+		hash.update(canonicalJson(normalizeMessageForStructuralDigest(msg)));
 		hash.update("\n");
 	}
 	return hash.digest("hex");
@@ -297,6 +349,10 @@ function entryMatchesMessage(entry: SyncedMessageEntry, msg: Message): boolean {
 		if (msg.toolName !== rec.name || Boolean(msg.isError) !== rec.isError) {
 			return false;
 		}
+		// OMP's read-dedup replaces earlier reads of the same file in-place without setting `prunedAt`.
+		if (isSupersededToolResult(msg)) {
+			return true;
+		}
 	}
 	if (entry.digest === computeTranscriptDigest([msg])) return true;
 	if (!entry.parts) return false;
@@ -335,6 +391,9 @@ function readAgyProviderPayload(msg: Message): AgyProviderPayload | undefined {
 		type: PROVIDER_PAYLOAD_TYPE,
 		conversationId: payload.conversationId,
 		digest: payload.digest,
+		...(typeof payload.structureDigest === "string" && payload.structureDigest.length > 0
+			? { structureDigest: payload.structureDigest }
+			: {}),
 		...(typeof payload.accountHash === "string" && payload.accountHash.length > 0
 			? { accountHash: payload.accountHash }
 			: {}),
@@ -397,7 +456,13 @@ export function reconcileConversation(
 		if (!payload) continue;
 		const tail = messages.slice(i + 1);
 		if (tail.length === 0 || !tail.every(isUserOrDeveloperMessage)) continue;
-		if (computeTranscriptDigest(messages.slice(0, i + 1)) !== payload.digest) continue;
+		const prefix = messages.slice(0, i + 1);
+		const exactMatch = computeTranscriptDigest(prefix) === payload.digest;
+		const structuralMatch =
+			!exactMatch &&
+			payload.structureDigest !== undefined &&
+			computeStructuralTranscriptDigest(prefix) === payload.structureDigest;
+		if (!exactMatch && !structuralMatch) continue;
 		return {
 			kind: "resume_session",
 			conversationId: payload.conversationId,
@@ -574,137 +639,10 @@ const CHECKPOINT_HEADER =
 const CHECKPOINT_CONTINUATION_PROMPT =
 	"Continue from the latest tool result or state recorded in <conversation-checkpoint> without repeating completed tool calls.";
 
-/**
- * Conservative byte budget for `<conversation-checkpoint>` inside `acp_system_prompt`.
- * Derived from `contextWindow * 0.50 * 2.5 bytes/token` minus base system prompt bytes,
- * guaranteeing `agy`'s `maxMessageTokens` (contextWindow - systemPromptTokens - output/tools)
- * always stays strongly positive even on uncompacted multi-megabyte sessions.
- */
-export const DEFAULT_MAX_SYSTEM_CHECKPOINT_BYTES = 1_000_000;
-const MIN_SYSTEM_CHECKPOINT_BYTES = 64_000;
-
-export function computeMaxSystemCheckpointBytes(
-	contextWindow: number | undefined,
-	baseSystemPromptBytes = 0,
-): number {
-	const windowTokens =
-		typeof contextWindow === "number" && Number.isFinite(contextWindow) && contextWindow > 0
-			? contextWindow
-			: 200_000;
-	const totalSystemBudgetBytes = Math.floor(windowTokens * 0.5 * 2.5);
-	return Math.max(MIN_SYSTEM_CHECKPOINT_BYTES, totalSystemBudgetBytes - Math.max(0, baseSystemPromptBytes));
-}
-
 export interface ReplayPromptResult {
 	blocks: AcpPromptBlock[];
 	totalBytes: number;
 	omittedBytes: number;
-}
-
-export interface ReplaySplitResult {
-	/**
-	 * Full `<conversation-checkpoint>...</conversation-checkpoint>` text intended for
-	 * `acp_system_prompt`, which is NOT subject to agy's 192,000-byte `USER_INPUT` cap.
-	 */
-	systemCheckpoint?: string;
-	/** Trailing user/developer prompt blocks sent as `USER_INPUT` (plus any historical images). */
-	promptBlocks: AcpPromptBlock[];
-	omittedBytes: number;
-}
-
-/**
- * Split a cold-start or rewind replay cleanly:
- * - Earlier history goes into `systemCheckpoint` (appended to `acp_system_prompt`, bypassing
- *   agy's 192,000-byte `USER_INPUT` truncation cap and benefiting from prompt KV-caching).
- * - Trailing user/developer messages go into `promptBlocks` (`USER_INPUT`), so the user's
- *   latest request is never crowded out or silently truncated by historical replay.
- */
-export function buildReplaySplit(
-	messages: readonly Message[],
-	maxCheckpointBytes = DEFAULT_MAX_SYSTEM_CHECKPOINT_BYTES,
-): ReplaySplitResult {
-	let splitIdx = messages.length;
-	while (splitIdx > 0 && isUserOrDeveloperMessage(messages[splitIdx - 1]!)) {
-		splitIdx--;
-	}
-
-	let systemCheckpoint: string | undefined;
-	let checkpointOmittedBytes = 0;
-	const historicalImages: AcpPromptBlock[] = [];
-
-	if (splitIdx > 0) {
-		const footerText = "</conversation-checkpoint>";
-		const framingBytes =
-			Buffer.byteLength(CHECKPOINT_HEADER, "utf8") +
-			Buffer.byteLength(footerText, "utf8") +
-			128;
-		const budget = Math.max(framingBytes + 1024, maxCheckpointBytes);
-
-		const renderedMessages = messages.slice(0, splitIdx).map(msg => {
-			const rendered = renderReplayMessageBlocks(msg);
-			const textParts: string[] = [];
-			const images: AcpPromptBlock[] = [];
-			for (const block of rendered) {
-				if (block.type === "text") {
-					textParts.push(block.text);
-				} else {
-					images.push(block);
-					textParts.push("[image attached in prompt]");
-				}
-			}
-			const text = textParts.join("\n");
-			return { text, bytes: Buffer.byteLength(text, "utf8") + 1, images };
-		});
-
-		const keptReversed: Array<{ text: string; images: AcpPromptBlock[] }> = [];
-		let usedBytes = framingBytes;
-		for (let i = renderedMessages.length - 1; i >= 0; i--) {
-			const entry = renderedMessages[i]!;
-			if (usedBytes + entry.bytes <= budget) {
-				keptReversed.push({ text: entry.text, images: entry.images });
-				usedBytes += entry.bytes;
-				continue;
-			}
-			const remaining = budget - usedBytes;
-			if (keptReversed.length === 0 && remaining > 512) {
-				const truncated = truncateUtf8HeadTail(entry.text, remaining - 64);
-				keptReversed.push({ text: truncated.text, images: entry.images });
-				checkpointOmittedBytes += truncated.omittedBytes;
-				usedBytes = budget;
-			} else {
-				checkpointOmittedBytes += entry.bytes;
-			}
-		}
-		keptReversed.reverse();
-
-		const parts: string[] = [CHECKPOINT_HEADER];
-		if (checkpointOmittedBytes > 0) {
-			parts.push(
-				`[... earlier conversation history omitted (~${Math.max(1, Math.round(checkpointOmittedBytes / 1024))} KB) to fit model context budget ...]`,
-			);
-		}
-		for (const item of keptReversed) {
-			parts.push(item.text);
-			historicalImages.push(...item.images);
-		}
-		parts.push(footerText);
-		systemCheckpoint = parts.join("\n");
-	}
-
-	const rawTrailingBlocks: AcpPromptBlock[] = [...historicalImages];
-	for (const msg of messages.slice(splitIdx)) {
-		if (!isUserOrDeveloperMessage(msg)) continue;
-		rawTrailingBlocks.push(...contentToPromptBlocks(msg.content));
-	}
-	if (rawTrailingBlocks.length === 0 && systemCheckpoint) {
-		rawTrailingBlocks.push({ type: "text", text: CHECKPOINT_CONTINUATION_PROMPT });
-	}
-	const bounded = boundTextBlocksToBudget(rawTrailingBlocks, MAX_SINGLE_MESSAGE_BYTES);
-	return {
-		...(systemCheckpoint ? { systemCheckpoint } : {}),
-		promptBlocks: bounded.blocks,
-		omittedBytes: checkpointOmittedBytes + bounded.omittedBytes,
-	};
 }
 
 /**
@@ -730,6 +668,9 @@ export function buildReplayPromptBlocks(
 	for (const msg of messages.slice(splitIdx)) {
 		if (!isUserOrDeveloperMessage(msg)) continue;
 		rawTrailingBlocks.push(...contentToPromptBlocks(msg.content));
+	}
+	if (rawTrailingBlocks.length === 0 && splitIdx > 0) {
+		rawTrailingBlocks.push({ type: "text", text: CHECKPOINT_CONTINUATION_PROMPT });
 	}
 	const boundedTrailing = boundTextBlocksToBudget(
 		rawTrailingBlocks,

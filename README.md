@@ -73,7 +73,8 @@ edit:
 - `src/models.ts` — parses `agy models` output and groups effort-suffixed entries.
 - `src/acp-client.ts` — zero-dependency stdio NDJSON JSON-RPC 2.0 client for `agy acp`.
 - `src/mcp-bridge.ts` — loopback Streamable HTTP MCP server (with token auth and SSE progress keepalives) that parks tool calls across OMP turns.
-- `src/host.ts` — warm ACP session lifecycle, tool-call parking/resuming, usage/thinking/text streaming.
+- `src/reconcile.ts` — conversation reconciliation, pruning/read-supersede-resilient `session/resume` matching, and bounded `USER_INPUT` `<conversation-checkpoint>` cold replay (keeping untrusted history out of `systemPrompt`).
+- `src/host.ts` — warm ACP session lifecycle (`AGY_CLI_MODEL_API_MAX_RETRIES=0` so OMP owns retries without silent stalls), tool-call parking/resuming, usage/thinking/text streaming.
 - `src/account-switch.ts` — event-driven watcher for external account switches.
 
 ## Tests
