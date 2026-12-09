@@ -1,4 +1,5 @@
 import type { ProviderModelConfig } from "@oh-my-pi/pi-coding-agent";
+import { detachedSpawnOption, killProcessTree } from "./utils.ts";
 
 export const PROVIDER_ID = "antigravity-acp";
 export const API_ID = "omp-antigravity-acp";
@@ -140,18 +141,17 @@ export function parseAgyModelsOutput(
 }
 
 export async function discoverAgyModels(binary = resolveAgyBinary(), lookupMetadata?: ModelMetadataLookup): Promise<ProviderModelConfig[]> {
+	const spawnOpts = detachedSpawnOption();
 	const proc = Bun.spawn([binary, "models"], {
 		stdout: "pipe",
 		stderr: "pipe",
+		...spawnOpts,
 		env: { ...process.env, AGY_CLI_DISABLE_AUTO_UPDATE: "1" },
 	});
 	const timer = setTimeout(() => {
-		try {
-			proc.kill();
-		} catch {
-			// already exited
-		}
+		killProcessTree(proc, Boolean(spawnOpts.detached));
 	}, 15_000);
+	timer.unref?.();
 	try {
 		const [stdout, exitCode] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
 		if (exitCode !== 0) return [];

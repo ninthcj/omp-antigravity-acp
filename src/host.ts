@@ -52,19 +52,24 @@ import {
 	type SyncedHistoryState,
 } from "./reconcile.ts";
 import {
+	ACCOUNT_SWITCH_RESET_MESSAGE,
+	API_ERROR_RE,
 	canonicalJson,
 	createAbortError,
 	defaultScheduler,
+	detachedSpawnOption,
 	isAbortError,
 	isPlainObject,
-	RateLimitError,
+	isQuotaOrAuthError,
 	type ScheduledTimer,
 	sha256Hex,
 	type TimerScheduler,
+	toAgyProviderError,
+	TRAILING_WARNING_RE,
 	withTimeout,
 } from "./utils.ts";
 
-const AGENT_NAME = "omp-antigravity-acp";
+export const AGENT_NAME = "omp-antigravity-acp";
 const AGENT_DEFINITION = `---
 name: ${AGENT_NAME}
 description: Host-provided system prompt and tools for OMP.
@@ -88,11 +93,8 @@ const MCP_TOOL_TITLE_RE = /\bmcp_(?:omp(?:_[a-f0-9]+)?|ide-tools)_(\S+)/;
 function defaultGeminiDir(): string {
 	return path.join(homedir(), ".gemini");
 }
-const API_ERROR_RE =
-	/(?:^|\n)[^\S\n]*(?:\u26A0\uFE0F?[^\S\n]*)?API error \(attempt \d+\):[^\S\n]*([^\n]+)/;
-const TRAILING_WARNING_RE = /^\s*\u26A0\uFE0F?[^\S\n]*([^\n]+?)\s*$/;
 const PARTIAL_WARNING_TAIL_RE = /(?:^|\n)[^\S\n]*\u26A0[^\n]*\s*$/;
-const RATE_LIMIT_RE = /\bRESOURCE_EXHAUSTED\b|\bcode 429\b|\b[Qq]uota reached\b|\b429\b/i;
+const MAX_POISONED_SESSION_IDS = 32;
 const LEADING_WARNING_RE = /^[^\S\n]*(?:\u26A0\uFE0F?[^\S\n]*)?/;
 const API_ERROR_PREFIX = "API error (attempt ";
 const API_ERROR_SUFFIX_RE = /^\d*$|^\d+\)(?::.*)?$/;
@@ -137,6 +139,13 @@ export interface AcpClientLike {
 		mcpServers?: AcpMcpHttpServer[];
 		additionalDirectories?: string[];
 	}): Promise<AcpSessionInfo>;
+	forkSession?(params: {
+		sessionId: string;
+		cwd: string;
+		systemPrompt?: string;
+		mcpServers?: AcpMcpHttpServer[];
+		additionalDirectories?: string[];
+	}): Promise<AcpSessionInfo>;
 	closeSession(params: { sessionId: string }): Promise<void>;
 	setConfigOption(params: {
 		sessionId: string;
@@ -154,6 +163,14 @@ export interface AgyTransport {
 	readonly additionalDirectories?: string[];
 	readonly closed: Promise<void>;
 	close(): void;
+	/**
+	 * Optional hook for pooled transports: evicts the backing `agy acp` process from the
+	 * shared pool so the next retry spawns a fresh process with updated credentials while
+	 * allowing any unrelated in-flight sibling turns to finish cleanly.
+	 */
+	retireBackingProcess?: () => void;
+	/** True once the backing process has been retired and must not be reused for future turns. */
+	isRetiring?: () => boolean;
 }
 
 export interface StartTransportParams {
@@ -165,6 +182,8 @@ export interface StartTransportParams {
 	onCall: McpCallHandler;
 	onUpdate: (update: AcpSessionUpdate) => void;
 	onDisconnect: (error: Error) => void;
+	/** Optional callback fired when a shared backing process enters retirement. */
+	onRetiring?: () => void;
 }
 
 export type StartTransportFn = (params: StartTransportParams) => Promise<AgyTransport>;
@@ -187,12 +206,77 @@ export interface AgyAcpHostOptions {
 	disableAccountWatch?: boolean;
 	requireToolAnnouncement?: boolean;
 	/**
+	 * Shared in-process tracker of live/committed conversation tails so side-channel turns
+	 * and `/fork` only call `session/fork` when the parent conversation is cleanly committed
+	 * at the exact target transcript digest (never while in-flight, parked mid-tool, dirty,
+	 * or already advanced past the fork point).
+	 */
+	conversationTailTracker?: ConversationTailTracker;
+	/**
 	 * Mark this host as ephemeral (e.g. compaction:handoff, composer-prediction, recap, memory).
 	 * Ephemeral hosts NEVER call `session/resume` on an existing conversationId (which would
-	 * mutate the main conversation's persistent agy trajectory on disk) and NEVER emit a
-	 * resumable `providerPayload`.
+	 * mutate the main conversation's persistent agy trajectory on disk) — they isolate via
+	 * `session/fork` when safe or fall back to fresh replay — and NEVER emit a resumable
+	 * `providerPayload`.
 	 */
 	ephemeral?: boolean;
+}
+
+const MAX_TRACKED_CONVERSATION_TAILS = 512;
+
+type ConversationTailState =
+	| { state: "inflight" }
+	| { state: "dirty" }
+	| { state: "committed"; digest: string };
+
+/**
+ * Tracks the latest committed transcript digest (or in-flight/dirty status) of active
+ * `agy` conversations within this extension instance so `session/fork` never branches
+ * off an uncommitted, mid-tool-call, cancelled, or already-advanced trajectory.
+ */
+export class ConversationTailTracker {
+	readonly #entries = new Map<string, ConversationTailState>();
+
+	markInFlight(conversationId: string): void {
+		if (!conversationId) return;
+		this.#set(conversationId, { state: "inflight" });
+	}
+
+	markCommitted(conversationId: string, digest: string): void {
+		if (!conversationId || !digest) return;
+		this.#set(conversationId, { state: "committed", digest });
+	}
+
+	markDirty(conversationId: string): void {
+		if (!conversationId) return;
+		this.#set(conversationId, { state: "dirty" });
+	}
+
+	/**
+	 * Returns true if `conversationId` can safely be forked at `digest`:
+	 * - Unknown to this process (e.g. persisted from a previous process before restart) -> true.
+	 * - Known and cleanly committed at this exact `digest` -> true.
+	 * - Known and currently in-flight, dirty, or committed at a different digest -> false.
+	 */
+	canForkAt(conversationId: string, digest: string): boolean {
+		const entry = this.#entries.get(conversationId);
+		if (!entry) return true;
+		return entry.state === "committed" && entry.digest === digest;
+	}
+
+	clear(): void {
+		this.#entries.clear();
+	}
+
+	#set(conversationId: string, value: ConversationTailState): void {
+		this.#entries.delete(conversationId);
+		this.#entries.set(conversationId, value);
+		while (this.#entries.size > MAX_TRACKED_CONVERSATION_TAILS) {
+			const oldest = this.#entries.keys().next().value;
+			if (!oldest) break;
+			this.#entries.delete(oldest);
+		}
+	}
 }
 
 interface ActiveTransport {
@@ -237,6 +321,7 @@ interface ParkedToolCall {
 interface ActiveRequest {
 	writer: StepWriter;
 	messages: readonly Message[];
+	ownerSessionId?: string;
 	done: PromiseWithResolvers<void>;
 	interrupted: PromiseWithResolvers<never>;
 	controller: AbortController;
@@ -266,11 +351,17 @@ function isPotentialApiErrorPrefix(line: string): boolean {
 }
 
 function toProviderError(detail: string): Error {
-	const clean = detail.trim();
-	if (RATE_LIMIT_RE.test(clean)) {
-		return new RateLimitError(`Antigravity CLI rate limited (429): ${clean}`);
-	}
-	return new Error(`Antigravity CLI error: ${clean}`);
+	return toAgyProviderError(detail);
+}
+
+function shouldRetireAndInvalidate(err: Error): boolean {
+	if (isQuotaOrAuthError(err)) return true;
+	const msg = err.message;
+	return (
+		msg.includes("returned an empty response") ||
+		msg.includes("setup timed out") ||
+		msg.includes("ended a turn while a tool was still parked")
+	);
 }
 
 const EFFORT_LADDER = ["minimal", "low", "medium", "high", "xhigh"] as const;
@@ -823,6 +914,7 @@ async function defaultStartTransport(params: StartTransportParams): Promise<AgyT
 
 	let client: AcpClient | undefined;
 	try {
+		const spawnOpts = detachedSpawnOption();
 		const proc = Bun.spawn(
 			[
 				params.binary,
@@ -838,6 +930,7 @@ async function defaultStartTransport(params: StartTransportParams): Promise<AgyT
 				stdin: "pipe",
 				stdout: "pipe",
 				stderr: "pipe",
+				...spawnOpts,
 				env: {
 					...process.env,
 					AGY_CLI_DISABLE_AUTO_UPDATE: "1",
@@ -885,6 +978,7 @@ async function defaultStartTransport(params: StartTransportParams): Promise<AgyT
 						: err,
 				);
 			},
+			{ detached: Boolean(spawnOpts.detached) },
 		);
 
 		const onAbort = () => {
@@ -947,6 +1041,7 @@ export class AgyAcpHost {
 	readonly #startTransport: StartTransportFn;
 	readonly #requireToolAnnouncement: boolean;
 	readonly #ephemeral: boolean;
+	readonly #conversationTailTracker: ConversationTailTracker;
 
 	readonly #accountTracker: AgyAccountTracker;
 	readonly #accountMonitor: AgyAccountMonitor | undefined;
@@ -970,6 +1065,7 @@ export class AgyAcpHost {
 	#bufferedWarning: BufferedWarning | undefined;
 	readonly #announcedToolCounts = new Map<string, number>();
 	readonly #announcementWaiters = new Set<AnnouncementWaiter>();
+	readonly #poisonedSessionIds = new Set<string>();
 	#lastUsedAt = Date.now();
 	#disposed = false;
 
@@ -988,6 +1084,7 @@ export class AgyAcpHost {
 		this.#startTransport = options.startTransport ?? defaultStartTransport;
 		this.#requireToolAnnouncement = options.requireToolAnnouncement ?? true;
 		this.#ephemeral = options.ephemeral ?? false;
+		this.#conversationTailTracker = options.conversationTailTracker ?? new ConversationTailTracker();
 
 		if (
 			this.#holdLimitMs <= 0 ||
@@ -1083,6 +1180,7 @@ export class AgyAcpHost {
 		const req: ActiveRequest = {
 			writer,
 			messages: context.messages,
+			ownerSessionId: options?.sessionId,
 			done: Promise.withResolvers<void>(),
 			interrupted: Promise.withResolvers<never>(),
 			controller: new AbortController(),
@@ -1118,9 +1216,13 @@ export class AgyAcpHost {
 			}
 			const currentAccountHash = this.#currentAccountHash();
 
-			const opts = options as (SimpleStreamOptions & { cwd?: string; toolChoice?: unknown }) | undefined;
+			const opts = options as
+				| (SimpleStreamOptions & { cwd?: string; toolChoice?: unknown; parentSessionId?: string })
+				| undefined;
 			const cwd = opts?.cwd ?? process.cwd();
 			const toolChoice = opts?.toolChoice;
+			const requestSessionId = opts?.sessionId;
+			const parentSessionId = opts?.parentSessionId;
 			const reasoning = options?.reasoning;
 			const tools = normalizeTools(context, toolChoice);
 			const toolsKey = canonicalJson(tools);
@@ -1135,7 +1237,8 @@ export class AgyAcpHost {
 				!currentTransport ||
 				currentTransport.toolsKey !== toolsKey ||
 				currentTransport.cwd !== cwd ||
-				currentTransport.credentialVersion !== this.#credentialVersion;
+				currentTransport.credentialVersion !== this.#credentialVersion ||
+				Boolean(currentTransport.transport.isRetiring?.());
 
 			let plan = reconcileConversation(context.messages, this.#synced);
 			const parkedIncompatible =
@@ -1155,17 +1258,36 @@ export class AgyAcpHost {
 			) {
 				plan = reconcileConversation(context.messages, undefined);
 			}
-			if (
-				plan.kind === "resume_session" &&
-				(this.#ephemeral ||
+			let shouldForkSession = false;
+			if (plan.kind === "resume_session") {
+				const hardDisqualified =
 					toolChoice === "none" ||
 					credentialChanged ||
+					this.#poisonedSessionIds.has(plan.conversationId) ||
 					(this.#synced !== undefined && this.#session?.id === plan.conversationId) ||
 					(plan.accountHash !== undefined &&
 						currentAccountHash !== undefined &&
-						plan.accountHash !== currentAccountHash))
-			) {
-				plan = { kind: "fresh", replay: [...context.messages] };
+						plan.accountHash !== currentAccountHash);
+				if (hardDisqualified) {
+					plan = { kind: "fresh", replay: [...context.messages] };
+				} else {
+					const differentOwner =
+						plan.ownerSessionId !== undefined &&
+						requestSessionId !== undefined &&
+						plan.ownerSessionId !== requestSessionId;
+					const legacySideOrParent =
+						plan.ownerSessionId === undefined &&
+						(parentSessionId !== undefined ||
+							(typeof requestSessionId === "string" && requestSessionId.includes(":side:")));
+					shouldForkSession = this.#ephemeral || differentOwner || legacySideOrParent;
+					if (
+						shouldForkSession &&
+						!this.#conversationTailTracker.canForkAt(plan.conversationId, plan.digest)
+					) {
+						plan = { kind: "fresh", replay: [...context.messages] };
+						shouldForkSession = false;
+					}
+				}
 			}
 
 			if (plan.kind !== "resume") {
@@ -1182,6 +1304,7 @@ export class AgyAcpHost {
 			}
 
 			let sessionIdToLoad: string | undefined;
+			let sessionIdToFork: string | undefined;
 			if (plan.kind === "resume") {
 				const session = this.#session;
 				if (!session) throw new Error("Antigravity CLI conversation was lost");
@@ -1189,10 +1312,33 @@ export class AgyAcpHost {
 					sessionIdToLoad = session.id;
 				}
 			} else if (plan.kind === "resume_session") {
-				sessionIdToLoad = plan.conversationId;
+				if (shouldForkSession) {
+					sessionIdToFork = plan.conversationId;
+				} else {
+					sessionIdToLoad = plan.conversationId;
+				}
 			}
 
-			if (sessionIdToLoad) {
+			if (sessionIdToFork) {
+				const forkTransport = this.#requireTransport();
+				if (!forkTransport.transport.client.forkSession) {
+					plan = { kind: "fresh", replay: [...context.messages] };
+				} else {
+					try {
+						await this.#awaitSetup(this.#forkSession(sessionIdToFork, systemPrompt, systemKey, cwd));
+					} catch (error) {
+						if (req.controller.signal.aborted) throw error;
+						// session/fork failed (e.g. older agy without session/fork or missing parent) ->
+						// keep healthy transport if intact; restart only if disconnected or timed out.
+						const timedOut = error instanceof Error && error.message.includes("setup timed out");
+						if (!this.#transport || timedOut) {
+							this.#stopTransport();
+							await this.#startOrRestartTransport(tools, toolsKey, cwd, req);
+						}
+						plan = { kind: "fresh", replay: [...context.messages] };
+					}
+				}
+			} else if (sessionIdToLoad) {
 				try {
 					await this.#awaitSetup(this.#loadSession(sessionIdToLoad, systemPrompt, systemKey, cwd));
 				} catch (error) {
@@ -1272,6 +1418,9 @@ export class AgyAcpHost {
 						if (this.#parked !== parked || !parked || parked.state !== "parked") {
 							throw new Error("Antigravity CLI tool continuation was interrupted");
 						}
+						if (this.#session?.id) {
+							this.#conversationTailTracker.markInFlight(this.#session.id);
+						}
 						this.#takeParked()?.settle(delivery.mcp);
 						const queued = this.#queuedCalls.shift();
 						if (queued) {
@@ -1307,11 +1456,23 @@ export class AgyAcpHost {
 			}
 		} finally {
 			signal?.removeEventListener("abort", onAbort);
+			if (this.#ephemeral && !this.#activePrompt && !this.#parked && this.#session?.loaded) {
+				await withTimeout(
+					this.#closeCurrentSession(),
+					this.#cancelTimeoutMs,
+					"Antigravity CLI ephemeral session close timed out",
+					{ schedule: this.#schedule },
+				).catch(() => undefined);
+			}
 			if (this.#activeRequest === req) {
 				this.#activeRequest = undefined;
 			}
 			this.#lastUsedAt = Date.now();
-			this.#scheduleIdleStop();
+			if (!this.#activeRequest && this.#transport?.transport.isRetiring?.()) {
+				this.#stopTransport();
+			} else {
+				this.#scheduleIdleStop();
+			}
 		}
 	}
 
@@ -1345,18 +1506,22 @@ export class AgyAcpHost {
 	}
 
 	#handleAccountSwitchObserved(ev: AgyAccountSwitchEvent): void {
-		if (!this.hasPendingTurn) {
-			this.#accountTracker.acknowledge(ev.nextId);
-			this.#credentialVersion++;
-			this.#switchedSinceLastStep = true;
-			this.#pendingAccountSwitch = undefined;
+		// Never allow an old-account `agy acp` process to survive an account switch (whether
+		// idle, parked waiting for an OMP tool, or streaming mid-turn): a surviving old-account
+		// process can block account switching or overwrite credentials on token refresh.
+		this.#accountTracker.acknowledge(ev.nextId);
+		this.#credentialVersion++;
+		this.#switchedSinceLastStep = true;
+		this.#pendingAccountSwitch = undefined;
+		this.#session = undefined;
+		this.#synced = undefined;
+		if (!this.#activeRequest) {
+			// Idle or parked on an OMP tool: killing the old process loses zero work because
+			// OMP owns tool execution and the next step will replay cleanly on the new account.
 			this.#stopTransport();
-			this.#session = undefined;
-			this.#synced = undefined;
 			return;
 		}
-		// Host is mid-turn or parked on a tool: defer swap cleanly until the next turn.
-		this.#pendingAccountSwitch = ev;
+		this.#fail(new Error(ACCOUNT_SWITCH_RESET_MESSAGE));
 	}
 
 	#currentAccountHash(): string | undefined {
@@ -1444,6 +1609,14 @@ export class AgyAcpHost {
 				if (this.#transport?.token !== token) return;
 				this.#fail(error);
 			},
+			onRetiring: () => {
+				if (this.#transport?.token !== token) return;
+				// Release immediately when idle OR parked waiting on an OMP tool (no active LLM stream),
+				// so a long-running bash/subagent tool never pins a retiring agy process alive.
+				if (!this.#activeRequest) {
+					this.#stopTransport();
+				}
+			},
 		});
 
 		startPromise.then(
@@ -1521,6 +1694,56 @@ export class AgyAcpHost {
 		}
 	}
 
+	async #forkSession(
+		sessionId: string,
+		systemPrompt: string,
+		systemKey: string,
+		cwd: string,
+	): Promise<void> {
+		const transport = this.#requireTransport();
+		const forkFn = transport.transport.client.forkSession;
+		if (!forkFn) {
+			throw new Error("ACP transport does not support session/fork");
+		}
+		await this.#closeCurrentSession();
+		const req = this.#activeRequest;
+		const forkToken = Symbol("fork");
+		this.#loadingToken = forkToken;
+		try {
+			const info = await forkFn({
+				sessionId,
+				cwd,
+				systemPrompt: systemPrompt || undefined,
+				mcpServers: transport.transport.mcpServers,
+				additionalDirectories: transport.transport.additionalDirectories,
+			});
+			if (!info.sessionId || info.sessionId === sessionId) {
+				throw new Error("ACP session/fork did not return a distinct sessionId");
+			}
+			if (
+				this.#transport !== transport ||
+				this.#activeRequest !== req ||
+				req?.controller.signal.aborted
+			) {
+				void transport.transport.client.closeSession({ sessionId: info.sessionId }).catch(() => undefined);
+				throw new Error("Antigravity CLI session/fork was interrupted");
+			}
+			this.#session = {
+				id: info.sessionId,
+				systemKey,
+				loaded: true,
+				agyModels: extractConfigOptionValues(info.configOptions, "model"),
+				agyEfforts: extractConfigOptionValues(info.configOptions, "thought_level"),
+				defaultEffort: extractDefaultEffort(info.configOptions),
+			};
+			this.#lastUsedContextTokens = 0;
+		} finally {
+			if (this.#loadingToken === forkToken) {
+				this.#loadingToken = undefined;
+			}
+		}
+	}
+
 	async #closeCurrentSession(): Promise<void> {
 		const session = this.#session;
 		this.#session = undefined;
@@ -1583,6 +1806,7 @@ export class AgyAcpHost {
 		this.#bufferedWarning = undefined;
 		this.#activePrompt = prompt;
 		this.#promptsInFlight.add(prompt);
+		this.#conversationTailTracker.markInFlight(session.id);
 
 		prompt.response.promise
 			.then(
@@ -1648,6 +1872,7 @@ export class AgyAcpHost {
 		if (!prompt) return Promise.resolve();
 		if (prompt.cancellation) return prompt.cancellation;
 		prompt.cancelling = true;
+		this.#conversationTailTracker.markDirty(prompt.conversationId);
 		prompt.cancellation = (async () => {
 			const client = this.#requireTransport().transport.client;
 			const [, res] = await withTimeout(
@@ -1659,7 +1884,7 @@ export class AgyAcpHost {
 					prompt.stopped.promise,
 				]),
 				this.#cancelTimeoutMs,
-				"Antigravity CLI did not confirm cancellation",
+				"Antigravity CLI cancellation timed out",
 				{ schedule: this.#schedule },
 			);
 			if (res.stopReason !== "cancelled" || this.#activePrompt !== prompt) {
@@ -1780,6 +2005,7 @@ export class AgyAcpHost {
 						digest,
 						structureDigest,
 						...(accountHash ? { accountHash } : {}),
+						...(req.ownerSessionId ? { ownerSessionId: req.ownerSessionId } : {}),
 					}
 				: undefined,
 		);
@@ -1928,7 +2154,7 @@ export class AgyAcpHost {
 				(block.type === "text" && block.text.trim().length > 0) || block.type === "toolCall",
 		);
 		if (!hasOutput) {
-			this.#fail(new Error("Antigravity CLI returned an empty response"));
+			this.#fail(new Error("Antigravity CLI returned an empty response (stream stall)"));
 			return;
 		}
 
@@ -1945,6 +2171,9 @@ export class AgyAcpHost {
 		const sessionId = this.#session?.id;
 		const stopReason = res.stopReason === "max_tokens" ? "length" : "stop";
 		const accountHash = this.#currentAccountHash();
+		if (sessionId) {
+			this.#conversationTailTracker.markCommitted(sessionId, digest);
+		}
 		req.writer.finish(
 			stopReason,
 			!this.#ephemeral && sessionId
@@ -1954,6 +2183,7 @@ export class AgyAcpHost {
 						digest,
 						structureDigest,
 						...(accountHash ? { accountHash } : {}),
+						...(req.ownerSessionId ? { ownerSessionId: req.ownerSessionId } : {}),
 					}
 				: undefined,
 		);
@@ -1971,7 +2201,7 @@ export class AgyAcpHost {
 		for (const waiter of [...this.#announcementWaiters]) {
 			waiter.finish(false);
 		}
-		const closedErr = new Error("Antigravity CLI process stopped");
+		const closedErr = new Error("Antigravity CLI process terminated unexpectedly (stream stall)");
 		for (const prompt of [...this.#promptsInFlight]) {
 			prompt.stopped.reject(closedErr);
 		}
@@ -1988,9 +2218,32 @@ export class AgyAcpHost {
 		transport?.transport.close();
 	}
 
+	#poisonSession(sessionId: string | undefined): void {
+		if (!sessionId) return;
+		this.#conversationTailTracker.markDirty(sessionId);
+		this.#poisonedSessionIds.add(sessionId);
+		while (this.#poisonedSessionIds.size > MAX_POISONED_SESSION_IDS) {
+			const oldest = this.#poisonedSessionIds.values().next().value;
+			if (!oldest) break;
+			this.#poisonedSessionIds.delete(oldest);
+		}
+	}
+
 	#fail(reason: unknown): void {
 		const err = reason instanceof Error ? reason : new Error(String(reason));
 		const req = this.#activeRequest;
+		if (this.#activePrompt || this.#parked) {
+			const sid = this.#activePrompt?.conversationId ?? this.#session?.id;
+			if (sid) this.#conversationTailTracker.markDirty(sid);
+		}
+		if (!isAbortError(err) && shouldRetireAndInvalidate(err)) {
+			this.#poisonSession(this.#session?.id);
+			this.#session = undefined;
+			this.#transport?.transport.retireBackingProcess?.();
+			// Trigger an immediate deduplicated account probe so sibling hosts/pools detect
+			// external account switches without waiting for the next polling interval.
+			void this.#accountMonitor?.probe().catch(() => undefined);
+		}
 		this.#stopTransport();
 		if (req) {
 			req.controller.abort(err);

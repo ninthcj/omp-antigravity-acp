@@ -1,5 +1,5 @@
 import type { Subprocess } from "bun";
-import { isPlainObject } from "./utils.ts";
+import { isPlainObject, killProcessTree } from "./utils.ts";
 
 export interface AcpConfigOptionValue {
 	value: string;
@@ -95,6 +95,7 @@ export class AcpClient {
 	readonly #pending = new Map<number, PendingRequest>();
 	readonly #onUpdate: (event: AcpSessionUpdate) => void;
 	readonly #onClose: (reason: Error) => void;
+	readonly #detached: boolean;
 	#nextId = 1;
 	#closed = false;
 	#writeChain: Promise<void> = Promise.resolve();
@@ -103,10 +104,12 @@ export class AcpClient {
 		proc: Subprocess<"pipe", "pipe", "ignore" | "pipe">,
 		onUpdate: (event: AcpSessionUpdate) => void,
 		onClose: (reason: Error) => void,
+		options?: { detached?: boolean },
 	) {
 		this.#proc = proc;
 		this.#onUpdate = onUpdate;
 		this.#onClose = onClose;
+		this.#detached = options?.detached ?? false;
 		void this.#readLoop();
 		void this.#watchExit();
 	}
@@ -220,9 +223,11 @@ export class AcpClient {
 	async forkSession(params: {
 		sessionId: string;
 		cwd: string;
+		systemPrompt?: string;
 		mcpServers?: AcpMcpHttpServer[];
 		additionalDirectories?: string[];
 	}): Promise<AcpSessionInfo> {
+		const meta = buildSystemPromptMeta(params.systemPrompt);
 		const res = await this.request("session/fork", {
 			sessionId: params.sessionId,
 			cwd: params.cwd,
@@ -230,6 +235,7 @@ export class AcpClient {
 			...(params.additionalDirectories?.length
 				? { additionalDirectories: params.additionalDirectories }
 				: {}),
+			...(meta ? { _meta: meta } : {}),
 		});
 		if (!isPlainObject(res) || typeof res.sessionId !== "string") {
 			throw new Error("ACP session/fork did not return a sessionId");
@@ -303,11 +309,7 @@ export class AcpClient {
 		const err = new Error("ACP client closed");
 		for (const pending of this.#pending.values()) pending.reject(err);
 		this.#pending.clear();
-		try {
-			this.#proc.kill("SIGKILL");
-		} catch {
-			// already exited
-		}
+		killProcessTree(this.#proc, this.#detached);
 	}
 
 	#writeJson(payload: Record<string, unknown>): Promise<void> {
@@ -336,7 +338,7 @@ export class AcpClient {
 			while (!this.#closed) {
 				const { value, done } = await reader.read();
 				if (done) {
-					this.#handleClose(new Error("Antigravity ACP stdout closed unexpectedly"));
+					this.#handleClose(new Error("Antigravity ACP connection reset: stdout closed unexpectedly (stream stall)"));
 					break;
 				}
 				buffer += decoder.decode(value, { stream: true });
@@ -356,7 +358,7 @@ export class AcpClient {
 	async #watchExit(): Promise<void> {
 		try {
 			const code = await this.#proc.exited;
-			this.#handleClose(new Error(`Antigravity CLI exited with code ${code}`));
+			this.#handleClose(new Error(`Antigravity CLI process terminated unexpectedly (exit code ${code}, stream stall)`));
 		} catch (error) {
 			this.#handleClose(error instanceof Error ? error : new Error(String(error)));
 		}

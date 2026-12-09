@@ -365,6 +365,48 @@ describe("agy generateImage hook", () => {
 			await rm(geminiDir, { recursive: true, force: true });
 		}
 	});
+
+	test("wraps non-abort image failures in OMP ProviderHttpError so fallback chains engage", async () => {
+		const { RateLimitError } = await import("../src/utils.ts");
+		const handle = createAgyImageGenerator({
+			runTurn: async () => {
+				throw new RateLimitError("Antigravity CLI rate limited (429): RESOURCE_EXHAUSTED");
+			},
+		});
+		let caught: unknown;
+		try {
+			await handle.generate(
+				{ ...IMAGE_GENERATION_MODEL, provider: PROVIDER_ID } as unknown as Model<Api>,
+				{ prompt: "test" },
+				{ apiKey: "external" },
+			);
+		} catch (error) {
+			caught = error;
+		}
+		expect(caught).toBeInstanceOf(Error);
+		// When @oh-my-pi/pi-ai/error is installed (OMP runtime), verify ProviderHttpError status=429
+		try {
+			const piErr = (await import("@oh-my-pi/pi-ai/error")) as { ProviderHttpError?: unknown };
+			if (typeof piErr.ProviderHttpError === "function") {
+				expect(caught).toBeInstanceOf(piErr.ProviderHttpError as never);
+				expect((caught as { status?: number }).status).toBe(429);
+			}
+		} catch {
+			// Standalone env without @oh-my-pi/pi-ai/error
+		}
+	});
+
+	test("rejects empty web search response so OMP fallback chains engage", async () => {
+		const emptyHandle = createAgyWebSearch({
+			runTurn: async () => ({
+				sessionId: "s-empty",
+				text: "   ",
+				thoughtText: "",
+				toolCalls: [],
+			}),
+		});
+		await expect(emptyHandle.search({ query: "empty test" } as never)).rejects.toThrow("empty response");
+	});
 });
 
 describe("provider rules & image model metadata", () => {

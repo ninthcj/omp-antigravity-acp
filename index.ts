@@ -8,8 +8,9 @@ import {
 	type SimpleStreamOptions,
 } from "@oh-my-pi/pi-ai";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
-import { AgyAcpHost, isEphemeralRequest, type CostCalculator } from "./src/host.ts";
+import { AgyAcpHost, ConversationTailTracker, isEphemeralRequest, type CostCalculator } from "./src/host.ts";
 import { createAgyImageGenerator, IMAGE_GENERATION_MODEL } from "./src/image-gen.ts";
+import { AgyProcessPool } from "./src/process-pool.ts";
 import {
 	API_ID,
 	discoverAgyModels,
@@ -100,6 +101,7 @@ type ProviderSessionStateMap = Map<string, unknown>;
 
 type ExtendedStreamOptions = SimpleStreamOptions & {
 	providerSessionState?: ProviderSessionStateMap;
+	parentSessionId?: string;
 	toolChoice?: unknown;
 	cwd?: string;
 };
@@ -210,6 +212,9 @@ function hasHashlineEditTool(context: Context): boolean {
 export default function (pi: ExtensionAPI) {
 	const fallbackHosts = new Map<string, AgyAcpHost>();
 	const pendingDispose = new WeakSet<AgyAcpHost>();
+	const processPool = new AgyProcessPool();
+	const sharedTransportStarter = processPool.createTransportStarter();
+	const conversationTailTracker = new ConversationTailTracker();
 	const concurrencyGate = createOptionalConcurrencyGate();
 	const usageProvider = createAgyUsageProvider();
 	const webSearchHandle = createAgyWebSearch();
@@ -251,7 +256,12 @@ export default function (pi: ExtensionAPI) {
 		if (isEphemeralRequest(context, options)) {
 			evictFallbackIdleHosts("");
 			return {
-				host: new AgyAcpHost({ calculateCost: calculateCostProxy, ephemeral: true }),
+				host: new AgyAcpHost({
+					calculateCost: calculateCostProxy,
+					ephemeral: true,
+					startTransport: sharedTransportStarter,
+					conversationTailTracker,
+				}),
 				ephemeral: true,
 			};
 		}
@@ -265,13 +275,22 @@ export default function (pi: ExtensionAPI) {
 			if (existing instanceof AgyAcpHost) {
 				if (!hasTools && (existing.isBusy || existing.hasTools)) {
 					return {
-						host: new AgyAcpHost({ calculateCost: calculateCostProxy, ephemeral: true }),
+						host: new AgyAcpHost({
+							calculateCost: calculateCostProxy,
+							ephemeral: true,
+							startTransport: sharedTransportStarter,
+							conversationTailTracker,
+						}),
 						ephemeral: true,
 					};
 				}
 				return { host: existing, ephemeral: false };
 			}
-			const host = new AgyAcpHost({ calculateCost: calculateCostProxy });
+			const host = new AgyAcpHost({
+				calculateCost: calculateCostProxy,
+				startTransport: sharedTransportStarter,
+				conversationTailTracker,
+			});
 			sessionState.set(key, host);
 			return { host, ephemeral: false };
 		}
@@ -283,7 +302,12 @@ export default function (pi: ExtensionAPI) {
 		if (existing) {
 			if (!hasTools && (existing.isBusy || existing.hasTools)) {
 				return {
-					host: new AgyAcpHost({ calculateCost: calculateCostProxy, ephemeral: true }),
+					host: new AgyAcpHost({
+						calculateCost: calculateCostProxy,
+						ephemeral: true,
+						startTransport: sharedTransportStarter,
+						conversationTailTracker,
+					}),
 					ephemeral: true,
 				};
 			}
@@ -291,6 +315,8 @@ export default function (pi: ExtensionAPI) {
 		}
 		const host: AgyAcpHost = new AgyAcpHost({
 			calculateCost: calculateCostProxy,
+			startTransport: sharedTransportStarter,
+			conversationTailTracker,
 			idleStopMs: FALLBACK_HOST_IDLE_MS,
 			onIdleStop: () => {
 				if (fallbackHosts.get(key) === host && !host.hasPendingTurn) {
@@ -388,27 +414,34 @@ export default function (pi: ExtensionAPI) {
 		void host.dispose();
 	};
 
+	const disposeAllResources = (): void => {
+		for (const host of fallbackHosts.values()) {
+			retireFallbackHost(host);
+		}
+		fallbackHosts.clear();
+		conversationTailTracker.clear();
+		processPool.dispose();
+		webSearchHandle.dispose();
+		imageGeneratorHandle.dispose();
+	};
+
+	process.once("exit", disposeAllResources);
+
 	pi.on(
 		"session_shutdown",
-		(
-			event: { sessionId?: string } | undefined,
-			ctx?: { sessionManager?: { getSessionId?: () => string | undefined } },
-		) => {
-			const targetSessionId = event?.sessionId ?? ctx?.sessionManager?.getSessionId?.();
-			if (targetSessionId) {
-				const host = fallbackHosts.get(targetSessionId);
+		(event: { sessionId?: string } | undefined) => {
+			// Only perform targeted single-session cleanup when an explicit `event.sessionId`
+			// is supplied; OMP's standard `session_shutdown` emits `{ type: "session_shutdown" }`
+			// when tearing down the whole extension runner and must dispose shared pools too.
+			if (event?.sessionId) {
+				const host = fallbackHosts.get(event.sessionId);
 				if (host) {
-					fallbackHosts.delete(targetSessionId);
+					fallbackHosts.delete(event.sessionId);
 					retireFallbackHost(host);
 				}
 				return;
 			}
-			for (const host of fallbackHosts.values()) {
-				retireFallbackHost(host);
-			}
-			fallbackHosts.clear();
-			webSearchHandle.dispose();
-			imageGeneratorHandle.dispose();
+			disposeAllResources();
 		},
 	);
 }

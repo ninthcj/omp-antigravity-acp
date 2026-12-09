@@ -4,6 +4,7 @@ import {
 	IsolatedAgyAgentPool,
 	type IsolatedTurnRunner,
 } from "./isolated-agent.ts";
+import { API_ERROR_RE, toAgyProviderError } from "./utils.ts";
 
 export const SEARCH_AGENT_NAME = "omp-antigravity-acp-search";
 
@@ -15,7 +16,6 @@ export const SEARCH_AGENT_SPEC: IsolatedAgentSpec = {
 
 const DEFAULT_SEARCH_MODEL = "gemini-4-hydrogen";
 const REDIRECT_RESOLVE_TIMEOUT_MS = 5_000;
-const API_ERROR_RE = /(?:^|\n)[^\S\n]*(?:\u26A0\uFE0F?[^\S\n]*)?API error \(attempt \d+\):[^\S\n]*([^\n]+)/;
 
 const SEARCH_SYSTEM_PROMPT = `You are a web search bridge for a coding assistant.
 Rules:
@@ -308,7 +308,10 @@ export function createAgyWebSearch(options: AgyWebSearchOptions = {}): AgyWebSea
 
 		const apiErr = API_ERROR_RE.exec(turn.text);
 		if (apiErr?.[1]) {
-			throw new Error(`Antigravity web search failed: ${apiErr[1].trim()}`);
+			throw toAgyProviderError(apiErr[1]);
+		}
+		if (!turn.text.trim()) {
+			throw new Error("Antigravity web search returned an empty response (stream stall)");
 		}
 
 		const parsed = parseSearchOutput(turn.text);

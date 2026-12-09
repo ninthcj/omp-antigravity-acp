@@ -1,6 +1,7 @@
 import type { UsageLimit, UsageProvider, UsageReport, UsageStatus, UsageWindow } from "@oh-my-pi/pi-ai";
 import { readAgyAccountFingerprint } from "./account-switch.ts";
 import { PROVIDER_ID, resolveAgyBinary } from "./models.ts";
+import { detachedSpawnOption, killProcessTree } from "./utils.ts";
 
 const HOUR_MS = 60 * 60 * 1000;
 const DAY_MS = 24 * HOUR_MS;
@@ -199,19 +200,18 @@ async function defaultRunUsageCommand(
 	if (signal?.aborted) {
 		throw new Error("Usage fetch aborted");
 	}
+	const spawnOpts = detachedSpawnOption();
 	const proc = Bun.spawn([binary, "usage", "--json"], {
 		stdout: "pipe",
 		stderr: "pipe",
+		...spawnOpts,
 		env: { ...process.env, AGY_CLI_DISABLE_AUTO_UPDATE: "1" },
 	});
 	const killProc = () => {
-		try {
-			proc.kill();
-		} catch {
-			// already exited
-		}
+		killProcessTree(proc, Boolean(spawnOpts.detached));
 	};
 	const timer = setTimeout(killProc, timeoutMs);
+	timer.unref?.();
 	signal?.addEventListener("abort", killProc, { once: true });
 	try {
 		const [stdout, stderr, exitCode] = await Promise.all([
@@ -232,7 +232,7 @@ export function createAgyUsageProvider(options: AgyUsageProviderOptions = {}): U
 		options.readAccountEmail ??
 		(async () => {
 			try {
-				const fp = await readAgyAccountFingerprint(undefined, undefined, { includeKeyring: false });
+				const fp = await readAgyAccountFingerprint();
 				return fp?.email;
 			} catch {
 				return undefined;

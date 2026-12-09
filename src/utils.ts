@@ -93,3 +93,68 @@ export class RateLimitError extends Error {
 		this.name = "RateLimitError";
 	}
 }
+
+export const API_ERROR_RE =
+	/(?:^|\n)[^\S\n]*(?:\u26A0\uFE0F?[^\S\n]*)?API error \(attempt \d+\):[^\S\n]*([^\n]+)/;
+export const TRAILING_WARNING_RE = /^\s*\u26A0\uFE0F?[^\S\n]*([^\n]+?)\s*$/;
+export const RATE_LIMIT_RE = /\bRESOURCE_EXHAUSTED\b|\bcode 429\b|\b[Qq]uota reached\b|\b429\b/i;
+export const AUTH_ERROR_RE =
+	/\b(401|403|unauthorized|unauthenticated|invalid_grant|token\s+expired|not\s+logged\s+in(?:to\s+antigravity)?)\b/i;
+
+/**
+ * Error message emitted when an in-flight turn's old-account `agy acp` process is
+ * force-killed on an external account switch.
+ *
+ * Includes both "connection reset" and "(stream stall)" so OMP 19.4+ routes every
+ * mid-turn state cleanly without stopping:
+ * - Before committed text: `AIError.retriable` triggers transparent replay on the new account.
+ * - After committed partial text: `handleCommittedTextStreamStall` preserves rendered text
+ *   and seamlessly continues right where output stopped on the new account.
+ * - After resolved tool calls: `classifyResolvedInterruptedToolTurn` preserves tool results
+ *   and continues on the new account.
+ * (`isUsageLimit: false`, `isAuth: false`, `isAccountPolicy: false`).
+ */
+export const ACCOUNT_SWITCH_RESET_MESSAGE =
+	"Antigravity account switched; connection reset to reload credentials (stream stall)";
+
+export function toAgyProviderError(detail: string): Error {
+	const clean = detail.trim();
+	if (RATE_LIMIT_RE.test(clean)) {
+		return new RateLimitError(`Antigravity CLI rate limited (429): ${clean}`);
+	}
+	return new Error(`Antigravity CLI error: ${clean}`);
+}
+
+export function isQuotaOrAuthError(error: unknown): boolean {
+	if (error instanceof RateLimitError) return true;
+	const msg = error instanceof Error ? error.message : typeof error === "string" ? error : "";
+	if (!msg) return false;
+	return RATE_LIMIT_RE.test(msg) || AUTH_ERROR_RE.test(msg);
+}
+
+/**
+ * Spawn option that places the child in its own POSIX process group so `killProcessTree`
+ * reaps both `agy` and any child MCP plugin servers (`agy-fast/dist/mcp-server.mjs`).
+ */
+export function detachedSpawnOption(): { detached?: boolean } {
+	return process.platform !== "win32" ? { detached: true } : {};
+}
+
+export function killProcessTree(
+	proc: { pid?: number; kill: (signal?: number | NodeJS.Signals) => void },
+	detached = false,
+): void {
+	if (detached && process.platform !== "win32" && typeof proc.pid === "number" && proc.pid > 0) {
+		try {
+			process.kill(-proc.pid, "SIGKILL");
+			return;
+		} catch {
+			// Fall back to direct child kill if the process group already exited or is unsupported.
+		}
+	}
+	try {
+		proc.kill("SIGKILL");
+	} catch {
+		// already exited
+	}
+}

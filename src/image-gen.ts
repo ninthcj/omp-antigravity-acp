@@ -19,6 +19,54 @@ import {
 	type IsolatedTurnRunner,
 } from "./isolated-agent.ts";
 import { IMAGE_MODEL_ID } from "./models.ts";
+import { API_ERROR_RE, isAbortError, isQuotaOrAuthError, RateLimitError, toAgyProviderError } from "./utils.ts";
+
+type ProviderHttpErrorCtor = new (
+	message: string,
+	status: number,
+	options?: { code?: string; cause?: unknown },
+) => Error;
+
+let cachedProviderHttpErrorCtor: Promise<ProviderHttpErrorCtor | undefined> | undefined;
+
+function loadProviderHttpErrorCtor(): Promise<ProviderHttpErrorCtor | undefined> {
+	if (!cachedProviderHttpErrorCtor) {
+		cachedProviderHttpErrorCtor = (async () => {
+			try {
+				const mod = (await import("@oh-my-pi/pi-ai/error")) as Record<string, unknown>;
+				if (typeof mod.ProviderHttpError === "function") {
+					return mod.ProviderHttpError as ProviderHttpErrorCtor;
+				}
+			} catch {
+				// Standalone environment without @oh-my-pi/pi-ai/error
+			}
+			return undefined;
+		})();
+	}
+	return cachedProviderHttpErrorCtor;
+}
+
+async function wrapAsImageProviderError(error: unknown, signal?: AbortSignal): Promise<Error> {
+	if (signal?.aborted || isAbortError(error)) {
+		return error instanceof Error ? error : new Error(String(error));
+	}
+	const Ctor = await loadProviderHttpErrorCtor();
+	if (Ctor && error instanceof Ctor) return error;
+	const baseErr = error instanceof Error ? error : new Error(String(error));
+	if (!Ctor) return baseErr;
+	const status =
+		baseErr instanceof RateLimitError || /\b429\b|RESOURCE_EXHAUSTED|quota/i.test(baseErr.message)
+			? 429
+			: isQuotaOrAuthError(baseErr)
+				? 401
+				: /timed out|timeout|connection reset|terminated/i.test(baseErr.message)
+					? 503
+					: 502;
+	return new Ctor(baseErr.message, status, {
+		code: status === 429 ? "RESOURCE_EXHAUSTED" : undefined,
+		cause: baseErr,
+	});
+}
 
 export { IMAGE_MODEL_ID };
 export const IMAGE_AGENT_NAME = "omp-antigravity-acp-image";
@@ -57,7 +105,6 @@ const IMAGE_EXTENSIONS: Record<string, true> = {
 	".webp": true,
 	".gif": true,
 };
-const API_ERROR_RE = /(?:^|\n)[^\S\n]*(?:\u26A0\uFE0F?[^\S\n]*)?API error \(attempt \d+\):[^\S\n]*([^\n]+)/;
 
 const IMAGE_SYSTEM_PROMPT = `You are an image generation bridge for a coding assistant.
 Rules:
@@ -271,7 +318,7 @@ export function createAgyImageGenerator(opts: AgyImageGeneratorOptions = {}): Ag
 
 			const apiErr = API_ERROR_RE.exec(turn.text);
 			if (apiErr?.[1]) {
-				throw new Error(`Antigravity image generation failed: ${apiErr[1].trim()}`);
+				throw toAgyProviderError(apiErr[1]);
 			}
 
 			const sessionBrainDir = path.join(geminiDir, "antigravity-cli", "brain", turn.sessionId);
@@ -327,6 +374,8 @@ export function createAgyImageGenerator(opts: AgyImageGeneratorOptions = {}): Ag
 				usage: zeroUsage(turn.usage),
 				model: model.id,
 			};
+		} catch (error) {
+			throw await wrapAsImageProviderError(error, options.signal);
 		} finally {
 			if (inputTempDir) {
 				await rm(inputTempDir, { recursive: true, force: true }).catch(() => undefined);

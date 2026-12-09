@@ -1,0 +1,993 @@
+import { describe, expect, test } from "bun:test";
+import type {
+	Api,
+	AssistantMessage,
+	AssistantMessageEventStream,
+	Context,
+	Message,
+	Model,
+} from "@oh-my-pi/pi-ai";
+import { AgyAccountMonitor, type AgyAccountFingerprint } from "../src/account-switch.ts";
+import type { AcpPromptResponse, AcpSessionInfo, AcpSessionUpdate } from "../src/acp-client.ts";
+import { AgyAcpHost, ConversationTailTracker, type AcpClientLike } from "../src/host.ts";
+import {
+	IsolatedAgyAgentPool,
+	type IsolatedLiveTransport,
+} from "../src/isolated-agent.ts";
+import {
+	AgyProcessPool,
+	type BackingProcess,
+	type SpawnBackingProcessParams,
+} from "../src/process-pool.ts";
+import type { AcpPromptBlock } from "../src/reconcile.ts";
+import {
+	detachedSpawnOption,
+	killProcessTree,
+	RateLimitError,
+	type ScheduledTimer,
+	type TimerScheduler,
+} from "../src/utils.ts";
+
+class VirtualClock {
+	now = 0;
+	#nextId = 1;
+	readonly #timers = new Map<number, { fireAt: number; fn: () => void }>();
+
+	readonly schedule: TimerScheduler = (ms, fn): ScheduledTimer => {
+		const id = this.#nextId++;
+		this.#timers.set(id, { fireAt: this.now + Math.max(0, ms), fn });
+		return {
+			cancel: () => {
+				this.#timers.delete(id);
+			},
+		};
+	};
+
+	advance(ms: number): void {
+		const target = this.now + ms;
+		while (true) {
+			let nextId: number | undefined;
+			let nextFireAt = Number.POSITIVE_INFINITY;
+			for (const [id, entry] of this.#timers) {
+				if (entry.fireAt <= target && entry.fireAt < nextFireAt) {
+					nextFireAt = entry.fireAt;
+					nextId = id;
+				}
+			}
+			if (nextId === undefined) break;
+			const entry = this.#timers.get(nextId);
+			this.#timers.delete(nextId);
+			if (!entry) continue;
+			this.now = entry.fireAt;
+			entry.fn();
+		}
+		this.now = target;
+	}
+}
+
+class FakeStream {
+	readonly events: Array<Record<string, unknown>> = [];
+	finalMessage: AssistantMessage | undefined;
+
+	push(event: Record<string, unknown>): void {
+		this.events.push(event);
+		if (event.type === "done") this.finalMessage = event.message as AssistantMessage;
+		if (event.type === "error") this.finalMessage = event.error as AssistantMessage;
+	}
+
+	end(msg?: AssistantMessage): void {
+		if (msg && !this.finalMessage) this.finalMessage = msg;
+	}
+}
+
+const TEST_MODEL = {
+	id: "gemini-4-neon",
+	name: "Gemini 4 Neon",
+	api: "antigravity-acp",
+	provider: "antigravity-acp",
+	baseUrl: "http://127.0.0.1",
+	reasoning: true,
+	input: ["text"],
+	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+	contextWindow: 1_000_000,
+	maxTokens: 65_536,
+} as unknown as Model<Api>;
+
+function userMessage(text: string): Message {
+	return { role: "user", content: text, timestamp: Date.now() };
+}
+
+interface MockPromptRecord {
+	sessionId: string;
+	prompt: AcpPromptBlock[];
+	resolve: (res: AcpPromptResponse) => void;
+	reject: (err: Error) => void;
+}
+
+interface MockBackingRecord {
+	readonly index: number;
+	readonly params: SpawnBackingProcessParams;
+	readonly newSessions: string[];
+	readonly resumeSessions: string[];
+	readonly forkSessions: Array<{ from: string; to: string }>;
+	readonly closedSessions: string[];
+	readonly cancelledSessions: string[];
+	readonly prompts: MockPromptRecord[];
+	closed: boolean;
+	emitUpdate(update: AcpSessionUpdate): void;
+	invokeTool(name: string, args: Record<string, unknown>, conversationId?: string): ReturnType<SpawnBackingProcessParams["onCall"]>;
+	waitForPrompt(sessionId: string): Promise<MockPromptRecord>;
+}
+
+function createMockProcessFactory() {
+	const records: MockBackingRecord[] = [];
+	let sessionCounter = 0;
+
+	const spawnProcess = async (params: SpawnBackingProcessParams): Promise<BackingProcess> => {
+		const index = records.length + 1;
+		const closedDeferred = Promise.withResolvers<void>();
+		const promptWaiters = new Map<string, Array<(rec: MockPromptRecord) => void>>();
+
+		const record: MockBackingRecord = {
+			index,
+			params,
+			newSessions: [],
+			resumeSessions: [],
+			forkSessions: [],
+			closedSessions: [],
+			cancelledSessions: [],
+			prompts: [],
+			closed: false,
+			emitUpdate: update => params.onUpdate(update),
+			invokeTool: (name, args, cid) => params.onCall(name, args, cid),
+			waitForPrompt: sessionId => {
+				const existing = record.prompts.find(p => p.sessionId === sessionId);
+				if (existing) return Promise.resolve(existing);
+				return new Promise(resolve => {
+					const list = promptWaiters.get(sessionId) ?? [];
+					list.push(resolve);
+					promptWaiters.set(sessionId, list);
+				});
+			},
+		};
+		records.push(record);
+
+		const client: AcpClientLike = {
+			initialize: async () => ({}),
+			newSession: async (): Promise<AcpSessionInfo> => {
+				const sid = `conv-p${index}-s${++sessionCounter}`;
+				record.newSessions.push(sid);
+				return {
+					sessionId: sid,
+					configOptions: [{ id: "model", options: [{ value: "gemini-4-neon" }] }],
+				};
+			},
+			resumeSession: async p => {
+				record.resumeSessions.push(p.sessionId);
+				return {
+					sessionId: p.sessionId,
+					configOptions: [{ id: "model", options: [{ value: "gemini-4-neon" }] }],
+				};
+			},
+			loadSession: async p => {
+				record.resumeSessions.push(p.sessionId);
+				return {
+					sessionId: p.sessionId,
+					configOptions: [{ id: "model", options: [{ value: "gemini-4-neon" }] }],
+				};
+			},
+			forkSession: async p => {
+				const sid = `fork-p${index}-s${++sessionCounter}`;
+				record.forkSessions.push({ from: p.sessionId, to: sid });
+				return {
+					sessionId: sid,
+					configOptions: [{ id: "model", options: [{ value: "gemini-4-neon" }] }],
+				};
+			},
+			closeSession: async p => {
+				record.closedSessions.push(p.sessionId);
+			},
+			setConfigOption: async () => ({}),
+			prompt: p => {
+				const deferred = Promise.withResolvers<AcpPromptResponse>();
+				const rec: MockPromptRecord = {
+					sessionId: p.sessionId,
+					prompt: p.prompt,
+					resolve: deferred.resolve,
+					reject: deferred.reject,
+				};
+				record.prompts.push(rec);
+				const waiters = promptWaiters.get(p.sessionId);
+				if (waiters) {
+					promptWaiters.delete(p.sessionId);
+					for (const w of waiters) w(rec);
+				}
+				return deferred.promise;
+			},
+			cancel: async p => {
+				record.cancelledSessions.push(p.sessionId);
+			},
+			close: () => {
+				record.closed = true;
+				closedDeferred.resolve();
+			},
+		};
+
+		return {
+			client,
+			mcpServers: [],
+			additionalDirectories: [],
+			closed: closedDeferred.promise,
+			close: () => {
+				record.closed = true;
+				closedDeferred.resolve();
+			},
+		};
+	};
+
+	return { records, spawnProcess };
+}
+
+describe("AgyProcessPool multiplexing and isolation", () => {
+	test("multiplexes session/fork onto the SAME pooled process without disturbing the parent session route", async () => {
+		const { records, spawnProcess } = createMockProcessFactory();
+		const pool = new AgyProcessPool({
+			spawnProcess,
+			disableAccountWatch: true,
+		});
+		const starter = pool.createTransportStarter();
+		const tracker = new ConversationTailTracker();
+
+		const mainHost = new AgyAcpHost({
+			startTransport: starter,
+			disableAccountWatch: true,
+			conversationTailTracker: tracker,
+		});
+		const sideHost = new AgyAcpHost({
+			startTransport: starter,
+			disableAccountWatch: true,
+			conversationTailTracker: tracker,
+			ephemeral: true,
+		});
+
+		try {
+			const tools: Context["tools"] = [
+				{
+					name: "read",
+					description: "Read file",
+					parameters: { type: "object", properties: { path: { type: "string" } } } as never,
+				},
+			];
+
+			// Turn 1 on mainHost spawns ONE pooled process
+			const u1 = userMessage("Remember secret=ORCHID");
+			const sMain1 = new FakeStream();
+			const rMain1 = mainHost.step(
+				TEST_MODEL,
+				{ systemPrompt: "S", messages: [u1], tools },
+				{ cwd: "/tmp", sessionId: "omp-main" } as never,
+				sMain1 as unknown as AssistantMessageEventStream,
+			);
+			while (records.length === 0 || records[0]!.prompts.length < 1) await Bun.sleep(5);
+			const mainSid = records[0]!.newSessions[0]!;
+			records[0]!.emitUpdate({
+				sessionId: mainSid,
+				update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Noted." } },
+			});
+			records[0]!.prompts[0]!.resolve({ stopReason: "end_turn" });
+			await rMain1;
+			expect(sMain1.finalMessage?.stopReason).toBe("stop");
+			expect(records).toHaveLength(1);
+
+			// Ephemeral sideHost shares the EXACT SAME backing process and calls session/fork(mainSid)
+			const sSide = new FakeStream();
+			const rSide = sideHost.step(
+				TEST_MODEL,
+				{ systemPrompt: "S", messages: [u1, sMain1.finalMessage!, userMessage("What is secret?")], tools },
+				{ cwd: "/tmp", sessionId: "omp-main:side:42", parentSessionId: "omp-main" } as never,
+				sSide as unknown as AssistantMessageEventStream,
+			);
+			while (records[0]!.prompts.length < 2) await Bun.sleep(5);
+			expect(records).toHaveLength(1);
+			expect(records[0]!.forkSessions).toHaveLength(1);
+			const forkSid = records[0]!.forkSessions[0]!.to;
+			expect(records[0]!.forkSessions[0]!.from).toBe(mainSid);
+			expect(forkSid).not.toBe(mainSid);
+
+			// Updates for forkSid route exclusively to sideHost
+			records[0]!.emitUpdate({
+				sessionId: forkSid,
+				update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ORCHID" } },
+			});
+			records[0]!.prompts[1]!.resolve({ stopReason: "end_turn" });
+			await rSide;
+			expect(sSide.finalMessage?.stopReason).toBe("stop");
+			expect(
+				sSide.finalMessage?.content.find(b => b.type === "text" && b.text.includes("ORCHID")),
+			).toBeDefined();
+			expect((sSide.finalMessage as unknown as { providerPayload?: unknown })?.providerPayload).toBeUndefined();
+
+			// Closing sideHost closes ONLY forkSid, NEVER mainSid!
+			await sideHost.dispose();
+			expect(records[0]!.closedSessions).toContain(forkSid);
+			expect(records[0]!.closedSessions).not.toContain(mainSid);
+			expect(records[0]!.closed).toBe(false);
+
+			// MainHost Turn 2 continues cleanly on mainSid on the SAME process!
+			const sMain2 = new FakeStream();
+			const rMain2 = mainHost.step(
+				TEST_MODEL,
+				{ systemPrompt: "S", messages: [u1, sMain1.finalMessage!, userMessage("Turn 2")], tools },
+				{ cwd: "/tmp", sessionId: "omp-main" } as never,
+				sMain2 as unknown as AssistantMessageEventStream,
+			);
+			while (records[0]!.prompts.length < 3) await Bun.sleep(5);
+			expect(records[0]!.prompts[2]!.sessionId).toBe(mainSid);
+			records[0]!.emitUpdate({
+				sessionId: mainSid,
+				update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Turn 2 OK" } },
+			});
+			records[0]!.prompts[2]!.resolve({ stopReason: "end_turn" });
+			await rMain2;
+			expect(sMain2.finalMessage?.stopReason).toBe("stop");
+		} finally {
+			await Promise.all([mainHost.dispose(), sideHost.dispose()]);
+			pool.dispose();
+		}
+	});
+
+	test("multiplexes concurrent hosts with identical toolsKey onto ONE process and routes MCP calls by conversationId", async () => {
+		const { records, spawnProcess } = createMockProcessFactory();
+		const pool = new AgyProcessPool({
+			spawnProcess,
+			disableAccountWatch: true,
+			idleStopMs: 60_000,
+		});
+		const starter = pool.createTransportStarter();
+
+		const hostA = new AgyAcpHost({
+			startTransport: starter,
+			disableAccountWatch: true,
+			requireToolAnnouncement: false,
+		});
+		const hostB = new AgyAcpHost({
+			startTransport: starter,
+			disableAccountWatch: true,
+			requireToolAnnouncement: false,
+		});
+
+		const sharedTools = [
+			{
+				name: "echo_tool",
+				description: "Echo input",
+				parameters: { type: "object", properties: { tag: { type: "string" } } } as never,
+			},
+		];
+		const ctxA: Context = { systemPrompt: "Agent A", messages: [userMessage("call A")], tools: sharedTools };
+		const ctxB: Context = { systemPrompt: "Agent B", messages: [userMessage("call B")], tools: sharedTools };
+
+		const streamA = new FakeStream();
+		const streamB = new FakeStream();
+
+		// Launch BOTH hosts simultaneously -> single-flight spawn must create only 1 backing process!
+		const stepA = hostA.step(TEST_MODEL, ctxA, { cwd: "/tmp" } as never, streamA as unknown as AssistantMessageEventStream);
+		const stepB = hostB.step(TEST_MODEL, ctxB, { cwd: "/tmp" } as never, streamB as unknown as AssistantMessageEventStream);
+
+		// Wait for both prompts to land on process #1
+		while (records.length === 0 || records[0]!.prompts.length < 2) {
+			await Bun.sleep(5);
+		}
+		expect(records).toHaveLength(1);
+		const proc = records[0]!;
+		const sidA = proc.prompts[0]!.sessionId;
+		const sidB = proc.prompts[1]!.sessionId;
+		expect(sidA).not.toBe(sidB);
+
+		// Route MCP tool calls concurrently to each host by conversationId
+		const callA = proc.invokeTool("echo_tool", { tag: "from-A" }, sidA);
+		const callB = proc.invokeTool("echo_tool", { tag: "from-B" }, sidB);
+
+		await Promise.all([stepA, stepB]);
+
+		expect(streamA.finalMessage?.stopReason).toBe("toolUse");
+		expect(streamB.finalMessage?.stopReason).toBe("toolUse");
+		const tcA = streamA.finalMessage?.content.find(c => c.type === "toolCall");
+		const tcB = streamB.finalMessage?.content.find(c => c.type === "toolCall");
+		expect((tcA as { arguments?: Record<string, unknown> })?.arguments).toEqual({ tag: "from-A" });
+		expect((tcB as { arguments?: Record<string, unknown> })?.arguments).toEqual({ tag: "from-B" });
+
+		await Promise.all([hostA.dispose(), hostB.dispose()]);
+		await Promise.all([callA, callB]);
+		pool.dispose();
+	});
+
+	test("isolates distinct toolsKeys onto separate backing processes (no cross-session MCP leakage)", async () => {
+		const { records, spawnProcess } = createMockProcessFactory();
+		const pool = new AgyProcessPool({
+			spawnProcess,
+			disableAccountWatch: true,
+		});
+		const starter = pool.createTransportStarter();
+
+		const readOnlyHost = new AgyAcpHost({ startTransport: starter, disableAccountWatch: true });
+		const writeHost = new AgyAcpHost({ startTransport: starter, disableAccountWatch: true });
+
+		const readCtx: Context = {
+			systemPrompt: "Scout",
+			messages: [userMessage("hi")],
+			tools: [{ name: "read", description: "Read", parameters: { type: "object", properties: {} } as never }],
+		};
+		const writeCtx: Context = {
+			systemPrompt: "Main",
+			messages: [userMessage("hi")],
+			tools: [
+				{ name: "read", description: "Read", parameters: { type: "object", properties: {} } as never },
+				{ name: "bash", description: "Bash", parameters: { type: "object", properties: {} } as never },
+			],
+		};
+
+		const s1 = new FakeStream();
+		const s2 = new FakeStream();
+		const p1 = readOnlyHost.step(TEST_MODEL, readCtx, { cwd: "/tmp" } as never, s1 as unknown as AssistantMessageEventStream);
+		const p2 = writeHost.step(TEST_MODEL, writeCtx, { cwd: "/tmp" } as never, s2 as unknown as AssistantMessageEventStream);
+
+		while (records.length < 2 || records[0]!.prompts.length === 0 || records[1]!.prompts.length === 0) {
+			await Bun.sleep(5);
+		}
+		expect(records).toHaveLength(2);
+
+		for (const rec of records) {
+			const prompt = rec.prompts[0]!;
+			rec.emitUpdate({
+				sessionId: prompt.sessionId,
+				update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } },
+			});
+			prompt.resolve({ stopReason: "end_turn" });
+		}
+		await Promise.all([p1, p2]);
+		await Promise.all([readOnlyHost.dispose(), writeHost.dispose()]);
+		pool.dispose();
+	});
+
+	test("revives an idle subagent via session/resume on the existing shared process without spawning a second process", async () => {
+		const clock = new VirtualClock();
+		const { records, spawnProcess } = createMockProcessFactory();
+		const pool = new AgyProcessPool({
+			spawnProcess,
+			disableAccountWatch: true,
+			idleStopMs: 300_000,
+			schedule: clock.schedule,
+		});
+		const starter = pool.createTransportStarter();
+
+		const subHost1 = new AgyAcpHost({
+			startTransport: starter,
+			disableAccountWatch: true,
+			idleStopMs: 60_000,
+			schedule: clock.schedule,
+		});
+		const msg1 = userMessage("first subagent task");
+		const s1 = new FakeStream();
+		const run1 = subHost1.step(TEST_MODEL, { systemPrompt: "Sub", messages: [msg1] }, { cwd: "/tmp" } as never, s1 as unknown as AssistantMessageEventStream);
+		while (records.length === 0 || records[0]!.prompts.length === 0) await Bun.sleep(5);
+		const sid1 = records[0]!.prompts[0]!.sessionId;
+		records[0]!.emitUpdate({
+			sessionId: sid1,
+			update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "done 1" } },
+		});
+		records[0]!.prompts[0]!.resolve({ stopReason: "end_turn" });
+		await run1;
+
+		// Subagent goes idle and releases its lease after 60s, but pool stays warm (300s idle)
+		clock.advance(60_000);
+		expect(records[0]!.closed).toBe(false);
+		expect(records[0]!.closedSessions).toContain(sid1);
+
+		// Revive subagent in a brand-new AgyAcpHost carrying the saved assistant providerPayload
+		const subHost2 = new AgyAcpHost({
+			startTransport: starter,
+			disableAccountWatch: true,
+			schedule: clock.schedule,
+		});
+		const s2 = new FakeStream();
+		const run2 = subHost2.step(
+			TEST_MODEL,
+			{ systemPrompt: "Sub", messages: [msg1, s1.finalMessage!, userMessage("follow up")] },
+			{ cwd: "/tmp" } as never,
+			s2 as unknown as AssistantMessageEventStream,
+		);
+		while (records[0]!.prompts.length < 2) await Bun.sleep(5);
+		expect(records).toHaveLength(1); // Still ONE backing process!
+		expect(records[0]!.resumeSessions).toEqual([sid1]);
+
+		records[0]!.emitUpdate({
+			sessionId: sid1,
+			update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "done 2" } },
+		});
+		records[0]!.prompts[1]!.resolve({ stopReason: "end_turn" });
+		await run2;
+
+		await Promise.all([subHost1.dispose(), subHost2.dispose()]);
+		// Pool reaps idle backing process after pool idleStopMs
+		clock.advance(300_000);
+		expect(records[0]!.closed).toBe(true);
+		pool.dispose();
+	});
+});
+
+describe("429 / auth recovery, poisoned session invalidation, and graceful shared retirement", () => {
+	test("host hitting 429 retires shared process without killing active sibling, poisons failed conversationId, and retries on fresh process", async () => {
+		let currentFp: AgyAccountFingerprint = { id: "acct-1", email: "one@example.com" };
+		let probeCalls = 0;
+		const monitor = new AgyAccountMonitor({
+			disableFsWatch: true,
+			keyringPollMs: 0,
+			readFingerprint: async () => {
+				probeCalls++;
+				return currentFp;
+			},
+		});
+		await monitor.probe();
+		const baselineProbes = probeCalls;
+
+		const { records, spawnProcess } = createMockProcessFactory();
+		const pool = new AgyProcessPool({
+			spawnProcess,
+			accountMonitor: monitor,
+		});
+		const starter = pool.createTransportStarter();
+
+		const hostA = new AgyAcpHost({ startTransport: starter, accountMonitor: monitor });
+		const hostB = new AgyAcpHost({ startTransport: starter, accountMonitor: monitor });
+
+		// Turn 1 on hostA succeeds so hostA has a resumable providerPayload conversationId
+		const u1 = userMessage("hello A");
+		const sA1 = new FakeStream();
+		const rA1 = hostA.step(TEST_MODEL, { systemPrompt: "S", messages: [u1] }, { cwd: "/tmp" } as never, sA1 as unknown as AssistantMessageEventStream);
+		while (records.length === 0 || records[0]!.prompts.length < 1) await Bun.sleep(5);
+		const sidA = records[0]!.prompts[0]!.sessionId;
+		records[0]!.emitUpdate({
+			sessionId: sidA,
+			update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "hi A" } },
+		});
+		records[0]!.prompts[0]!.resolve({ stopReason: "end_turn" });
+		await rA1;
+
+		// Turn 2: hostA and hostB run concurrently on Process #1
+		const uA2 = userMessage("next A");
+		const sA2 = new FakeStream();
+		const sB1 = new FakeStream();
+		const rA2 = hostA.step(
+			TEST_MODEL,
+			{ systemPrompt: "S", messages: [u1, sA1.finalMessage!, uA2] },
+			{ cwd: "/tmp" } as never,
+			sA2 as unknown as AssistantMessageEventStream,
+		);
+		const rB1 = hostB.step(
+			TEST_MODEL,
+			{ systemPrompt: "S", messages: [userMessage("hello B")] },
+			{ cwd: "/tmp" } as never,
+			sB1 as unknown as AssistantMessageEventStream,
+		);
+		while (records[0]!.prompts.length < 3) await Bun.sleep(5);
+		expect(records).toHaveLength(1);
+		const promptA2 = records[0]!.prompts[1]!;
+		const promptB1 = records[0]!.prompts[2]!;
+
+		// hostA hits live 429 API error while hostB is still streaming!
+		records[0]!.emitUpdate({
+			sessionId: promptA2.sessionId,
+			update: {
+				sessionUpdate: "agent_message_chunk",
+				content: { type: "text", text: "⚠️ API error (attempt 1): RESOURCE_EXHAUSTED code 429" },
+			},
+		});
+		promptA2.resolve({ stopReason: "cancelled" });
+		await rA2;
+
+		expect(sA2.finalMessage?.stopReason).toBe("error");
+		expect(sA2.finalMessage?.errorMessage).toContain("429");
+		// Immediate account probe was triggered (did not wait for 5s keyring timer)
+		expect(probeCalls).toBeGreaterThan(baselineProbes);
+		// Process #1 was retired from pool, NOT killed yet because hostB is still active!
+		expect(records[0]!.closed).toBe(false);
+		expect(pool.activeProcessCount).toBe(0);
+		expect(pool.retiringProcessCount).toBe(1);
+
+		// hostA retries IMMEDIATELY -> spawns Process #2 and uses fresh replay (does NOT resume poisoned sidA!)
+		const sA3 = new FakeStream();
+		const rA3 = hostA.step(
+			TEST_MODEL,
+			{ systemPrompt: "S", messages: [u1, sA1.finalMessage!, uA2] },
+			{ cwd: "/tmp" } as never,
+			sA3 as unknown as AssistantMessageEventStream,
+		);
+		while (records.length < 2 || records[1]!.prompts.length < 1) await Bun.sleep(5);
+		expect(records).toHaveLength(2);
+		expect(records[1]!.resumeSessions).toHaveLength(0);
+		expect(records[1]!.newSessions).toHaveLength(1);
+
+		// Complete hostB on Process #1 -> Process #1 self-terminates immediately upon hostB's turn end!
+		records[0]!.emitUpdate({
+			sessionId: promptB1.sessionId,
+			update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "B finished cleanly" } },
+		});
+		promptB1.resolve({ stopReason: "end_turn" });
+		await rB1;
+		expect(sB1.finalMessage?.stopReason).toBe("stop");
+		expect(records[0]!.closed).toBe(true);
+		expect(pool.retiringProcessCount).toBe(0);
+
+		// Complete hostA's retry on Process #2
+		const pA3 = records[1]!.prompts[0]!;
+		records[1]!.emitUpdate({
+			sessionId: pA3.sessionId,
+			update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "recovered A" } },
+		});
+		pA3.resolve({ stopReason: "end_turn" });
+		await rA3;
+		expect(sA3.finalMessage?.stopReason).toBe("stop");
+
+		await Promise.all([hostA.dispose(), hostB.dispose()]);
+		pool.dispose();
+		monitor.dispose();
+	});
+
+	test("idle sibling host releases its lease immediately when backing process retires", async () => {
+		const { records, spawnProcess } = createMockProcessFactory();
+		const pool = new AgyProcessPool({
+			spawnProcess,
+			disableAccountWatch: true,
+		});
+		const starter = pool.createTransportStarter();
+
+		const idleSibling = new AgyAcpHost({ startTransport: starter, disableAccountWatch: true });
+		const s1 = new FakeStream();
+		const r1 = idleSibling.step(
+			TEST_MODEL,
+			{ systemPrompt: "S", messages: [userMessage("hi")] },
+			{ cwd: "/tmp" } as never,
+			s1 as unknown as AssistantMessageEventStream,
+		);
+		while (records.length === 0 || records[0]!.prompts.length < 1) await Bun.sleep(5);
+		records[0]!.emitUpdate({
+			sessionId: records[0]!.prompts[0]!.sessionId,
+			update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } },
+		});
+		records[0]!.prompts[0]!.resolve({ stopReason: "end_turn" });
+		await r1;
+		expect(records[0]!.closed).toBe(false);
+
+		// Graceful retire while idleSibling is parked between turns -> releases immediately
+		pool.retireAll();
+		expect(records[0]!.closed).toBe(true);
+		expect(pool.activeProcessCount).toBe(0);
+		expect(pool.retiringProcessCount).toBe(0);
+
+		await idleSibling.dispose();
+		pool.dispose();
+	});
+
+	test("account switch force-kills EVEN busy and parked-on-tool pooled processes immediately (zero old-account survivors)", async () => {
+		let fp: AgyAccountFingerprint = { id: "acct-A", email: "a@example.com" };
+		const monitor = new AgyAccountMonitor({
+			disableFsWatch: true,
+			keyringPollMs: 0,
+			readFingerprint: async () => fp,
+		});
+		await monitor.probe();
+
+		const { records, spawnProcess } = createMockProcessFactory();
+		const pool = new AgyProcessPool({
+			spawnProcess,
+			accountMonitor: monitor,
+		});
+		const starter = pool.createTransportStarter();
+
+		const busyHost = new AgyAcpHost({
+			startTransport: starter,
+			accountMonitor: monitor,
+			requireToolAnnouncement: false,
+		});
+		const parkedHost = new AgyAcpHost({
+			startTransport: starter,
+			accountMonitor: monitor,
+			requireToolAnnouncement: false,
+		});
+
+		const tools = [
+			{
+				name: "long_tool",
+				description: "Long tool",
+				parameters: { type: "object", properties: {} } as never,
+			},
+		];
+
+		// parkedHost yields a toolCall and sits parked waiting for OMP to finish executing the tool
+		const sParked = new FakeStream();
+		const pParked = parkedHost.step(
+			TEST_MODEL,
+			{ systemPrompt: "P", messages: [userMessage("run tool")], tools },
+			{ cwd: "/tmp" } as never,
+			sParked as unknown as AssistantMessageEventStream,
+		);
+		while (records.length === 0 || records[0]!.prompts.length < 1) await Bun.sleep(5);
+		const parkedSid = records[0]!.prompts[0]!.sessionId;
+		const mcpCall = records[0]!.invokeTool("long_tool", {}, parkedSid);
+		await pParked;
+		expect(sParked.finalMessage?.stopReason).toBe("toolUse");
+
+		// busyHost is actively mid-stream on the SAME backing process #1
+		const sBusy = new FakeStream();
+		const pBusy = busyHost.step(
+			TEST_MODEL,
+			{ systemPrompt: "B", messages: [userMessage("stream")], tools },
+			{ cwd: "/tmp" } as never,
+			sBusy as unknown as AssistantMessageEventStream,
+		);
+		while (records[0]!.prompts.length < 2) await Bun.sleep(5);
+		expect(records).toHaveLength(1);
+		expect(records[0]!.closed).toBe(false);
+
+		// External account switch happens while one host is busy and another is parked on a tool!
+		fp = { id: "acct-B", email: "b@example.com" };
+		await monitor.probe();
+
+		// ZERO surviving old-account processes: Process #1 MUST be killed immediately!
+		expect(records[0]!.closed).toBe(true);
+		expect(pool.activeProcessCount).toBe(0);
+		expect(pool.retiringProcessCount).toBe(0);
+
+		await pBusy;
+		await mcpCall;
+		expect(sBusy.finalMessage?.stopReason).toBe("error");
+		expect(sBusy.finalMessage?.errorMessage).toContain("connection reset");
+
+		// Next turn on parkedHost (delivering toolResult) spawns Process #2 cleanly under new account!
+		const sParkedNext = new FakeStream();
+		const toolCallBlock = sParked.finalMessage!.content.find(c => c.type === "toolCall") as { id: string; name: string };
+		const pParkedNext = parkedHost.step(
+			TEST_MODEL,
+			{
+				systemPrompt: "P",
+				messages: [
+					userMessage("run tool"),
+					sParked.finalMessage!,
+					{
+						role: "toolResult",
+						toolCallId: toolCallBlock.id,
+						toolName: toolCallBlock.name,
+						content: [{ type: "text", text: "tool done" }],
+						isError: false,
+						timestamp: Date.now(),
+					} as Message,
+				],
+				tools,
+			},
+			{ cwd: "/tmp" } as never,
+			sParkedNext as unknown as AssistantMessageEventStream,
+		);
+		while (records.length < 2 || records[1]!.prompts.length < 1) await Bun.sleep(5);
+		expect(records).toHaveLength(2);
+		expect(records[1]!.resumeSessions).toHaveLength(0);
+		const p2 = records[1]!.prompts[0]!;
+		records[1]!.emitUpdate({
+			sessionId: p2.sessionId,
+			update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "finished on acct B" } },
+		});
+		p2.resolve({ stopReason: "end_turn" });
+		await pParkedNext;
+		expect(sParkedNext.finalMessage?.stopReason).toBe("stop");
+
+		await Promise.all([busyHost.dispose(), parkedHost.dispose()]);
+		pool.dispose();
+		monitor.dispose();
+	});
+});
+
+describe("IsolatedAgyAgentPool account-switch and 429/quota hardening", () => {
+	function createFakeIsolatedTransportFactory(
+		onPrompt: (
+			sessionId: string,
+			emit: (ev: AcpSessionUpdate) => void,
+			promptText: string,
+			transportIndex: number,
+		) => Promise<AcpPromptResponse>,
+	) {
+		const transports: Array<{ index: number; killed: boolean; closed: boolean; cancelled: string[] }> = [];
+		const spawnTransport = async (): Promise<IsolatedLiveTransport> => {
+			const index = transports.length + 1;
+			const state = { index, killed: false, closed: false, cancelled: [] as string[] };
+			transports.push(state);
+			let handler: ((ev: AcpSessionUpdate) => void) | undefined;
+			const closeDeferred = Promise.withResolvers<Error>();
+			let sidCounter = 0;
+
+			return {
+				client: {
+					get closed() {
+						return state.closed;
+					},
+					initialize: async () => ({}),
+					newSession: async () => ({ sessionId: `iso-t${index}-s${++sidCounter}`, configOptions: [] }),
+					setConfigOption: async () => ({}),
+					prompt: async p => {
+						const text = String((p.prompt[0] as { text?: string })?.text ?? "");
+						return onPrompt(p.sessionId, ev => handler?.(ev), text, index);
+					},
+					cancel: async p => {
+						state.cancelled.push(p.sessionId);
+					},
+					closeSession: async () => {},
+					close: () => {
+						state.closed = true;
+						closeDeferred.resolve(new Error("closed"));
+					},
+				},
+				kill: () => {
+					state.killed = true;
+					state.closed = true;
+				},
+				setUpdateHandler: h => {
+					handler = h;
+				},
+				onClosePromise: closeDeferred.promise,
+			};
+		};
+		return { transports, spawnTransport };
+	}
+
+	test("force-kills warm and busy transports immediately on account switch (zero old-account survivors)", async () => {
+		let fp: AgyAccountFingerprint = { id: "acct-1", email: "a@example.com" };
+		const monitor = new AgyAccountMonitor({
+			disableFsWatch: true,
+			keyringPollMs: 0,
+			readFingerprint: async () => fp,
+		});
+		await monitor.probe();
+
+		const holdTurn2 = Promise.withResolvers<void>();
+		const { transports, spawnTransport } = createFakeIsolatedTransportFactory(
+			async (sid, emit, promptText) => {
+				if (promptText === "hold") await holdTurn2.promise;
+				emit({
+					sessionId: sid,
+					update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `reply:${promptText}` } },
+				});
+				return { stopReason: "end_turn" };
+			},
+		);
+
+		const pool = new IsolatedAgyAgentPool(
+			{ name: "test-iso", description: "test", tools: ["search_web"] },
+			{ accountMonitor: monitor, spawnTransport, idleStopMs: 60_000 },
+		);
+
+		// Turn 1 warms transport #1
+		const r1 = await pool.runTurn({ promptText: "t1" });
+		expect(r1.text).toBe("reply:t1");
+		expect(transports).toHaveLength(1);
+		expect(transports[0]!.killed).toBe(false);
+
+		// Switch account while IDLE -> transport #1 must be killed immediately
+		fp = { id: "acct-2", email: "b@example.com" };
+		await monitor.probe();
+		expect(transports[0]!.killed).toBe(true);
+
+		// Turn 2 spawns transport #2 and holds mid-flight
+		const r2Promise = pool.runTurn({ promptText: "hold" });
+		while (transports.length < 2) await Bun.sleep(5);
+
+		// Switch account while BUSY -> transport #2 MUST ALSO be killed immediately (zero old-account survivors!)
+		fp = { id: "acct-3", email: "c@example.com" };
+		await monitor.probe();
+		expect(transports[1]!.killed).toBe(true);
+
+		holdTurn2.resolve();
+		await r2Promise.catch(() => undefined);
+
+		// Turn 3 spawns fresh transport #3 under acct-3
+		const r3 = await pool.runTurn({ promptText: "t3" });
+		expect(r3.text).toBe("reply:t3");
+		expect(transports).toHaveLength(3);
+
+		pool.dispose();
+		monitor.dispose();
+	});
+
+	test("intercepts live 429 API error and trailing quota warning, throws RateLimitError, destroys warm transport, and probes account monitor", async () => {
+		let probeCalls = 0;
+		const monitor = new AgyAccountMonitor({
+			disableFsWatch: true,
+			keyringPollMs: 0,
+			readFingerprint: async () => {
+				probeCalls++;
+				return { id: "acct-1" };
+			},
+		});
+		await monitor.probe();
+
+		const { transports, spawnTransport } = createFakeIsolatedTransportFactory(
+			async (sid, emit, promptText) => {
+				if (promptText === "stream-429") {
+					emit({
+						sessionId: sid,
+						update: {
+							sessionUpdate: "agent_message_chunk",
+							content: { type: "text", text: "⚠️ API error (attempt 1): RESOURCE_EXHAUSTED code 429" },
+						},
+					});
+					return { stopReason: "cancelled" };
+				}
+				if (promptText === "trailing-quota") {
+					emit({
+						sessionId: sid,
+						update: {
+							sessionUpdate: "agent_message_chunk",
+							content: { type: "text", text: "⚠️ Quota reached for this model" },
+						},
+					});
+					return { stopReason: "end_turn" };
+				}
+				emit({
+					sessionId: sid,
+					update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } },
+				});
+				return { stopReason: "end_turn" };
+			},
+		);
+
+		const pool = new IsolatedAgyAgentPool(
+			{ name: "test-iso-err", description: "test", tools: ["search_web"] },
+			{ accountMonitor: monitor, spawnTransport, idleStopMs: 60_000 },
+		);
+
+		const probesBefore = probeCalls;
+		await expect(pool.runTurn({ promptText: "stream-429" })).rejects.toBeInstanceOf(RateLimitError);
+		expect(transports[0]!.killed).toBe(true);
+		expect(transports[0]!.cancelled.length).toBeGreaterThan(0);
+		expect(probeCalls).toBeGreaterThan(probesBefore);
+
+		await expect(pool.runTurn({ promptText: "trailing-quota" })).rejects.toBeInstanceOf(RateLimitError);
+		expect(transports[1]!.killed).toBe(true);
+
+		// Next turn spawns fresh transport #3 and succeeds
+		const ok = await pool.runTurn({ promptText: "good" });
+		expect(ok.text).toBe("ok");
+		expect(transports).toHaveLength(3);
+
+		pool.dispose();
+		monitor.dispose();
+	});
+});
+
+describe("killProcessTree", () => {
+	test("terminates both detached parent and spawned grandchild on POSIX", async () => {
+		if (process.platform === "win32") return;
+		const spawnOpts = detachedSpawnOption();
+		const proc = Bun.spawn(["sh", "-c", "sleep 30 & echo $!; wait"], {
+			stdout: "pipe",
+			stderr: "pipe",
+			...spawnOpts,
+		});
+		const reader = proc.stdout.getReader();
+		const { value } = await reader.read();
+		reader.releaseLock();
+		const childPid = Number(new TextDecoder().decode(value).trim());
+		const isAlive = (pid: number): boolean => {
+			try {
+				process.kill(pid, 0);
+				return true;
+			} catch {
+				return false;
+			}
+		};
+		expect(childPid).toBeGreaterThan(0);
+		expect(isAlive(childPid)).toBe(true);
+
+		killProcessTree(proc, Boolean(spawnOpts.detached));
+		await proc.exited;
+		await Bun.sleep(50);
+		expect(isAlive(childPid)).toBe(false);
+	});
+});

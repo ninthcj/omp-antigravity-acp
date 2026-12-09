@@ -20,6 +20,7 @@ import type {
 } from "../src/acp-client.ts";
 import {
 	AgyAcpHost,
+	ConversationTailTracker,
 	type AcpClientLike,
 	type AgyTransport,
 	type StartTransportParams,
@@ -91,6 +92,7 @@ interface MockTransportRecord {
 	readonly params: StartTransportParams;
 	readonly newSessionCalls: Array<{ cwd: string; systemPrompt?: string }>;
 	readonly loadSessionCalls: Array<{ sessionId: string; cwd: string; systemPrompt?: string }>;
+	readonly forkSessionCalls: Array<{ sessionId: string; cwd: string; systemPrompt?: string }>;
 	readonly closeSessionCalls: string[];
 	readonly cancelCalls: string[];
 	readonly setConfigCalls: Array<{ sessionId: string; configId: string; value: string }>;
@@ -103,6 +105,9 @@ interface MockTransportRecord {
 
 interface MockHarnessOptions {
 	failLoadSession?: boolean;
+	failForkSession?: boolean;
+	omitForkSession?: boolean;
+	forkReturnsSameId?: boolean;
 	hangInitialize?: boolean;
 	onStartTransportEnter?: () => void;
 	onPrompt?: (
@@ -161,6 +166,7 @@ function createMockTransportFactory(options: MockHarnessOptions = {}) {
 			params,
 			newSessionCalls: [],
 			loadSessionCalls: [],
+			forkSessionCalls: [],
 			closeSessionCalls: [],
 			cancelCalls: [],
 			setConfigCalls: [],
@@ -200,6 +206,28 @@ function createMockTransportFactory(options: MockHarnessOptions = {}) {
 				}
 				return { sessionId: req.sessionId, configOptions: DEFAULT_CONFIG_OPTIONS };
 			},
+			...(options.omitForkSession
+				? {}
+				: {
+						async forkSession(req: {
+							sessionId: string;
+							cwd: string;
+							systemPrompt?: string;
+						}): Promise<AcpSessionInfo> {
+							record.forkSessionCalls.push(req);
+							if (options.failForkSession) {
+								const err = new Error("Method not found") as Error & { code?: number };
+								err.code = -32601;
+								throw err;
+							}
+							if (options.forkReturnsSameId) {
+								return { sessionId: req.sessionId, configOptions: DEFAULT_CONFIG_OPTIONS };
+							}
+							sessionCounter++;
+							const forkedId = `22222222-2222-4222-8222-${String(sessionCounter).padStart(12, "0")}`;
+							return { sessionId: forkedId, configOptions: DEFAULT_CONFIG_OPTIONS };
+						},
+					}),
 			async closeSession(req) {
 				record.closeSessionCalls.push(req.sessionId);
 			},
@@ -697,7 +725,7 @@ describe("AgyAcpHost integration suite (8 failure modes)", () => {
 		}
 	});
 
-	test("6. defers account switch during active turn, restarts transport on next turn, and refuses cross-account checkpoint", async () => {
+	test("6. immediately kills old-account transport on mid-turn account switch and restarts fresh on new account without cross-account resume", async () => {
 		const geminiDir = await mkdtemp(path.join(tmpdir(), "omp-agy-host-acct-"));
 		await mkdir(path.join(geminiDir, "antigravity-cli", "conversations"), { recursive: true });
 		const clock = new VirtualClock();
@@ -712,12 +740,15 @@ describe("AgyAcpHost integration suite (8 failure modes)", () => {
 			}),
 		});
 
+		let promptCount = 0;
 		const { startTransport, transports } = createMockTransportFactory({
 			async onPrompt(transport, call) {
-				if (transport.index === 0) {
-					// Simulate external account switch mid-turn!
+				promptCount++;
+				if (promptCount === 2) {
+					// Simulate external account switch mid-turn on turn 2!
 					currentSub = "sub:acct-B";
 					await monitor.probe();
+					return;
 				}
 				transport.emitUpdate(call.sessionId, {
 					sessionUpdate: "agent_message_chunk",
@@ -735,18 +766,24 @@ describe("AgyAcpHost integration suite (8 failure modes)", () => {
 		});
 		try {
 			await monitor.probe();
+			// Turn 1 succeeds under acct A and emits acct A providerPayload
 			const m0 = userMsg("hello acct A", 1);
 			const a1 = await runStep(host, { systemPrompt: "sys", messages: [m0] });
-			// Turn 1 finished cleanly despite mid-turn account switch!
 			expect(a1.stopReason).toBe("stop");
 			expect(transports.length).toBe(1);
+			expect(transports[0]?.closed).toBe(false);
 
-			// Turn 2 must restart transport under new account AND NOT load acct A's checkpoint!
+			// Turn 2 encounters an account switch mid-turn -> old-account process MUST be killed immediately!
 			const m1 = userMsg("hello acct B", 3);
-			const a2 = await runStep(host, { systemPrompt: "sys", messages: [m0, a1, m1] });
-			expect(a2.stopReason).toBe("stop");
-			expect(transports.length).toBe(2);
+			const a2Failed = await runStep(host, { systemPrompt: "sys", messages: [m0, a1, m1] });
+			expect(a2Failed.stopReason).toBe("error");
+			expect(a2Failed.errorMessage).toContain("connection reset");
 			expect(transports[0]?.closed).toBe(true);
+
+			// Retry of turn 2 restarts fresh under new account AND refuses acct A's checkpoint!
+			const a2Retry = await runStep(host, { systemPrompt: "sys", messages: [m0, a1, m1] });
+			expect(a2Retry.stopReason).toBe("stop");
+			expect(transports.length).toBe(2);
 			expect(transports[1]?.loadSessionCalls.length).toBe(0);
 			expect(transports[1]?.newSessionCalls.length).toBe(1);
 			// Replay checkpoint MUST stay in USER_INPUT (never injected into systemPrompt)
@@ -1185,6 +1222,282 @@ describe("AgyAcpHost integration suite (8 failure modes)", () => {
 		} finally {
 			await host1.dispose();
 			await host2.dispose();
+		}
+	});
+
+	test("12. forks committed parent conversation for ephemeral side turns and /fork without mutating parent, and resumes forked session on subsequent turns", async () => {
+		const clock = new VirtualClock();
+		const tracker = new ConversationTailTracker();
+
+		const { startTransport, transports } = createMockTransportFactory({
+			onPrompt(transport, call) {
+				transport.emitUpdate(call.sessionId, {
+					sessionUpdate: "agent_message_chunk",
+					content: { type: "text", text: `Reply from ${call.sessionId}` },
+				});
+				call.resolve({ stopReason: "end_turn" });
+			},
+		});
+
+		const mainHost = new AgyAcpHost({
+			startTransport,
+			schedule: clock.schedule,
+			disableAccountWatch: true,
+			conversationTailTracker: tracker,
+		});
+		const ephemeralHost = new AgyAcpHost({
+			startTransport,
+			schedule: clock.schedule,
+			disableAccountWatch: true,
+			conversationTailTracker: tracker,
+			ephemeral: true,
+		});
+		const forkedSessionHost = new AgyAcpHost({
+			startTransport,
+			schedule: clock.schedule,
+			disableAccountWatch: true,
+			conversationTailTracker: tracker,
+		});
+		const forkedRestartedHost = new AgyAcpHost({
+			startTransport,
+			schedule: clock.schedule,
+			disableAccountWatch: true,
+			conversationTailTracker: tracker,
+		});
+
+		try {
+			// Main session turn 1 commits with ownerSessionId="omp-main"
+			const u1 = userMsg("Remember KEY=LOTUS", 1);
+			const a1 = await runStep(
+				mainHost,
+				{ systemPrompt: "main sys", messages: [u1] },
+				{ sessionId: "omp-main" },
+			);
+			expect(a1.stopReason).toBe("stop");
+			const mainPayload = (
+				a1 as unknown as { providerPayload?: { conversationId: string; ownerSessionId?: string } }
+			).providerPayload;
+			expect(mainPayload?.ownerSessionId).toBe("omp-main");
+			const mainConvId = mainPayload!.conversationId;
+
+			// 12a. Ephemeral side turn (recap / composer-prediction, toolChoice !== "none") forks mainConvId,
+			// sends ONLY the new prompt (no replay), omits providerPayload, and closes the forked session!
+			const ephRes = await runStep(
+				ephemeralHost,
+				{ systemPrompt: "main sys", messages: [u1, a1, userMsg("Summarize progress", 2)] },
+				{ sessionId: "omp-main:side:123", parentSessionId: "omp-main" } as Parameters<AgyAcpHost["step"]>[2],
+			);
+			expect(ephRes.stopReason).toBe("stop");
+			expect((ephRes as unknown as { providerPayload?: unknown }).providerPayload).toBeUndefined();
+			expect(transports[1]?.loadSessionCalls.length).toBe(0);
+			expect(transports[1]?.newSessionCalls.length).toBe(0);
+			expect(transports[1]?.forkSessionCalls.length).toBe(1);
+			expect(transports[1]?.forkSessionCalls[0]?.sessionId).toBe(mainConvId);
+			expect(JSON.stringify(transports[1]?.prompts[0]?.prompt)).toContain("Summarize progress");
+			expect(JSON.stringify(transports[1]?.prompts[0]?.prompt)).not.toContain("<conversation-checkpoint>");
+			const ephForkId = transports[1]!.prompts[0]!.sessionId;
+			expect(ephForkId).not.toBe(mainConvId);
+			expect(transports[1]?.closeSessionCalls).toContain(ephForkId);
+
+			// 12b. OMP /fork (different ownerSessionId="omp-fork-B") forks mainConvId via session/fork
+			// and records its OWN distinct conversationId + ownerSessionId="omp-fork-B"
+			const uFork1 = userMsg("Branch into plan B", 3);
+			const aFork1 = await runStep(
+				forkedSessionHost,
+				{ systemPrompt: "main sys", messages: [u1, a1, uFork1] },
+				{ sessionId: "omp-fork-B" },
+			);
+			expect(aFork1.stopReason).toBe("stop");
+			const forkPayload = (
+				aFork1 as unknown as { providerPayload?: { conversationId: string; ownerSessionId?: string } }
+			).providerPayload;
+			expect(forkPayload?.ownerSessionId).toBe("omp-fork-B");
+			expect(forkPayload?.conversationId).toBeDefined();
+			expect(forkPayload?.conversationId).not.toBe(mainConvId);
+			expect(transports[2]?.forkSessionCalls.length).toBe(1);
+			expect(transports[2]?.forkSessionCalls[0]?.sessionId).toBe(mainConvId);
+			expect(transports[2]?.loadSessionCalls.length).toBe(0);
+
+			// 12c. Restarted host for "omp-fork-B" resumes its OWN forked conversationId (does NOT re-fork!)
+			const aFork2 = await runStep(
+				forkedRestartedHost,
+				{ systemPrompt: "main sys", messages: [u1, a1, uFork1, aFork1, userMsg("Continue plan B", 4)] },
+				{ sessionId: "omp-fork-B" },
+			);
+			expect(aFork2.stopReason).toBe("stop");
+			expect(transports[3]?.forkSessionCalls.length).toBe(0);
+			expect(transports[3]?.loadSessionCalls.length).toBe(1);
+			expect(transports[3]?.loadSessionCalls[0]?.sessionId).toBe(forkPayload!.conversationId);
+		} finally {
+			await mainHost.dispose();
+			await ephemeralHost.dispose();
+			await forkedSessionHost.dispose();
+			await forkedRestartedHost.dispose();
+		}
+	});
+
+	test("13. guards session/fork against in-flight/parked or advanced parents, and falls back to fresh replay on fork error without dropping healthy transport", async () => {
+		const clock = new VirtualClock();
+		const tracker = new ConversationTailTracker();
+
+		// 13a. While mainHost is parked mid-tool-call (inflight), ephemeral turn MUST NOT fork; uses fresh replay
+		let callCount = 0;
+		const { startTransport: startParked, transports: parkedTransports } = createMockTransportFactory({
+			async onPrompt(transport, call) {
+				callCount++;
+				if (callCount === 1) {
+					transport.emitUpdate(call.sessionId, {
+						sessionUpdate: "tool_call",
+						title: "mcp_omp_read",
+					});
+					const out = await transport.callTool("read", { path: "a.ts" }, call.sessionId);
+					transport.emitUpdate(call.sessionId, {
+						sessionUpdate: "agent_message_chunk",
+						content: { type: "text", text: `Done: ${out.content[0]?.text ?? ""}` },
+					});
+					call.resolve({ stopReason: "end_turn" });
+					return;
+				}
+				transport.emitUpdate(call.sessionId, {
+					sessionUpdate: "agent_message_chunk",
+					content: { type: "text", text: "Side reply" },
+				});
+				call.resolve({ stopReason: "end_turn" });
+			},
+		});
+
+		const readTools = [
+			{
+				name: "read",
+				description: "Read file",
+				parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] } as never,
+			},
+		];
+		const mainHost = new AgyAcpHost({
+			startTransport: startParked,
+			schedule: clock.schedule,
+			disableAccountWatch: true,
+			conversationTailTracker: tracker,
+		});
+		const sideWhileParked = new AgyAcpHost({
+			startTransport: startParked,
+			schedule: clock.schedule,
+			disableAccountWatch: true,
+			conversationTailTracker: tracker,
+			ephemeral: true,
+		});
+		const staleForkHost = new AgyAcpHost({
+			startTransport: startParked,
+			schedule: clock.schedule,
+			disableAccountWatch: true,
+			conversationTailTracker: tracker,
+		});
+
+		try {
+			const u1 = userMsg("Read a.ts", 1);
+			const a1Tool = await runStep(
+				mainHost,
+				{ systemPrompt: "sys", messages: [u1], tools: readTools },
+				{ sessionId: "omp-main" },
+			);
+			expect(a1Tool.stopReason).toBe("toolUse");
+			const tc = a1Tool.content.find(b => b.type === "toolCall")!;
+			expect(tc.type).toBe("toolCall");
+
+			// Side turn arrives while mainHost is parked mid-tool -> must fall back to fresh replay, NOT fork!
+			const sideRes = await runStep(
+				sideWhileParked,
+				{ systemPrompt: "sys", messages: [u1, a1Tool, userMsg("btw?", 2)], tools: readTools },
+				{ sessionId: "omp-main:side:1", parentSessionId: "omp-main" } as Parameters<AgyAcpHost["step"]>[2],
+			);
+			expect(sideRes.stopReason).toBe("stop");
+			expect(parkedTransports[1]?.forkSessionCalls.length).toBe(0);
+			expect(parkedTransports[1]?.newSessionCalls.length).toBe(1);
+
+			// Main finishes turn 1 (commits D1) and then runs turn 2 (advances to D2)
+			const tr1 = toolResultMsg((tc as { id: string }).id, "read", [{ type: "text", text: "file-body" }], false, 3);
+			const a1Done = await runStep(
+				mainHost,
+				{ systemPrompt: "sys", messages: [u1, a1Tool, tr1], tools: readTools },
+				{ sessionId: "omp-main" },
+			);
+			expect(a1Done.stopReason).toBe("stop");
+
+			const u2 = userMsg("Second turn", 4);
+			const a2Done = await runStep(
+				mainHost,
+				{ systemPrompt: "sys", messages: [u1, a1Tool, tr1, a1Done, u2], tools: readTools },
+				{ sessionId: "omp-main" },
+			);
+			expect(a2Done.stopReason).toBe("stop");
+
+			// 13b. /fork anchored at Turn 1 (a1Done) AFTER main already advanced to Turn 2 (a2Done):
+			// tracker sees digest mismatch -> MUST NOT fork (would leak Turn 2), uses fresh replay instead!
+			const staleRes = await runStep(
+				staleForkHost,
+				{ systemPrompt: "sys", messages: [u1, a1Tool, tr1, a1Done, userMsg("Rewind fork", 5)], tools: readTools },
+				{ sessionId: "omp-fork-old" },
+			);
+			expect(staleRes.stopReason).toBe("stop");
+			expect(parkedTransports[2]?.forkSessionCalls.length).toBe(0);
+			expect(parkedTransports[2]?.newSessionCalls.length).toBe(1);
+			expect(JSON.stringify(parkedTransports[2]?.prompts[0]?.prompt)).toContain("Rewind fork");
+			expect(JSON.stringify(parkedTransports[2]?.prompts[0]?.prompt)).not.toContain("Second turn");
+		} finally {
+			await mainHost.dispose();
+			await sideWhileParked.dispose();
+			await staleForkHost.dispose();
+		}
+
+		// 13c. When session/fork fails with -32601 (older agy) or returns the same sessionId,
+		// host falls back cleanly to newSession + fresh replay on the SAME healthy transport!
+		for (const harnessOpts of [
+			{ failForkSession: true },
+			{ forkReturnsSameId: true },
+			{ omitForkSession: true },
+		]) {
+			const fallbackTracker = new ConversationTailTracker();
+			const { startTransport: startFb, transports: fbTransports } = createMockTransportFactory({
+				...harnessOpts,
+				onPrompt(transport, call) {
+					transport.emitUpdate(call.sessionId, {
+						sessionUpdate: "agent_message_chunk",
+						content: { type: "text", text: "Fallback OK" },
+					});
+					call.resolve({ stopReason: "end_turn" });
+				},
+			});
+			const parentHost = new AgyAcpHost({
+				startTransport: startFb,
+				schedule: clock.schedule,
+				disableAccountWatch: true,
+				conversationTailTracker: fallbackTracker,
+			});
+			const childHost = new AgyAcpHost({
+				startTransport: startFb,
+				schedule: clock.schedule,
+				disableAccountWatch: true,
+				conversationTailTracker: fallbackTracker,
+				ephemeral: true,
+			});
+			try {
+				const u1 = userMsg("Parent turn", 1);
+				const a1 = await runStep(parentHost, { systemPrompt: "sys", messages: [u1] }, { sessionId: "p1" });
+				const res = await runStep(
+					childHost,
+					{ systemPrompt: "sys", messages: [u1, a1, userMsg("Side question", 2)] },
+					{ sessionId: "p1:side:99", parentSessionId: "p1" } as Parameters<AgyAcpHost["step"]>[2],
+				);
+				expect(res.stopReason).toBe("stop");
+				// Only 2 transports total (1 for parent, 1 for child — child reused its healthy transport!)
+				expect(fbTransports.length).toBe(2);
+				expect(fbTransports[1]?.newSessionCalls.length).toBe(1);
+				expect(JSON.stringify(fbTransports[1]?.prompts[0]?.prompt)).toContain("Parent turn");
+				expect(JSON.stringify(fbTransports[1]?.prompts[0]?.prompt)).toContain("Side question");
+			} finally {
+				await parentHost.dispose();
+				await childHost.dispose();
+			}
 		}
 	});
 });

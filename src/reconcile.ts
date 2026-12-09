@@ -33,6 +33,7 @@ export interface AgyProviderPayload {
 	digest: string;
 	structureDigest?: string;
 	accountHash?: string;
+	ownerSessionId?: string;
 }
 
 export type AcpPromptBlock =
@@ -65,6 +66,7 @@ export type ReconcilePlan =
 			conversationId: string;
 			digest: string;
 			accountHash?: string;
+			ownerSessionId?: string;
 			input: Message[];
 	  }
 	| { kind: "fresh"; replay: Message[] };
@@ -397,6 +399,9 @@ function readAgyProviderPayload(msg: Message): AgyProviderPayload | undefined {
 		...(typeof payload.accountHash === "string" && payload.accountHash.length > 0
 			? { accountHash: payload.accountHash }
 			: {}),
+		...(typeof payload.ownerSessionId === "string" && payload.ownerSessionId.length > 0
+			? { ownerSessionId: payload.ownerSessionId }
+			: {}),
 	};
 }
 
@@ -468,6 +473,7 @@ export function reconcileConversation(
 			conversationId: payload.conversationId,
 			digest: payload.digest,
 			...(payload.accountHash ? { accountHash: payload.accountHash } : {}),
+			...(payload.ownerSessionId ? { ownerSessionId: payload.ownerSessionId } : {}),
 			input: tail,
 		};
 	}
