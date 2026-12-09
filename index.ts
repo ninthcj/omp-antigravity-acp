@@ -9,13 +9,17 @@ import {
 } from "@oh-my-pi/pi-ai";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import { AgyAcpHost, isEphemeralRequest, type CostCalculator } from "./src/host.ts";
+import { createAgyImageGenerator, IMAGE_GENERATION_MODEL } from "./src/image-gen.ts";
 import {
 	API_ID,
 	discoverAgyModels,
 	FALLBACK_MODELS,
 	type ModelMetadataReference,
 	PROVIDER_ID,
+	PROVIDER_RULES,
 } from "./src/models.ts";
+import { createAgyUsageProvider } from "./src/usage.ts";
+import { createAgyWebSearch } from "./src/web-search.ts";
 
 const BUNDLED_CATALOG_PROVIDERS = [
 	"antigravity-cli",
@@ -175,6 +179,11 @@ function lookupOmpBundledMetadata(
 				delete copy.baseUrl;
 				// Stateful agy ACP sessions must not receive OMP one-token cache-warming replays.
 				delete copy.promptCache;
+				// Let antigravity-acp's own PROVIDER_RULES govern webSearch and imageModel routing.
+				delete copy.webSearch;
+				delete copy.webSearchModel;
+				delete copy.imageModel;
+				delete copy.hostedImage;
 				if (copy.thinking && typeof copy.thinking === "object") {
 					const thinkingCopy = { ...(copy.thinking as Record<string, unknown>) };
 					delete thinkingCopy.defaultLevel;
@@ -202,6 +211,9 @@ export default function (pi: ExtensionAPI) {
 	const fallbackHosts = new Map<string, AgyAcpHost>();
 	const pendingDispose = new WeakSet<AgyAcpHost>();
 	const concurrencyGate = createOptionalConcurrencyGate();
+	const usageProvider = createAgyUsageProvider();
+	const webSearchHandle = createAgyWebSearch();
+	const imageGeneratorHandle = createAgyImageGenerator();
 	let warnedHashline = false;
 	let activeCalculateCost: CostCalculator = fallbackCalculateCost;
 	void loadCatalogHelpers().then(helpers => {
@@ -295,6 +307,10 @@ export default function (pi: ExtensionAPI) {
 		baseUrl: "http://127.0.0.1",
 		apiKey: "external",
 		api: API_ID as Api,
+		rules: PROVIDER_RULES,
+		usage: usageProvider,
+		webSearch: webSearchHandle.search,
+		generateImage: imageGeneratorHandle.generate,
 		// Keep static models empty so OMP's startup fast-path uses the full cached
 		// catalog in models.db (262K maxTokens, real cost, native rules) instead of
 		// shadowing it with minimal placeholders; fetchDynamicModels still falls back
@@ -306,7 +322,10 @@ export default function (pi: ExtensionAPI) {
 			const discovered = await discoverAgyModels(undefined, id =>
 				lookupOmpBundledMetadata(id, helpers.getBundledModel),
 			);
-			return discovered.length > 0 ? discovered : FALLBACK_MODELS;
+			const chatModels = discovered.length > 0 ? discovered : FALLBACK_MODELS;
+			return chatModels.some(m => m.id === IMAGE_GENERATION_MODEL.id)
+				? chatModels
+				: [...chatModels, IMAGE_GENERATION_MODEL];
 		},
 		streamSimple: (model: Model<Api>, context: Context, options?: SimpleStreamOptions) => {
 			if (!warnedHashline && hasHashlineEditTool(context)) {
@@ -388,6 +407,8 @@ export default function (pi: ExtensionAPI) {
 				retireFallbackHost(host);
 			}
 			fallbackHosts.clear();
+			webSearchHandle.dispose();
+			imageGeneratorHandle.dispose();
 		},
 	);
 }

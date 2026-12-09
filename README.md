@@ -11,7 +11,8 @@ Standalone [Oh My Pi (OMP)](https://github.com/can1357/oh-my-pi) provider extens
 - **Privacy-wrapper friendly** — respects `PI_AGY_PATH` (e.g. a local launcher that blocks `--remote-control` and adds `--disable-telemetry`).
 - **Automatic model discovery** — runs `agy models` dynamically and merges effort suffixes (`-low` / `-medium` / `-high` / `-xhigh`) into canonical OMP effort models.
 - **Pure event-driven account switch recovery** — watches Antigravity OAuth token files and `app_storage.json`, resetting the warm ACP process cleanly when you switch accounts externally (ignores routine same-account token refreshes).
-- **Clean system prompt** — registers a minimal custom agent (`excludeDefaultComponents: true`, `tools: []`) so OMP owns the full system prompt and toolset.
+- **Clean system prompt & strict isolation** — main chat uses a minimal custom agent (`excludeDefaultComponents: true`, `tools: []`) so OMP owns the full system prompt and toolset; optional native `agy` capabilities (`search_web`, `generate_image`) run in dedicated single-tool isolated agents without exposing `agy` shell/file/browser/subagent tools to chat.
+- **Native OMP provider capabilities** — integrates quota reporting (`agy usage --json` → `/usage`), provider KDL rules (`preserves-max-output-tokens: false`, `web-search`, `web-search-model`, `image-model`), opt-in Google Vertex Grounding web search (`webSearch`), and opt-in image generation (`antigravity-acp/agy-image` via `generateImage`) without hijacking your existing `modelRoles.web` or `modelRoles.image` defaults.
 
 ## Prerequisites
 
@@ -67,14 +68,26 @@ edit:
     "antigravity-acp/": sloppy
 ```
 
+### Optional Native Capabilities (`usage`, `webSearch`, `generateImage`)
+
+All native capabilities are exposed through OMP's standard `registerProvider()` hooks and **never override** your explicit `modelRoles.web` or `modelRoles.image` settings:
+
+- **Quota (`/usage` & status bar)**: Automatically fetches Gemini and Claude/GPT 5-hour & weekly remaining quotas from `agy usage --json` (zero tokens consumed).
+- **Web Search (Google Vertex Grounding)**: Opt in via `modelRoles.web` (e.g. `antigravity-acp/gemini-4-hydrogen` or `web/hosted` during an `antigravity-acp` session). Runs in an isolated `search_web`-only agent and automatically unwraps `vertexaisearch.cloud.google.com/grounding-api-redirect/...` links to canonical URLs.
+- **Image Generation (`antigravity-acp/agy-image`)**: Registered as a dedicated `kind: "image"` model (never shown in chat model pickers). Opt in via `modelRoles.image: antigravity-acp/agy-image` or per-call `model: "antigravity-acp/agy-image"`. Runs in an isolated `generate_image`-only agent (supporting reference input images via `ImagePaths`) and cleans up temporary brain artifacts after reading.
+
 ## Architecture
 
-- `index.ts` — registers the `antigravity-acp` provider via OMP's public `pi.registerProvider` API.
-- `src/models.ts` — parses `agy models` output and groups effort-suffixed entries.
+- `index.ts` — registers the `antigravity-acp` provider (`streamSimple`, `usage`, `rules`, `webSearch`, `generateImage`, dynamic discovery) via OMP's public `pi.registerProvider` API.
+- `src/models.ts` — parses `agy models` output, groups effort-suffixed entries, and declares `PROVIDER_RULES`.
 - `src/acp-client.ts` — zero-dependency stdio NDJSON JSON-RPC 2.0 client for `agy acp`.
 - `src/mcp-bridge.ts` — loopback Streamable HTTP MCP server (with token auth and SSE progress keepalives) that parks tool calls across OMP turns.
 - `src/reconcile.ts` — conversation reconciliation, pruning/read-supersede-resilient `session/resume` matching, and bounded `USER_INPUT` `<conversation-checkpoint>` cold replay (keeping untrusted history out of `systemPrompt`).
 - `src/host.ts` — warm ACP session lifecycle (`AGY_CLI_MODEL_API_MAX_RETRIES=0` so OMP owns retries without silent stalls), tool-call parking/resuming, usage/thinking/text streaming.
+- `src/usage.ts` — OMP `UsageProvider` backed by `agy usage --json`.
+- `src/isolated-agent.ts` — shared warm-reused, session-isolated `agy acp` runner for single-tool native capability agents.
+- `src/web-search.ts` — OMP `webSearch` hook using isolated `search_web` agent with structured extraction and Vertex grounding redirect unwrapping.
+- `src/image-gen.ts` — OMP `generateImage` hook and `antigravity-acp/agy-image` catalog entry using isolated `generate_image` agent with brain-directory artifact discovery and cleanup.
 - `src/account-switch.ts` — event-driven watcher for external account switches.
 
 ## Tests

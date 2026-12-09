@@ -11,7 +11,8 @@
 - **兼容本地隐私包装脚本** —— 支持 `PI_AGY_PATH` 环境变量（例如屏蔽 `--remote-control` 并追加 `--disable-telemetry` 的自定义 `agy` 启动器）。
 - **动态模型发现** —— 启动时调用 `agy models` 自动发现可用模型，并将 `-low` / `-medium` / `-high` / `-xhigh` 档位合并为 OMP 原生推理强度（effort）模型。
 - **事件驱动切号恢复** —— 监听 Antigravity OAuth 令牌文件与 `app_storage.json`，外部切号时自动重置热 ACP 进程与会话（忽略同账号常规 token 刷新）。
-- **纯净系统提示词** —— 注册最小化自定义 agent（`excludeDefaultComponents: true`, `tools: []`），由 OMP 完整掌控系统提示词与工具集。
+- **纯净系统提示词与严格隔离边界** —— 主对话注册最小化自定义 agent（`excludeDefaultComponents: true`, `tools: []`），由 OMP 完整掌控系统提示词与工具集；可选的原生 `agy` 能力（`search_web`、`generate_image`）均运行在独立的单工具隔离 agent 中，绝不向主对话放开 `agy` 内置终端/文件/浏览器/子代理工具。
+- **原生 OMP Provider 能力接入** —— 原生接入配额查询（`agy usage --json` → `/usage`）、Provider KDL 规则（`preserves-max-output-tokens: false`、`web-search`、`web-search-model`、`image-model`）、可选 Google Vertex Grounding 联网搜索（`webSearch`）与可选原生生图（`antigravity-acp/agy-image`，`generateImage`），**不抢占**已配置的 `modelRoles.web` 或 `modelRoles.image` 默认引擎。
 
 ## 前置要求
 
@@ -67,14 +68,26 @@ edit:
     "antigravity-acp/": sloppy
 ```
 
+### 可选原生能力（`usage`、`webSearch`、`generateImage`）
+
+所有扩展能力均通过 OMP 原生 `registerProvider()` 钩子按需注册，**不会覆盖**你已显式配置的 `modelRoles.web` 或 `modelRoles.image`：
+
+- **配额查询（`/usage` 与状态栏）**：自动通过 `agy usage --json` 获取 Gemini 与 Claude/GPT 组的 5 小时及周剩余额度（零 token 消耗）。
+- **联网搜索（Google Vertex Grounding）**：可在 `modelRoles.web` 中按需选用（例如 `antigravity-acp/gemini-4-hydrogen`，或在 `antigravity-acp` 会话中通过 `web/hosted` 自动路由）。运行在仅含 `search_web` 的独立隔离 agent 中，并自动将 `vertexaisearch.cloud.google.com/grounding-api-redirect/...` 跳转链接解包为真实目标 URL。
+- **图像生成（`antigravity-acp/agy-image`）**：注册为独立的 `kind: "image"` 模型（不会出现在对话模型选择列表中）。可在 `modelRoles.image` 中配置 `antigravity-acp/agy-image` 或在调用时显式指定 `model: "antigravity-acp/agy-image"`。运行在仅含 `generate_image` 的独立隔离 agent 中（支持通过 `ImagePaths` 传入参考图/图生图），读取后自动清理临时产物文件。
+
 ## 架构说明
 
-- `index.ts` —— 通过 OMP 公开的 `pi.registerProvider` API 注册 `antigravity-acp` 供应商，并管理会话级 host 生命周期。
-- `src/models.ts` —— 解析 `agy models` 输出并按推理强度分组。
+- `index.ts` —— 通过 OMP 公开的 `pi.registerProvider` API 注册 `antigravity-acp` 供应商（`streamSimple`、`usage`、`rules`、`webSearch`、`generateImage` 与动态模型发现），并管理会话级 host 与能力池生命周期。
+- `src/models.ts` —— 解析 `agy models` 输出、按推理强度分组并声明 `PROVIDER_RULES`。
 - `src/acp-client.ts` —— 零依赖的 `agy acp` stdio NDJSON JSON-RPC 2.0 客户端。
 - `src/mcp-bridge.ts` —— 回环 Streamable HTTP MCP 服务（带随机 token 鉴权与 SSE 进度保活），跨 OMP 回合挂起/恢复工具调用。
 - `src/reconcile.ts` —— 会话历史对账、兼容裁剪/重复读取替换的 `session/resume` 结构指纹续传，以及限定在 `USER_INPUT` 内的 `<conversation-checkpoint>` 冷重放构建（绝不将不可信历史写入 `systemPrompt`）。
 - `src/host.ts` —— 热 ACP 会话生命周期（默认注入 `AGY_CLI_MODEL_API_MAX_RETRIES=0`，由 OMP 统一掌控重试与状态展示）、工具调用挂起/续传、思维链/文本/用量流式转发。
+- `src/usage.ts` —— 基于 `agy usage --json` 的 OMP `UsageProvider` 实现。
+- `src/isolated-agent.ts` —— 面向单工具原生能力 agent 的热复用、按请求隔离会话的 `agy acp` 执行池。
+- `src/web-search.ts` —— 基于隔离 `search_web` agent 的 OMP `webSearch` 钩子，支持结构化结果解析与 Vertex Grounding 跳转链接解包。
+- `src/image-gen.ts` —— 基于隔离 `generate_image` agent 的 OMP `generateImage` 钩子与 `antigravity-acp/agy-image` 模型定义，支持 brain 目录产物发现与自动清理。
 - `src/account-switch.ts` —— 事件驱动的外部切号监听器。
 
 ## 测试
