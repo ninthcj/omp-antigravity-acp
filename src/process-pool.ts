@@ -304,17 +304,6 @@ export class AgyProcessPool {
 		}
 	}
 
-	/**
-	 * Gracefully release all active pooled processes on `session_shutdown` without permanently
-	 * bricking the pool (`#disposed` stays `false`) and without aborting concurrent spawns.
-	 *
-	 * Idle processes (`leases.size === 0`) are terminated immediately; processes still serving
-	 * live sibling turns finish their in-flight work and self-terminate as soon as their last
-	 * lease releases. Because OMP's global provider registry can keep calling the same
-	 * `streamSimple` closure after a `/tan`, subagent, or session switch emits
-	 * `{ type: "session_shutdown" }`, subsequent `acquire()` calls seamlessly spawn fresh
-	 * backing processes on demand instead of failing with "process pool has been disposed".
-	 */
 	drain(): void {
 		for (const shared of [...this.#active.values()]) {
 			this.#retireProcess(shared);

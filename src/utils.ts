@@ -100,12 +100,7 @@ export class RateLimitError extends Error {
 	}
 }
 
-/**
- * Non-retryable terminal account/service block (HTTP 403), such as Terms of Service
- * suspension (`antigravity.google.com/appeal`) or account verification (`VALIDATION_REQUIRED`).
- * Emitting `HTTP 403` + `status = 403` maps directly to OMP's `P.AuthFailed` (non-retryable)
- * so OMP hard-stops immediately instead of retrying or triggering unexpected-stop continuation.
- */
+// OMP classifies HTTP 403 as non-retryable AuthFailed.
 export class AccountBlockedError extends Error {
 	readonly status = 403;
 	readonly statusCode = 403;
@@ -131,11 +126,6 @@ export const AUTH_ERROR_RE =
 const WARNING_LINK_LINE_RE =
 	/^\s*(?:(?:submit appeal|verify account|appeal|learn more|verification|details)\s*:\s*)?https?:\/\/\S+\s*$/i;
 
-/**
- * Extract the body of an `agy` `⚠ ...` warning banner (single-line or short multi-line
- * banner such as a ToS suspension + `Submit Appeal: https://antigravity.google.com/appeal`),
- * while refusing to misclassify long normal assistant prose that happens to start with `⚠`.
- */
 export function extractAgyWarningBanner(text: string): string | undefined {
 	const match = TRAILING_WARNING_RE.exec(text);
 	const body = match?.[1]?.trim();
@@ -153,7 +143,6 @@ export function extractAgyWarningBanner(text: string): string | undefined {
 		.map(l => l.trim())
 		.filter(l => l.length > 0);
 	if (lines.length <= 1) return body;
-	// Short multi-line warning whose follow-up lines are action links (e.g. Submit Appeal: https://...)
 	if (
 		body.length <= 600 &&
 		lines.length <= 4 &&

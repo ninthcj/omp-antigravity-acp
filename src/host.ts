@@ -2170,10 +2170,6 @@ export class AgyAcpHost {
 			return;
 		}
 
-		// When no normal output has been emitted yet and `agy` begins the turn with `⚠ ...`,
-		// hold the full (possibly multi-line) banner up to MAX_LEADING_WARNING_BUFFER_CHARS
-		// so multi-line ToS/verification banners (`⚠ ...\n\nSubmit Appeal: https://...`) are
-		// never leaked as normal assistant prose with stopReason="stop".
 		const isLeadingWarningBanner =
 			!writer?.hasOutput &&
 			LEADING_WARNING_BANNER_RE.test(combined) &&
@@ -2183,8 +2179,6 @@ export class AgyAcpHost {
 			return;
 		}
 
-		// Even after normal output has started, if `agy` injects a `⚠` line containing a
-		// terminal account-block message mid-stream, intercept immediately and fail hard.
 		const midStreamWarningMatch = /(?:^|\n)[^\S\n]*\u26A0\uFE0F?[^\S\n]*([\s\S]+)$/.exec(combined);
 		if (midStreamWarningMatch?.[1] && ACCOUNT_BLOCKED_RE.test(midStreamWarningMatch[1])) {
 			const err = toProviderError(midStreamWarningMatch[1]);

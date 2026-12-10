@@ -481,11 +481,6 @@ export function reconcileConversation(
 	return { kind: "fresh", replay: [...messages] };
 }
 
-/**
- * Merge adjacent `{ type: "text" }` prompt blocks into a single text block while keeping
- * image blocks in their exact order. Eliminates fragmented multi-hundred-item `session/prompt`
- * payloads (e.g. `items=1122`) so text-only turns arrive as a single clean block (`items=1`).
- */
 export function coalescePromptBlocks(blocks: readonly AcpPromptBlock[]): AcpPromptBlock[] {
 	const out: AcpPromptBlock[] = [];
 	let pendingText: string[] = [];

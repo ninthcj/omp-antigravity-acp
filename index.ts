@@ -456,10 +456,7 @@ export default function (pi: ExtensionAPI) {
 				}
 				return;
 			}
-			// OMP emits `{ type: "session_shutdown" }` (without sessionId) whenever any session
-			// disposes — including `/tan` clones, subagents, and session reloads — while the global
-			// `streamSimple` provider closure may still serve live or future turns. Drain idle/retiring
-			// processes without permanently bricking the pool (`dispose()` stays on `process.once("exit")`).
+			// OMP emits session_shutdown without sessionId on sub-session teardown while the global streamSimple remains active.
 			drainSessionResources();
 		},
 	);

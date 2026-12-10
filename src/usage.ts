@@ -50,17 +50,11 @@ export interface AgyUsageCommandPayload {
 export interface AgyUsageProviderOptions {
 	binary?: string;
 	timeoutMs?: number;
-	/** Cross-process cache TTL in ms (default 5 minutes; 0 disables caching). */
 	cacheTtlMs?: number;
-	/** Explicit shared disk cache file path (`null` disables disk cache). */
 	cacheFilePath?: string | null;
-	/** Clock seam for deterministic testing. */
 	now?: () => number;
-	/** Injectable runner for deterministic tests. */
 	runCommand?: (binary: string, signal?: AbortSignal) => Promise<{ stdout: string; stderr: string; exitCode: number }>;
-	/** Injectable account email lookup for deterministic tests. */
 	readAccountEmail?: () => Promise<string | undefined>;
-	/** Injectable account fingerprint lookup for deterministic tests. */
 	readAccountFingerprint?: () => Promise<AgyAccountFingerprint | undefined>;
 }
 
@@ -389,7 +383,6 @@ export function createAgyUsageProvider(options: AgyUsageProviderOptions = {}): U
 			const email = fp?.email;
 			const nowMs = now();
 
-			// 1. Fast in-memory cache hit (scoped by binary + accountId so account switches invalidate instantly).
 			if (
 				ttlMs > 0 &&
 				memCache &&
@@ -400,8 +393,6 @@ export function createAgyUsageProvider(options: AgyUsageProviderOptions = {}): U
 				return memCache.report;
 			}
 
-			// 2. Cross-process disk cache hit (prevents multi-window OMP instances from spawning
-			//    duplicate `agy usage --json` language-server processes every 5 minutes).
 			if (cacheFilePath && ttlMs > 0) {
 				const cached = await readDiskUsageCache(cacheFilePath, binary, accountId, ttlMs, nowMs);
 				if (cached) {
@@ -410,7 +401,6 @@ export function createAgyUsageProvider(options: AgyUsageProviderOptions = {}): U
 				}
 			}
 
-			// 3. In-process singleflight coalescing.
 			if (inFlight) {
 				return inFlight;
 			}
@@ -419,7 +409,6 @@ export function createAgyUsageProvider(options: AgyUsageProviderOptions = {}): U
 				const lockPath = cacheFilePath ? `${cacheFilePath}.lock` : undefined;
 				let ownsLock = false;
 				try {
-					// Brief cross-process anti-herd wait if a sibling OMP window is actively fetching.
 					if (cacheFilePath && lockPath && ttlMs > 0 && (await isFreshLockPresent(lockPath, now()))) {
 						const deadline = now() + CROSS_PROCESS_LOCK_WAIT_MS;
 						while (now() < deadline && !params.signal?.aborted) {
@@ -438,9 +427,7 @@ export function createAgyUsageProvider(options: AgyUsageProviderOptions = {}): U
 						try {
 							await writeFile(lockPath, `${process.pid}\n`, { encoding: "utf8", mode: 0o600 });
 							ownsLock = true;
-						} catch {
-							// Best-effort lock only
-						}
+						} catch {}
 					}
 
 					const cmdResult = options.runCommand
