@@ -156,6 +156,79 @@ describe("agy usage provider", () => {
 			),
 		).toBeNull();
 	});
+
+	test("createAgyUsageProvider shares disk cache across instances, coalesces singleflight, and invalidates on account switch", async () => {
+		const dir = await mkdtemp(path.join(tmpdir(), "omp-agy-usage-cache-"));
+		const cacheFilePath = path.join(dir, "usage-cache.json");
+		let nowMs = 1_700_000_000_000;
+		let account = { id: "kr:sub:acct-a", email: "a@example.com" };
+		let cmdRunsA = 0;
+		let cmdRunsB = 0;
+		try {
+			const providerA = createAgyUsageProvider({
+				binary: "/usr/bin/agy",
+				cacheFilePath,
+				cacheTtlMs: 300_000,
+				now: () => nowMs,
+				readAccountFingerprint: async () => account,
+				runCommand: async () => {
+					cmdRunsA++;
+					await Bun.sleep(15);
+					return { stdout: SAMPLE_USAGE_JSON, stderr: "", exitCode: 0 };
+				},
+			});
+			const providerB = createAgyUsageProvider({
+				binary: "/usr/bin/agy",
+				cacheFilePath,
+				cacheTtlMs: 300_000,
+				now: () => nowMs,
+				readAccountFingerprint: async () => account,
+				runCommand: async () => {
+					cmdRunsB++;
+					return { stdout: SAMPLE_USAGE_JSON, stderr: "", exitCode: 0 };
+				},
+			});
+
+			// 1. Concurrent calls inside providerA coalesce via singleflight -> only 1 CLI spawn
+			const [r1, r2, r3] = await Promise.all([
+				providerA.fetchUsage({ provider: PROVIDER_ID, credential: { type: "api_key", apiKey: "external" } }, { fetch }),
+				providerA.fetchUsage({ provider: PROVIDER_ID, credential: { type: "api_key", apiKey: "external" } }, { fetch }),
+				providerA.fetchUsage({ provider: PROVIDER_ID, credential: { type: "api_key", apiKey: "external" } }, { fetch }),
+			]);
+			expect(cmdRunsA).toBe(1);
+			expect(r1?.metadata?.email).toBe("a@example.com");
+			expect(r2?.limits.length).toBe(4);
+			expect(r3?.limits.length).toBe(4);
+
+			// 2. Sibling OMP window (providerB) hits shared disk cache within TTL -> 0 CLI spawns
+			nowMs += 60_000;
+			const rSibling = await providerB.fetchUsage(
+				{ provider: PROVIDER_ID, credential: { type: "api_key", apiKey: "external" } },
+				{ fetch },
+			);
+			expect(cmdRunsB).toBe(0);
+			expect(rSibling?.metadata?.email).toBe("a@example.com");
+
+			// 3. External account switch invalidates both memory and disk cache immediately
+			account = { id: "kr:sub:acct-b", email: "b@example.com" };
+			const rSwitched = await providerB.fetchUsage(
+				{ provider: PROVIDER_ID, credential: { type: "api_key", apiKey: "external" } },
+				{ fetch },
+			);
+			expect(cmdRunsB).toBe(1);
+			expect(rSwitched?.metadata?.email).toBe("b@example.com");
+
+			// 4. After TTL expiry, providerB refreshes again
+			nowMs += 301_000;
+			await providerB.fetchUsage(
+				{ provider: PROVIDER_ID, credential: { type: "api_key", apiKey: "external" } },
+				{ fetch },
+			);
+			expect(cmdRunsB).toBe(2);
+		} finally {
+			await rm(dir, { recursive: true, force: true });
+		}
+	});
 });
 
 describe("isolated agent definitions", () => {

@@ -36,6 +36,7 @@ import {
 	buildDetachedToolResultBlocks,
 	buildReplayPromptBlocks,
 	buildToolResultDelivery,
+	coalescePromptBlocks,
 	computeStructuralTranscriptDigest,
 	computeTranscriptDigest,
 	isTextElisionMatch,
@@ -1024,5 +1025,58 @@ describe("OMP feature compatibility fixes", () => {
 		} finally {
 			monitor.dispose();
 		}
+	});
+
+	test("coalescePromptBlocks collapses adjacent text blocks into one item while preserving image positions", () => {
+		const mixed = coalescePromptBlocks([
+			{ type: "text", text: "line-1" },
+			{ type: "text", text: "" },
+			{ type: "text", text: "line-2" },
+			{ type: "image", data: "QUJD", mimeType: "image/png" },
+			{ type: "text", text: "after-1" },
+			{ type: "text", text: "after-2" },
+		]);
+		expect(mixed).toEqual([
+			{ type: "text", text: "line-1\nline-2" },
+			{ type: "image", data: "QUJD", mimeType: "image/png" },
+			{ type: "text", text: "after-1\nafter-2" },
+		]);
+
+		// Large text-only tool result delivery collapses [header, body, footer] into 1 block
+		const largeDelivery = buildToolResultDelivery({
+			role: "toolResult",
+			toolCallId: "tc-big",
+			toolName: "read",
+			content: [{ type: "text", text: "x".repeat(12_000) }],
+			isError: false,
+			timestamp: Date.now(),
+		});
+		expect(largeDelivery.prompt).toHaveLength(1);
+		expect(largeDelivery.prompt[0]?.type).toBe("text");
+
+		// Multi-turn text-only replay collapses into 1 prompt item (eliminating items=1122)
+		const replay = buildReplayPromptBlocks([
+			{ role: "user", content: "q1", timestamp: 1 },
+			{
+				role: "assistant",
+				content: [{ type: "text", text: "a1" }],
+				api: "omp-antigravity-acp",
+				provider: "antigravity-acp",
+				model: "gemini-4-neon",
+				usage: {
+					input: 0,
+					output: 0,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: 0,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				},
+				stopReason: "stop",
+				timestamp: 2,
+			},
+			{ role: "user", content: "q2", timestamp: 3 },
+		]);
+		expect(replay.blocks).toHaveLength(1);
+		expect(replay.blocks[0]?.type).toBe("text");
 	});
 });

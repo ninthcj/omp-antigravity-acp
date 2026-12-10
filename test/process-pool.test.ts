@@ -108,10 +108,12 @@ interface MockBackingRecord {
 	readonly index: number;
 	readonly params: SpawnBackingProcessParams;
 	readonly newSessions: string[];
+	readonly newSessionCwds: string[];
 	readonly resumeSessions: string[];
 	readonly forkSessions: Array<{ from: string; to: string }>;
 	readonly closedSessions: string[];
 	readonly cancelledSessions: string[];
+	readonly configCalls: Array<{ sessionId: string; configId: string; value: string }>;
 	readonly prompts: MockPromptRecord[];
 	closed: boolean;
 	emitUpdate(update: AcpSessionUpdate): void;
@@ -132,10 +134,12 @@ function createMockProcessFactory() {
 			index,
 			params,
 			newSessions: [],
+			newSessionCwds: [],
 			resumeSessions: [],
 			forkSessions: [],
 			closedSessions: [],
 			cancelledSessions: [],
+			configCalls: [],
 			prompts: [],
 			closed: false,
 			emitUpdate: update => params.onUpdate(update),
@@ -154,9 +158,10 @@ function createMockProcessFactory() {
 
 		const client: AcpClientLike = {
 			initialize: async () => ({}),
-			newSession: async (): Promise<AcpSessionInfo> => {
+			newSession: async (p): Promise<AcpSessionInfo> => {
 				const sid = `conv-p${index}-s${++sessionCounter}`;
 				record.newSessions.push(sid);
+				record.newSessionCwds.push(p.cwd);
 				return {
 					sessionId: sid,
 					configOptions: [{ id: "model", options: [{ value: "gemini-4-neon" }] }],
@@ -187,7 +192,10 @@ function createMockProcessFactory() {
 			closeSession: async p => {
 				record.closedSessions.push(p.sessionId);
 			},
-			setConfigOption: async () => ({}),
+			setConfigOption: async p => {
+				record.configCalls.push(p);
+				return {};
+			},
 			prompt: p => {
 				const deferred = Promise.withResolvers<AcpPromptResponse>();
 				const rec: MockPromptRecord = {
@@ -1142,6 +1150,85 @@ describe("AgyProcessPool warm-reuse verification & stale external agy diagnostic
 			expect(scanCalls).toBe(1);
 		} finally {
 			await host.dispose();
+			pool.dispose();
+		}
+	});
+
+	test("reuses one backing agy acp process across different cwds with the same toolsKey and skips redundant setConfigOption", async () => {
+		const { records, spawnProcess } = createMockProcessFactory();
+		const configCalls: Array<{ sessionId: string; configId: string; value: string }> = [];
+		const pool = new AgyProcessPool({
+			disableAccountWatch: true,
+			spawnProcess: async params => {
+				const backing = await spawnProcess(params);
+				const baseNewSession = backing.client.newSession.bind(backing.client);
+				backing.client.newSession = async p => {
+					const info = await baseNewSession(p);
+					return {
+						...info,
+						configOptions: [
+							{
+								id: "model",
+								currentValue: "gemini-4-neon",
+								options: [{ value: "gemini-4-neon" }],
+							},
+							{
+								id: "thought_level",
+								currentValue: "high",
+								options: [{ value: "low" }, { value: "medium" }, { value: "high" }],
+							},
+						],
+					};
+				};
+				backing.client.setConfigOption = async p => {
+					configCalls.push(p);
+					return {};
+				};
+				return backing;
+			},
+		});
+		const starter = pool.createTransportStarter();
+		const hostA = new AgyAcpHost({ startTransport: starter, disableAccountWatch: true });
+		const hostB = new AgyAcpHost({ startTransport: starter, disableAccountWatch: true });
+
+		try {
+			const s1 = new FakeStream();
+			const r1 = hostA.step(
+				TEST_MODEL,
+				{ systemPrompt: "S", messages: [userMessage("hi-a")] },
+				{ cwd: "/repo-a", sessionId: "s-cwd-a", reasoning: "high" },
+				s1 as unknown as AssistantMessageEventStream,
+			);
+			while (records.length === 0 || records[0]!.prompts.length < 1) await Bun.sleep(5);
+			records[0]!.emitUpdate({
+				sessionId: records[0]!.newSessions[0]!,
+				update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok-a" } },
+			});
+			records[0]!.prompts[0]!.resolve({ stopReason: "end_turn" });
+			await r1;
+
+			// Different cwd (e.g. git worktree) with identical toolset MUST reuse backing process #1
+			const s2 = new FakeStream();
+			const r2 = hostB.step(
+				TEST_MODEL,
+				{ systemPrompt: "S", messages: [userMessage("hi-b")] },
+				{ cwd: "/repo-a/.worktrees/wt-1", sessionId: "s-cwd-b", reasoning: "high" },
+				s2 as unknown as AssistantMessageEventStream,
+			);
+			while (records[0]!.prompts.length < 2) await Bun.sleep(5);
+			records[0]!.emitUpdate({
+				sessionId: records[0]!.newSessions[1]!,
+				update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok-b" } },
+			});
+			records[0]!.prompts[1]!.resolve({ stopReason: "end_turn" });
+			await r2;
+
+			expect(records).toHaveLength(1);
+			expect(records[0]!.newSessionCwds).toEqual(["/repo-a", "/repo-a/.worktrees/wt-1"]);
+			// Because session/new already advertised currentValue="gemini-4-neon" & "high", 0 redundant RPCs!
+			expect(configCalls).toEqual([]);
+		} finally {
+			await Promise.all([hostA.dispose(), hostB.dispose()]);
 			pool.dispose();
 		}
 	});

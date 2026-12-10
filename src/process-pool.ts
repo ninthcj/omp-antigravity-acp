@@ -203,12 +203,14 @@ async function defaultSpawnBackingProcess(params: SpawnBackingProcessParams): Pr
 }
 
 /**
- * Shared multiplexed `agy acp` process pool keyed by `(binary, geminiDir, cwd, toolsKey)`.
+ * Shared multiplexed `agy acp` process pool keyed by `(binary, geminiDir, toolsKey)`.
  *
  * Key properties (empirically verified against `agy acp`):
  * - `agy acp`'s MCP server registry is process-global, so pooling strictly by `toolsKey`
  *   prevents cross-session tool leakage (e.g. read-only subagent seeing write tools) and
- *   keeps prompt-cache tool declarations immutable.
+ *   keeps prompt-cache tool declarations immutable, while `cwd` is passed per-session on
+ *   `session/new`, `session/resume`, `session/load`, and `session/fork` — avoiding redundant
+ *   cold `agy acp` spawns across worktrees and subdirectories.
  * - Within a given `toolsKey` (e.g. main + general subagents, parallel `scout`s, or all
  *   tool-less `compaction`/`memory`/`title` turns), multiple sessions multiplex concurrently
  *   over ONE `agy acp` process via `session/new`, `session/resume`, `session/cancel`, and
@@ -327,7 +329,7 @@ export class AgyProcessPool {
 		}
 
 		const toolsKey = canonicalJson(params.tools);
-		const poolKey = sha256Hex(canonicalJson([params.binary, params.geminiDir, params.cwd, toolsKey]));
+		const poolKey = sha256Hex(canonicalJson([params.binary, params.geminiDir, toolsKey]));
 
 		while (true) {
 			if (this.#disposed) {

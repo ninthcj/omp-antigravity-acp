@@ -44,6 +44,7 @@ import {
 	buildDetachedToolResultBlocks,
 	buildReplayPromptBlocks,
 	buildToolResultDelivery,
+	coalescePromptBlocks,
 	computeStructuralTranscriptDigest,
 	computeTranscriptDigest,
 	contentToPromptBlocks,
@@ -395,12 +396,19 @@ function pickClosestEffort(requested: string | undefined, available: readonly st
 	return available[0];
 }
 
-function extractDefaultEffort(options: AcpConfigOption[] | undefined): string | undefined {
+function extractConfigOptionCurrentValue(
+	options: AcpConfigOption[] | undefined,
+	configId: string,
+): string | undefined {
 	if (!Array.isArray(options)) return undefined;
-	const opt = options.find(o => o.id === "thought_level");
+	const opt = options.find(o => o.id === configId);
 	return typeof opt?.currentValue === "string" && opt.currentValue.length > 0
 		? opt.currentValue
 		: undefined;
+}
+
+function extractDefaultEffort(options: AcpConfigOption[] | undefined): string | undefined {
+	return extractConfigOptionCurrentValue(options, "thought_level");
 }
 
 export function resolveAgyModelValue(
@@ -1377,13 +1385,16 @@ export class AgyAcpHost {
 						additionalDirectories: activeTransport.transport.additionalDirectories,
 					}),
 				);
+				const createdEffort = extractDefaultEffort(created.configOptions);
 				this.#session = {
 					id: created.sessionId,
 					systemKey,
 					loaded: true,
+					agyModel: extractConfigOptionCurrentValue(created.configOptions, "model"),
 					agyModels: extractConfigOptionValues(created.configOptions, "model"),
+					effort: createdEffort,
 					agyEfforts: extractConfigOptionValues(created.configOptions, "thought_level"),
-					defaultEffort: extractDefaultEffort(created.configOptions),
+					defaultEffort: createdEffort,
 				};
 				this.#lastUsedContextTokens = 0;
 			}
@@ -1710,13 +1721,16 @@ export class AgyAcpHost {
 			) {
 				throw new Error("Antigravity CLI session/load was interrupted");
 			}
+			const loadedEffort = extractDefaultEffort(info.configOptions);
 			this.#session = {
 				id: info.sessionId,
 				systemKey,
 				loaded: true,
+				agyModel: extractConfigOptionCurrentValue(info.configOptions, "model"),
 				agyModels: extractConfigOptionValues(info.configOptions, "model"),
+				effort: loadedEffort,
 				agyEfforts: extractConfigOptionValues(info.configOptions, "thought_level"),
-				defaultEffort: extractDefaultEffort(info.configOptions),
+				defaultEffort: loadedEffort,
 			};
 			this.#lastUsedContextTokens = 0;
 		} finally {
@@ -1760,13 +1774,16 @@ export class AgyAcpHost {
 				void transport.transport.client.closeSession({ sessionId: info.sessionId }).catch(() => undefined);
 				throw new Error("Antigravity CLI session/fork was interrupted");
 			}
+			const forkedEffort = extractDefaultEffort(info.configOptions);
 			this.#session = {
 				id: info.sessionId,
 				systemKey,
 				loaded: true,
+				agyModel: extractConfigOptionCurrentValue(info.configOptions, "model"),
 				agyModels: extractConfigOptionValues(info.configOptions, "model"),
+				effort: forkedEffort,
 				agyEfforts: extractConfigOptionValues(info.configOptions, "thought_level"),
-				defaultEffort: extractDefaultEffort(info.configOptions),
+				defaultEffort: forkedEffort,
 			};
 			this.#lastUsedContextTokens = 0;
 		} finally {
@@ -1824,9 +1841,10 @@ export class AgyAcpHost {
 		session.requestedEffort = reasoning;
 	}
 
-	#sendPrompt(blocks: AcpPromptBlock[]): void {
+	#sendPrompt(rawBlocks: AcpPromptBlock[]): void {
 		const session = this.#session;
 		if (!session) throw new Error("Antigravity CLI conversation is unavailable");
+		const blocks = coalescePromptBlocks(rawBlocks);
 
 		const prompt: ActivePrompt = {
 			conversationId: session.id,

@@ -481,6 +481,35 @@ export function reconcileConversation(
 	return { kind: "fresh", replay: [...messages] };
 }
 
+/**
+ * Merge adjacent `{ type: "text" }` prompt blocks into a single text block while keeping
+ * image blocks in their exact order. Eliminates fragmented multi-hundred-item `session/prompt`
+ * payloads (e.g. `items=1122`) so text-only turns arrive as a single clean block (`items=1`).
+ */
+export function coalescePromptBlocks(blocks: readonly AcpPromptBlock[]): AcpPromptBlock[] {
+	const out: AcpPromptBlock[] = [];
+	let pendingText: string[] = [];
+
+	const flushText = () => {
+		if (pendingText.length === 0) return;
+		out.push({ type: "text", text: pendingText.join("\n") });
+		pendingText = [];
+	};
+
+	for (const block of blocks) {
+		if (block.type === "text") {
+			if (block.text.length > 0) {
+				pendingText.push(block.text);
+			}
+		} else {
+			flushText();
+			out.push(block);
+		}
+	}
+	flushText();
+	return out;
+}
+
 export function contentToPromptBlocks(content: Message["content"]): AcpPromptBlock[] {
 	if (typeof content === "string") {
 		return [{ type: "text", text: content }];
@@ -750,10 +779,11 @@ export function buildReplayPromptBlocks(
 	}
 
 	blocks.push(...boundedTrailing.blocks);
+	const coalesced = coalescePromptBlocks(blocks);
 
 	return {
-		blocks,
-		totalBytes: measureTextBlocksBytes(blocks),
+		blocks: coalesced,
+		totalBytes: measureTextBlocksBytes(coalesced),
 		omittedBytes,
 	};
 }
@@ -824,11 +854,11 @@ export function buildToolResultDelivery(toolResult: ToolResultMessage): {
 			content: steerWhole ? [referenceStub] : [...textBlocks, referenceStub],
 			...(isError ? { isError: true } : {}),
 		},
-		prompt: [
+		prompt: coalescePromptBlocks([
 			{ type: "text", text: tagHeader },
 			...boundedSteered,
 			{ type: "text", text: footer },
-		],
+		]),
 	};
 }
 
@@ -850,9 +880,9 @@ export function buildDetachedToolResultBlocks(toolResult: ToolResultMessage): Ac
 			16,
 	);
 	const boundedBody = boundTextBlocksToBudget(contentToPromptBlocks(toolResult.content), bodyBudget).blocks;
-	return [
+	return coalescePromptBlocks([
 		{ type: "text", text: header },
 		...boundedBody,
 		{ type: "text", text: footer },
-	];
+	]);
 }
