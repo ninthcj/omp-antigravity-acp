@@ -31,7 +31,14 @@ import {
 import { McpBridge } from "../src/mcp-bridge.ts";
 import { defaultGeminiDir as isolatedDefaultGeminiDir } from "../src/isolated-agent.ts";
 import { parseAgyModelsOutput } from "../src/models.ts";
-import { defaultGeminiDir } from "../src/utils.ts";
+import {
+	AccountBlockedError,
+	defaultGeminiDir,
+	extractAgyWarningBanner,
+	extractErrorHttpStatus,
+	isAccountBlockedError,
+	toAgyProviderError,
+} from "../src/utils.ts";
 import {
 	buildDetachedToolResultBlocks,
 	buildReplayPromptBlocks,
@@ -1078,5 +1085,35 @@ describe("OMP feature compatibility fixes", () => {
 		]);
 		expect(replay.blocks).toHaveLength(1);
 		expect(replay.blocks[0]?.type).toBe("text");
+	});
+
+	test("extractAgyWarningBanner & toAgyProviderError map multiline ToS appeal and Verify Account banners to non-retryable HTTP 403", () => {
+		const realTosBanner =
+			"\n\u26A0 This service has been disabled in this account for violation of Terms of Service. Please submit an appeal to continue using this product.\n\nSubmit Appeal: https://antigravity.google.com/appeal\n";
+		const extracted = extractAgyWarningBanner(realTosBanner);
+		expect(extracted).toContain("violation of Terms of Service");
+		expect(extracted).toContain("https://antigravity.google.com/appeal");
+
+		const err = toAgyProviderError(extracted!);
+		expect(err).toBeInstanceOf(AccountBlockedError);
+		expect(isAccountBlockedError(err)).toBe(true);
+		expect(extractErrorHttpStatus(err)).toBe(403);
+		expect(err.message).toContain("HTTP 403");
+		expect(err.message).toContain("https://antigravity.google.com/appeal");
+		// Must NOT look like a retryable 429/transient error to OMP's classifier
+		expect(err.message).not.toMatch(/\b429\b|stream stall|connection reset|rate.?limit/i);
+
+		const verifyBanner =
+			"\n\u26A0 Verify your account to continue.\n\nVerify Account: https://accounts.google.com/verify\n";
+		const verifyExtracted = extractAgyWarningBanner(verifyBanner);
+		expect(verifyExtracted).toContain("Verify your account to continue.");
+		const verifyErr = toAgyProviderError(verifyExtracted!);
+		expect(verifyErr).toBeInstanceOf(AccountBlockedError);
+		expect(extractErrorHttpStatus(verifyErr)).toBe(403);
+
+		// Normal multi-line assistant prose starting with ⚠ must NOT be misclassified as an agy system banner
+		const normalProse =
+			"\u26A0\uFE0F 注意事项：\n1. 修改配置前先备份数据库\n2. 重启服务让改动生效";
+		expect(extractAgyWarningBanner(normalProse)).toBeUndefined();
 	});
 });

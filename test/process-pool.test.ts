@@ -1232,6 +1232,75 @@ describe("AgyProcessPool warm-reuse verification & stale external agy diagnostic
 			pool.dispose();
 		}
 	});
+
+	test("hard-stops immediately with stopReason=error and errorStatus=403 on multiline agy ToS appeal banner (never stopReason=stop)", async () => {
+		const { records, spawnProcess } = createMockProcessFactory();
+		const pool = new AgyProcessPool({
+			spawnProcess,
+			disableAccountWatch: true,
+		});
+		const starter = pool.createTransportStarter();
+		let staleScanCalls = 0;
+		const host = new AgyAcpHost({
+			startTransport: starter,
+			disableAccountWatch: true,
+			findExternalStaleAcp: async () => {
+				staleScanCalls++;
+				return [];
+			},
+		});
+
+		try {
+			const stream = new FakeStream();
+			const run = host.step(
+				TEST_MODEL,
+				{ systemPrompt: "S", messages: [userMessage("continue")] },
+				{ cwd: "/tmp", sessionId: "s-tos-ban" },
+				stream as unknown as AssistantMessageEventStream,
+			);
+			while (records.length === 0 || records[0]!.prompts.length < 1) await Bun.sleep(5);
+
+			const sid = records[0]!.newSessions[0]!;
+			// Simulate the exact multi-chunk multiline banner agy emitted in production
+			records[0]!.emitUpdate({
+				sessionId: sid,
+				update: {
+					sessionUpdate: "agent_message_chunk",
+					content: {
+						type: "text",
+						text: "\n\u26A0 This service has been disabled in this account for violation of Terms of Service. Please submit an appeal to continue using this product.",
+					},
+				},
+			});
+			records[0]!.emitUpdate({
+				sessionId: sid,
+				update: {
+					sessionUpdate: "agent_message_chunk",
+					content: {
+						type: "text",
+						text: "\n\nSubmit Appeal: https://antigravity.google.com/appeal\n",
+					},
+				},
+			});
+			records[0]!.prompts[0]!.resolve({ stopReason: "end_turn" });
+			await run;
+
+			const finalMsg = stream.finalMessage as
+				| (AssistantMessage & { errorStatus?: number })
+				| undefined;
+			expect(finalMsg?.stopReason).toBe("error");
+			expect(finalMsg?.errorStatus).toBe(403);
+			expect(finalMsg?.content).toEqual([]);
+			expect(finalMsg?.errorMessage).toContain("HTTP 403");
+			expect(finalMsg?.errorMessage).toContain("violation of Terms of Service");
+			expect(finalMsg?.errorMessage).toContain("https://antigravity.google.com/appeal");
+			// Must not pollute a clear ToS suspension error with unrelated stale-process notes
+			expect(staleScanCalls).toBe(0);
+		} finally {
+			await host.dispose();
+			pool.dispose();
+		}
+	});
 });
 
 describe("killProcessTree", () => {

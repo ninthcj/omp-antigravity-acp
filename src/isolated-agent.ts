@@ -17,10 +17,10 @@ import {
 	createAbortError,
 	defaultGeminiDir,
 	detachedSpawnOption,
+	extractAgyWarningBanner,
 	isQuotaOrAuthError,
 	killProcessTree,
 	toAgyProviderError,
-	TRAILING_WARNING_RE,
 	withTimeout,
 } from "./utils.ts";
 
@@ -625,7 +625,7 @@ export class IsolatedAgyAgentPool {
 			if (streamApiError) {
 				throw streamApiError;
 			}
-			const trailingWarning = TRAILING_WARNING_RE.exec(text)?.[1];
+			const trailingWarning = extractAgyWarningBanner(text);
 			if (trailingWarning) {
 				throw toAgyProviderError(trailingWarning);
 			}

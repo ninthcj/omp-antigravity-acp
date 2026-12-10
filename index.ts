@@ -20,6 +20,7 @@ import {
 	PROVIDER_RULES,
 } from "./src/models.ts";
 import { createAgyUsageProvider } from "./src/usage.ts";
+import { extractErrorHttpStatus, isAccountBlockedError, toAgyProviderError } from "./src/utils.ts";
 import { createAgyWebSearch } from "./src/web-search.ts";
 
 const BUNDLED_CATALOG_PROVIDERS = [
@@ -375,8 +376,14 @@ export default function (pi: ExtensionAPI) {
 					const aborted =
 						extOptions?.signal?.aborted ||
 						(error instanceof Error && error.name === "AbortError");
-					const msg = error instanceof Error ? error.message : String(error);
-					const failed: AssistantMessage = {
+					const normalizedErr =
+						!aborted && isAccountBlockedError(error)
+							? toAgyProviderError(error instanceof Error ? error.message : String(error))
+							: error;
+					const msg =
+						normalizedErr instanceof Error ? normalizedErr.message : String(normalizedErr);
+					const errorStatus = aborted ? undefined : extractErrorHttpStatus(normalizedErr);
+					const failed: AssistantMessage & { errorStatus?: number } = {
 						role: "assistant",
 						content: [],
 						api: model.api,
@@ -392,6 +399,7 @@ export default function (pi: ExtensionAPI) {
 						},
 						stopReason: aborted ? "aborted" : "error",
 						errorMessage: msg,
+						...(errorStatus !== undefined ? { errorStatus } : {}),
 						timestamp: Date.now(),
 					};
 					stream.push({ type: "error", reason: aborted ? "aborted" : "error", error: failed });

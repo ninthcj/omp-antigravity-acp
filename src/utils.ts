@@ -100,13 +100,69 @@ export class RateLimitError extends Error {
 	}
 }
 
+/**
+ * Non-retryable terminal account/service block (HTTP 403), such as Terms of Service
+ * suspension (`antigravity.google.com/appeal`) or account verification (`VALIDATION_REQUIRED`).
+ * Emitting `HTTP 403` + `status = 403` maps directly to OMP's `P.AuthFailed` (non-retryable)
+ * so OMP hard-stops immediately instead of retrying or triggering unexpected-stop continuation.
+ */
+export class AccountBlockedError extends Error {
+	readonly status = 403;
+	readonly statusCode = 403;
+	readonly code = "ACCOUNT_BLOCKED";
+	readonly retryable = false;
+
+	constructor(message: string) {
+		super(message);
+		this.name = "AccountBlockedError";
+	}
+}
+
 export const API_ERROR_RE =
 	/(?:^|\n)[^\S\n]*(?:\u26A0\uFE0F?[^\S\n]*)?API error \(attempt \d+\):[^\S\n]*([^\n]+)/;
-export const TRAILING_WARNING_RE = /^\s*\u26A0\uFE0F?[^\S\n]*([^\n]+?)\s*$/;
+export const TRAILING_WARNING_RE = /^\s*\u26A0\uFE0F?[^\S\n]*([\s\S]+?)\s*$/;
+export const ACCOUNT_BLOCKED_RE =
+	/this service has been disabled in this account|violation of terms of service|antigravity\.google\.com\/appeal|\btos_violation(?:_contact_support)?\b|\bworkspace_tos_violation\b|\bvalidation_required\b|verify your account to continue|verify your identity|account (?:has been |is )?(?:suspended|disabled)|\baccount_disabled\b|\brestricted_dasher_user\b|stored oauth credentials definitively rejected|not available in your (?:country|region|location)|verify your age/i;
 export const RATE_LIMIT_RE =
 	/\bRESOURCE_EXHAUSTED\b|\bcode 429\b|\bquota reached\b|\binsufficient quota\b|\bcredits balance is too low\b|\b429\b/i;
 export const AUTH_ERROR_RE =
 	/\b(401|403|unauthorized|unauthenticated|invalid_grant|token\s+expired|not\s+logged\s+in(?:to\s+antigravity)?)\b/i;
+
+const WARNING_LINK_LINE_RE =
+	/^\s*(?:(?:submit appeal|verify account|appeal|learn more|verification|details)\s*:\s*)?https?:\/\/\S+\s*$/i;
+
+/**
+ * Extract the body of an `agy` `⚠ ...` warning banner (single-line or short multi-line
+ * banner such as a ToS suspension + `Submit Appeal: https://antigravity.google.com/appeal`),
+ * while refusing to misclassify long normal assistant prose that happens to start with `⚠`.
+ */
+export function extractAgyWarningBanner(text: string): string | undefined {
+	const match = TRAILING_WARNING_RE.exec(text);
+	const body = match?.[1]?.trim();
+	if (!body) return undefined;
+	if (
+		ACCOUNT_BLOCKED_RE.test(body) ||
+		RATE_LIMIT_RE.test(body) ||
+		AUTH_ERROR_RE.test(body) ||
+		API_ERROR_RE.test(body)
+	) {
+		return body;
+	}
+	const lines = body
+		.split(/\r?\n/)
+		.map(l => l.trim())
+		.filter(l => l.length > 0);
+	if (lines.length <= 1) return body;
+	// Short multi-line warning whose follow-up lines are action links (e.g. Submit Appeal: https://...)
+	if (
+		body.length <= 600 &&
+		lines.length <= 4 &&
+		lines.slice(1).every(line => WARNING_LINK_LINE_RE.test(line))
+	) {
+		return body;
+	}
+	return undefined;
+}
 
 /**
  * Error message emitted when an in-flight turn's old-account `agy acp` process is
@@ -124,8 +180,32 @@ export const AUTH_ERROR_RE =
 export const ACCOUNT_SWITCH_RESET_MESSAGE =
 	"Antigravity account switched; connection reset to reload credentials (stream stall)";
 
+export function isAccountBlockedError(error: unknown): boolean {
+	if (error instanceof AccountBlockedError) return true;
+	const msg = error instanceof Error ? error.message : typeof error === "string" ? error : "";
+	return msg.length > 0 && ACCOUNT_BLOCKED_RE.test(msg);
+}
+
+export function extractErrorHttpStatus(error: unknown): number | undefined {
+	if (error && typeof error === "object") {
+		const rec = error as Record<string, unknown>;
+		for (const key of ["status", "statusCode", "errorStatus"]) {
+			const val = rec[key];
+			if (typeof val === "number" && val >= 100 && val <= 599) return val;
+		}
+	}
+	if (isAccountBlockedError(error)) return 403;
+	return undefined;
+}
+
 export function toAgyProviderError(detail: string): Error {
 	const clean = detail.trim();
+	if (ACCOUNT_BLOCKED_RE.test(clean)) {
+		const msg = /\bHTTP\s+403\b/i.test(clean)
+			? clean
+			: `Antigravity account blocked (HTTP 403): ${clean}`;
+		return new AccountBlockedError(msg);
+	}
 	if (RATE_LIMIT_RE.test(clean)) {
 		return new RateLimitError(`Antigravity CLI rate limited (429): ${clean}`);
 	}
@@ -133,10 +213,10 @@ export function toAgyProviderError(detail: string): Error {
 }
 
 export function isQuotaOrAuthError(error: unknown): boolean {
-	if (error instanceof RateLimitError) return true;
+	if (error instanceof RateLimitError || error instanceof AccountBlockedError) return true;
 	const msg = error instanceof Error ? error.message : typeof error === "string" ? error : "";
 	if (!msg) return false;
-	return RATE_LIMIT_RE.test(msg) || AUTH_ERROR_RE.test(msg);
+	return ACCOUNT_BLOCKED_RE.test(msg) || RATE_LIMIT_RE.test(msg) || AUTH_ERROR_RE.test(msg);
 }
 
 /**

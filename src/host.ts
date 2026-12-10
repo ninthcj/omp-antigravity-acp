@@ -55,6 +55,7 @@ import {
 	type SyncedHistoryState,
 } from "./reconcile.ts";
 import {
+	ACCOUNT_BLOCKED_RE,
 	ACCOUNT_SWITCH_RESET_MESSAGE,
 	API_ERROR_RE,
 	canonicalJson,
@@ -62,14 +63,16 @@ import {
 	defaultGeminiDir,
 	defaultScheduler,
 	detachedSpawnOption,
+	extractAgyWarningBanner,
+	extractErrorHttpStatus,
 	isAbortError,
+	isAccountBlockedError,
 	isPlainObject,
 	isQuotaOrAuthError,
 	type ScheduledTimer,
 	sha256Hex,
 	type TimerScheduler,
 	toAgyProviderError,
-	TRAILING_WARNING_RE,
 	withTimeout,
 } from "./utils.ts";
 
@@ -95,6 +98,8 @@ const AGY_MCP_HARD_DEADLINE_MS = 180_000;
 const MCP_TOOL_TITLE_RE = /\bmcp_(?:omp(?:_[a-f0-9]+)?|ide-tools)_(\S+)/;
 
 const PARTIAL_WARNING_TAIL_RE = /(?:^|\n)[^\S\n]*\u26A0[^\n]*\s*$/;
+const LEADING_WARNING_BANNER_RE = /^\s*\u26A0/;
+const MAX_LEADING_WARNING_BUFFER_CHARS = 1024;
 const MAX_POISONED_SESSION_IDS = 32;
 const LEADING_WARNING_RE = /^[^\S\n]*(?:\u26A0\uFE0F?[^\S\n]*)?/;
 const API_ERROR_PREFIX = "API error (attempt ";
@@ -701,7 +706,10 @@ export function applyAcpUsageToOutput(
 }
 
 class StepWriter {
-	readonly output: AssistantMessage & { providerPayload?: AgyProviderPayload };
+	readonly output: AssistantMessage & {
+		providerPayload?: AgyProviderPayload;
+		errorStatus?: number;
+	};
 	readonly #stream: AssistantMessageEventStream;
 	readonly #model: Model<Api>;
 	readonly #calculateCost: CostCalculator | undefined;
@@ -739,6 +747,10 @@ class StepWriter {
 
 	get done(): boolean {
 		return this.#ended;
+	}
+
+	get hasOutput(): boolean {
+		return this.output.content.some(b => b.type === "text" || b.type === "toolCall");
 	}
 
 	thinking(delta: string): void {
@@ -828,13 +840,16 @@ class StepWriter {
 		this.#stream.end(this.output);
 	}
 
-	fail(reason: "error" | "aborted", errorMessage: string): void {
+	fail(reason: "error" | "aborted", errorMessage: string, errorStatus?: number): void {
 		if (this.#ended) return;
 		this.#ended = true;
 		this.#closeThinking();
 		this.#closeText();
 		this.output.stopReason = reason;
 		this.output.errorMessage = errorMessage;
+		if (errorStatus !== undefined) {
+			this.output.errorStatus = errorStatus;
+		}
 		this.#stream.push({ type: "error", reason, error: this.output });
 		this.#stream.end(this.output);
 	}
@@ -1467,15 +1482,20 @@ export class AgyAcpHost {
 			await req.done.promise;
 		} catch (error) {
 			this.#fail(error);
-			const err = req.aborted || isAbortError(error)
+			const rawErr = req.aborted || isAbortError(error)
 				? createAbortError(signal, "Request was aborted")
 				: error instanceof Error
 					? error
 					: new Error(String(error));
+			const err =
+				!req.aborted && !isAbortError(rawErr) && isAccountBlockedError(rawErr)
+					? toAgyProviderError(rawErr.message)
+					: rawErr;
 			if (!writer.done) {
 				const aborted = req.aborted || isAbortError(err);
+				const blocked = !aborted && isAccountBlockedError(err);
 				let message = err.message;
-				if (!aborted && this.#findExternalStaleAcp && isQuotaOrAuthError(err)) {
+				if (!aborted && !blocked && this.#findExternalStaleAcp && isQuotaOrAuthError(err)) {
 					const knownSwitchCutoff = this.#accountMonitor?.lastPreviousAccountObservedAt;
 					const nowMs = Date.now();
 					// After an observed switch, any process started before the previous account was
@@ -1495,7 +1515,8 @@ export class AgyAcpHost {
 					const hint = formatStaleExternalAgyAcpHint(stale);
 					if (hint) message = `${message} ${hint}`;
 				}
-				writer.fail(aborted ? "aborted" : "error", message);
+				const errorStatus = aborted ? undefined : extractErrorHttpStatus(err);
+				writer.fail(aborted ? "aborted" : "error", message, errorStatus);
 			}
 		} finally {
 			signal?.removeEventListener("abort", onAbort);
@@ -2149,6 +2170,29 @@ export class AgyAcpHost {
 			return;
 		}
 
+		// When no normal output has been emitted yet and `agy` begins the turn with `⚠ ...`,
+		// hold the full (possibly multi-line) banner up to MAX_LEADING_WARNING_BUFFER_CHARS
+		// so multi-line ToS/verification banners (`⚠ ...\n\nSubmit Appeal: https://...`) are
+		// never leaked as normal assistant prose with stopReason="stop".
+		const isLeadingWarningBanner =
+			!writer?.hasOutput &&
+			LEADING_WARNING_BANNER_RE.test(combined) &&
+			combined.length <= MAX_LEADING_WARNING_BUFFER_CHARS;
+		if (isLeadingWarningBanner) {
+			this.#bufferedWarning = { kind, text: combined };
+			return;
+		}
+
+		// Even after normal output has started, if `agy` injects a `⚠` line containing a
+		// terminal account-block message mid-stream, intercept immediately and fail hard.
+		const midStreamWarningMatch = /(?:^|\n)[^\S\n]*\u26A0\uFE0F?[^\S\n]*([\s\S]+)$/.exec(combined);
+		if (midStreamWarningMatch?.[1] && ACCOUNT_BLOCKED_RE.test(midStreamWarningMatch[1])) {
+			const err = toProviderError(midStreamWarningMatch[1]);
+			const finishErr = () => this.#fail(err);
+			this.#cancelActivePrompt().then(finishErr, finishErr);
+			return;
+		}
+
 		const lastLineStart = combined.lastIndexOf("\n") + 1;
 		const prefixHoldIdx = isPotentialApiErrorPrefix(combined.slice(lastLineStart))
 			? lastLineStart
@@ -2189,7 +2233,7 @@ export class AgyAcpHost {
 		}
 
 		const trailingWarning = this.#bufferedWarning
-			? TRAILING_WARNING_RE.exec(this.#bufferedWarning.text)?.[1]
+			? extractAgyWarningBanner(this.#bufferedWarning.text)
 			: undefined;
 		if (trailingWarning) {
 			this.#bufferedWarning = undefined;
