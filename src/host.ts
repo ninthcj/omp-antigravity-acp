@@ -26,6 +26,9 @@ import {
 	type AgyAccountMonitor,
 	type AgyAccountSwitchEvent,
 	AgyAccountTracker,
+	type ExternalAgyAcpProcess,
+	findStaleExternalAgyAcp,
+	formatStaleExternalAgyAcpHint,
 	getSharedAccountMonitor,
 } from "./account-switch.ts";
 import {
@@ -201,6 +204,8 @@ export interface AgyAcpHostOptions {
 	accountMonitor?: AgyAccountMonitor;
 	readAccountFingerprint?: AccountFingerprintReader;
 	disableAccountWatch?: boolean;
+	/** L2 test seam: override read-only stale external `agy acp` lookup for quota error hints. */
+	findExternalStaleAcp?: (cutoffMs: number) => Promise<ExternalAgyAcpProcess[]>;
 	requireToolAnnouncement?: boolean;
 	/**
 	 * Shared in-process tracker of live/committed conversation tails so side-channel turns
@@ -1042,6 +1047,9 @@ export class AgyAcpHost {
 
 	readonly #accountTracker: AgyAccountTracker;
 	readonly #accountMonitor: AgyAccountMonitor | undefined;
+	readonly #findExternalStaleAcp:
+		| ((cutoffMs: number) => Promise<ExternalAgyAcpProcess[]>)
+		| undefined;
 	#unsubscribeAccount: (() => void) | undefined;
 	#credentialVersion = 0;
 	#pendingAccountSwitch: AgyAccountSwitchEvent | undefined;
@@ -1105,6 +1113,11 @@ export class AgyAcpHost {
 					? () => this.#accountMonitor!.probe()
 					: () => Promise.resolve(undefined),
 			});
+		}
+		if (options.findExternalStaleAcp) {
+			this.#findExternalStaleAcp = options.findExternalStaleAcp;
+		} else if (!options.disableAccountWatch && !options.readAccountFingerprint) {
+			this.#findExternalStaleAcp = cutoffMs => findStaleExternalAgyAcp(cutoffMs);
 		}
 
 		if (this.#accountMonitor && !options.disableAccountWatch) {
@@ -1449,7 +1462,29 @@ export class AgyAcpHost {
 					? error
 					: new Error(String(error));
 			if (!writer.done) {
-				writer.fail(req.aborted || isAbortError(err) ? "aborted" : "error", err.message);
+				const aborted = req.aborted || isAbortError(err);
+				let message = err.message;
+				if (!aborted && this.#findExternalStaleAcp && isQuotaOrAuthError(err)) {
+					const knownSwitchCutoff = this.#accountMonitor?.lastPreviousAccountObservedAt;
+					const nowMs = Date.now();
+					// After an observed switch, any process started before the previous account was
+					// last confirmed is strictly stale. Before any switch is observed in this OMP
+					// instance, only flag processes outside our agent or older than 55m (approaching
+					// the 1h OAuth refresh cycle) to avoid noisy hints for healthy sibling OMP windows.
+					const cutoffMs = knownSwitchCutoff ?? nowMs - 5 * 60_000;
+					const candidates = await this.#findExternalStaleAcp(cutoffMs).catch(() => []);
+					const stale =
+						knownSwitchCutoff !== undefined
+							? candidates
+							: candidates.filter(
+									p =>
+										p.startedAtMs < nowMs - 55 * 60_000 ||
+										!p.command.includes(`--agent ${AGENT_NAME}`),
+								);
+					const hint = formatStaleExternalAgyAcpHint(stale);
+					if (hint) message = `${message} ${hint}`;
+				}
+				writer.fail(aborted ? "aborted" : "error", message);
 			}
 		} finally {
 			signal?.removeEventListener("abort", onAbort);

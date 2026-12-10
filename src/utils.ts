@@ -103,7 +103,8 @@ export class RateLimitError extends Error {
 export const API_ERROR_RE =
 	/(?:^|\n)[^\S\n]*(?:\u26A0\uFE0F?[^\S\n]*)?API error \(attempt \d+\):[^\S\n]*([^\n]+)/;
 export const TRAILING_WARNING_RE = /^\s*\u26A0\uFE0F?[^\S\n]*([^\n]+?)\s*$/;
-export const RATE_LIMIT_RE = /\bRESOURCE_EXHAUSTED\b|\bcode 429\b|\b[Qq]uota reached\b|\b429\b/i;
+export const RATE_LIMIT_RE =
+	/\bRESOURCE_EXHAUSTED\b|\bcode 429\b|\bquota reached\b|\binsufficient quota\b|\bcredits balance is too low\b|\b429\b/i;
 export const AUTH_ERROR_RE =
 	/\b(401|403|unauthorized|unauthenticated|invalid_grant|token\s+expired|not\s+logged\s+in(?:to\s+antigravity)?)\b/i;
 

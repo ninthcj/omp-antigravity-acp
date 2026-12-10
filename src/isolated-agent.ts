@@ -210,12 +210,11 @@ export class IsolatedAgyAgentPool {
 
 		if (this.#accountMonitor && !options?.disableAccountWatch) {
 			this.#unsubscribeAccount = this.#accountMonitor.subscribe(fp => {
-				if (this.#boundAccountId && fp.id !== this.#boundAccountId) {
-					this.#boundAccountId = fp.id;
-					this.#handleAccountSwitch();
-				} else if (!this.#boundAccountId) {
-					this.#boundAccountId = fp.id;
-				}
+				// AgyAccountMonitor broadcasts exclusively when prevId !== nextId, so any
+				// notification is a real account switch — always force-kill warm/active
+				// transports even if `#boundAccountId` was not yet populated on first turn.
+				this.#boundAccountId = fp.id;
+				this.#handleAccountSwitch();
 			});
 		}
 	}

@@ -1,10 +1,13 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { watch as fsWatch, type FSWatcher } from "node:fs";
-import { readFile } from "node:fs/promises";
+import { readdir, readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
 import { defaultGeminiDir, isPlainObject } from "./utils.ts";
+
+const LINUX_USER_HZ = 100;
+const STALE_PRUNE_SAFETY_MARGIN_MS = 1_000;
 
 export interface AgyAccountFingerprint {
 	/** Immutable Google account `sub` (or hashed refresh token / app storage fallback). */
@@ -17,6 +20,20 @@ export interface AgyAccountSwitchEvent {
 	previousId: string;
 	nextId: string;
 	nextEmail?: string;
+}
+
+export interface AgyAccountSwitchContext extends AgyAccountSwitchEvent {
+	/** Timestamp (epoch ms) when the monitor observed the switch. */
+	switchedAt: number;
+	/** Last timestamp (epoch ms) when the previous account was confirmed active. */
+	previousObservedAt: number;
+}
+
+export interface ExternalAgyAcpProcess {
+	pid: number;
+	ppid?: number;
+	startedAtMs: number;
+	command: string;
 }
 
 export type AccountFingerprintReader = () => Promise<AgyAccountFingerprint | undefined>;
@@ -232,6 +249,280 @@ export class AgyAccountTracker {
 	}
 }
 
+const AGY_GLOBAL_VALUE_FLAGS = new Set([
+	"--gemini-dir",
+	"--config",
+	"--agent",
+	"--add-dir",
+	"--model",
+	"-m",
+]);
+
+export function isAgyAcpArgv(argv: readonly string[]): boolean {
+	if (argv.length < 2) return false;
+	const rawBin = argv[0]?.trim();
+	if (!rawBin) return false;
+	const bin = path.basename(rawBin.replace(/\\/g, "/")).toLowerCase();
+	if (bin !== "agy" && bin !== "agy.exe") return false;
+	for (let i = 1; i < argv.length; i++) {
+		const arg = argv[i]?.trim();
+		if (!arg) continue;
+		if (arg === "--") return false;
+		if (arg.startsWith("-")) {
+			if (!arg.includes("=") && AGY_GLOBAL_VALUE_FLAGS.has(arg)) {
+				i++;
+			}
+			continue;
+		}
+		return arg === "acp";
+	}
+	return false;
+}
+
+export function formatStaleExternalAgyAcpHint(
+	stale: readonly ExternalAgyAcpProcess[],
+): string | undefined {
+	if (stale.length === 0) return undefined;
+	const preview = stale
+		.slice(0, 3)
+		.map(p => `PID ${p.pid} (started ${new Date(p.startedAtMs).toISOString()})`)
+		.join(", ");
+	const more = stale.length > 3 ? ` (+${stale.length - 3} more)` : "";
+	return `[Note: detected external stale agy acp process(es): ${preview}${more}; stale external agy processes can overwrite shared OAuth credentials on hourly token refresh.]`;
+}
+
+export function parseLinuxProcStat(
+	statContent: string,
+	bootTimeSec: number,
+	clkTck = LINUX_USER_HZ,
+): { ppid: number; startedAtMs: number } | undefined {
+	const closeParen = statContent.lastIndexOf(")");
+	if (closeParen < 0) return undefined;
+	const fields = statContent
+		.slice(closeParen + 1)
+		.trim()
+		.split(/\s+/);
+	// Field 3 (state) is index 0 -> field 4 (ppid) is index 1, field 22 (starttime) is index 19.
+	if (fields.length <= 19) return undefined;
+	const ppid = Number.parseInt(fields[1]!, 10);
+	const startTicks = Number.parseInt(fields[19]!, 10);
+	if (!Number.isFinite(ppid) || !Number.isFinite(startTicks) || startTicks < 0) {
+		return undefined;
+	}
+	return {
+		ppid,
+		startedAtMs: bootTimeSec * 1000 + Math.round((startTicks / clkTck) * 1000),
+	};
+}
+
+export function parseLinuxStatusRealUid(statusContent: string): number | undefined {
+	const match = statusContent.match(/^Uid:\s+(\d+)/m);
+	if (!match?.[1]) return undefined;
+	const uid = Number.parseInt(match[1], 10);
+	return Number.isFinite(uid) ? uid : undefined;
+}
+
+export function parseLinuxBootTimeSec(procStatContent: string): number | undefined {
+	const match = procStatContent.match(/^btime\s+(\d+)/m);
+	if (!match?.[1]) return undefined;
+	const sec = Number.parseInt(match[1], 10);
+	return Number.isFinite(sec) ? sec : undefined;
+}
+
+export function shouldPruneStaleAcpOnSwitch(env: NodeJS.ProcessEnv = process.env): boolean {
+	const raw = env.PI_AGY_PRUNE_STALE_ACP?.trim().toLowerCase();
+	if (!raw) return true;
+	return raw !== "0" && raw !== "false" && raw !== "off" && raw !== "no";
+}
+
+async function listLinuxExternalAgyAcpProcesses(
+	selfPid: number,
+	currentUid: number | undefined,
+): Promise<ExternalAgyAcpProcess[]> {
+	let procStatRaw: string;
+	try {
+		procStatRaw = await readFile("/proc/stat", "utf8");
+	} catch {
+		return [];
+	}
+	const bootTimeSec = parseLinuxBootTimeSec(procStatRaw);
+	if (bootTimeSec === undefined) return [];
+
+	let entries: string[];
+	try {
+		entries = await readdir("/proc");
+	} catch {
+		return [];
+	}
+
+	const results: ExternalAgyAcpProcess[] = [];
+	for (const entry of entries) {
+		if (!/^\d+$/.test(entry)) continue;
+		const pid = Number.parseInt(entry, 10);
+		if (!Number.isFinite(pid) || pid <= 1 || pid === selfPid) continue;
+
+		let cmdlineRaw: Buffer;
+		try {
+			cmdlineRaw = await readFile(`/proc/${pid}/cmdline`);
+		} catch {
+			continue;
+		}
+		if (cmdlineRaw.length === 0) continue;
+		const argv = cmdlineRaw
+			.toString("utf8")
+			.split("\0")
+			.filter(part => part.length > 0);
+		if (!isAgyAcpArgv(argv)) continue;
+
+		if (currentUid !== undefined) {
+			let statusRaw: string;
+			try {
+				statusRaw = await readFile(`/proc/${pid}/status`, "utf8");
+			} catch {
+				continue;
+			}
+			const realUid = parseLinuxStatusRealUid(statusRaw);
+			if (realUid === undefined || realUid !== currentUid) continue;
+		}
+
+		let statRaw: string;
+		try {
+			statRaw = await readFile(`/proc/${pid}/stat`, "utf8");
+		} catch {
+			continue;
+		}
+		const parsed = parseLinuxProcStat(statRaw, bootTimeSec);
+		if (!parsed) continue;
+		// Never touch processes owned directly by this OMP process (managed by our own pools/hosts).
+		if (parsed.ppid === selfPid) continue;
+
+		results.push({
+			pid,
+			ppid: parsed.ppid,
+			startedAtMs: parsed.startedAtMs,
+			command: argv.join(" "),
+		});
+	}
+	return results;
+}
+
+export function parseDarwinPsOutput(
+	stdout: string,
+	selfPid: number,
+): ExternalAgyAcpProcess[] {
+	const results: ExternalAgyAcpProcess[] = [];
+	for (const rawLine of stdout.split(/\r?\n/)) {
+		const line = rawLine.trim();
+		if (!line) continue;
+		// Format: "<pid> <ppid> <Dow Mon DD HH:MM:SS YYYY> <args...>"
+		const match = line.match(
+			/^(\d+)\s+(\d+)\s+([A-Z][a-z]{2}\s+[A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+\d{4})\s+(.+)$/,
+		);
+		if (!match) continue;
+		const pid = Number.parseInt(match[1]!, 10);
+		const ppid = Number.parseInt(match[2]!, 10);
+		const startedAtMs = Date.parse(match[3]!);
+		const command = match[4]!.trim();
+		if (!Number.isFinite(pid) || pid <= 1 || pid === selfPid || ppid === selfPid) continue;
+		if (!Number.isFinite(startedAtMs)) continue;
+		const argv = command.split(/\s+/);
+		if (!isAgyAcpArgv(argv)) continue;
+		results.push({ pid, ppid, startedAtMs, command });
+	}
+	return results;
+}
+
+async function listDarwinExternalAgyAcpProcesses(
+	selfPid: number,
+	currentUid: number | undefined,
+): Promise<ExternalAgyAcpProcess[]> {
+	return new Promise(resolve => {
+		const args =
+			currentUid !== undefined
+				? ["-u", String(currentUid), "-o", "pid=,ppid=,lstart=,args="]
+				: ["-ax", "-o", "pid=,ppid=,lstart=,args="];
+		execFile(
+			"ps",
+			args,
+			{ timeout: 1500, maxBuffer: 512 * 1024, env: { ...process.env, LC_ALL: "C" } },
+			(err, stdout) => {
+				if (err || !stdout) {
+					resolve([]);
+					return;
+				}
+				resolve(parseDarwinPsOutput(stdout, selfPid));
+			},
+		);
+	});
+}
+
+/**
+ * List running `agy acp` processes belonging to the current OS user outside this process tree.
+ * Best-effort and fail-safe on unsupported platforms or permission errors.
+ */
+export async function listExternalAgyAcpProcesses(): Promise<ExternalAgyAcpProcess[]> {
+	const selfPid = process.pid;
+	const currentUid = typeof process.getuid === "function" ? process.getuid() : undefined;
+	if (process.platform === "linux") {
+		return listLinuxExternalAgyAcpProcesses(selfPid, currentUid);
+	}
+	if (process.platform === "darwin") {
+		return listDarwinExternalAgyAcpProcesses(selfPid, currentUid);
+	}
+	return [];
+}
+
+export interface PruneStaleExternalAcpOptions {
+	listProcesses?: () => Promise<ExternalAgyAcpProcess[]>;
+	signalProcess?: (pid: number, signal: NodeJS.Signals) => void;
+	excludePids?: ReadonlySet<number>;
+}
+
+/**
+ * Find external `agy acp` processes started strictly before `cutoffMs`.
+ */
+export async function findStaleExternalAgyAcp(
+	cutoffMs: number,
+	options?: Pick<PruneStaleExternalAcpOptions, "listProcesses" | "excludePids">,
+): Promise<ExternalAgyAcpProcess[]> {
+	const list = options?.listProcesses ?? listExternalAgyAcpProcesses;
+	let procs: ExternalAgyAcpProcess[];
+	try {
+		procs = await list();
+	} catch {
+		return [];
+	}
+	const exclude = options?.excludePids;
+	return procs.filter(p => p.startedAtMs < cutoffMs && (!exclude || !exclude.has(p.pid)));
+}
+
+/**
+ * Terminate external `agy acp` processes that started strictly before an account switch cutoff,
+ * preventing stale out-of-process `agy` daemons (e.g. an idle legacy `pi` window) from
+ * overwriting the shared OS keyring / OAuth token file with old-account credentials on their
+ * hourly token refresh.
+ *
+ * Returns the PIDs that were signaled with SIGTERM.
+ */
+export async function pruneStaleExternalAgyAcp(
+	cutoffMs: number,
+	options?: PruneStaleExternalAcpOptions,
+): Promise<number[]> {
+	const stale = await findStaleExternalAgyAcp(cutoffMs, options);
+	const signalProcess =
+		options?.signalProcess ?? ((pid: number, sig: NodeJS.Signals) => process.kill(pid, sig));
+	const pruned: number[] = [];
+	for (const proc of stale) {
+		try {
+			signalProcess(proc.pid, "SIGTERM");
+			pruned.push(proc.pid);
+		} catch {
+			// Process already exited or lacks permission — ignore cleanly.
+		}
+	}
+	return pruned;
+}
+
 export interface AccountMonitorOptions {
 	tokenPaths?: string[];
 	appStoragePath?: string | null;
@@ -241,9 +532,18 @@ export interface AccountMonitorOptions {
 	readFingerprint?: AccountFingerprintReader;
 	/** Disable filesystem watchers (useful in pure unit tests with custom reader). */
 	disableFsWatch?: boolean;
+	/** Disable automatic pruning of stale external `agy acp` processes on account switch. */
+	disableExternalPrune?: boolean;
+	/** L2 test seam: override external stale `agy acp` pruner. */
+	pruneExternalStaleAcp?: (cutoffMs: number) => Promise<number[]>;
+	/** Clock seam for deterministic testing. */
+	now?: () => number;
 }
 
-export type AccountMonitorListener = (fp: AgyAccountFingerprint) => void;
+export type AccountMonitorListener = (
+	fp: AgyAccountFingerprint,
+	switchContext?: AgyAccountSwitchContext,
+) => void;
 
 /**
  * Deduplicated, reference-counted watcher for Antigravity account changes.
@@ -263,10 +563,17 @@ export class AgyAccountMonitor {
 	#pollTimer: NodeJS.Timeout | undefined;
 	#inFlightProbe: Promise<AgyAccountFingerprint | undefined> | undefined;
 	#lastFingerprint: AgyAccountFingerprint | undefined;
+	#lastProbeAt = 0;
+	#lastConfirmedAt = 0;
+	#lastSwitchAt: number | undefined;
+	#lastPreviousAccountObservedAt: number | undefined;
+	readonly #now: () => number;
+	readonly #externalPruner: ((cutoffMs: number) => Promise<number[]>) | undefined;
 	#running = false;
 
 	constructor(options: AccountMonitorOptions = {}) {
 		this.#options = options;
+		this.#now = options.now ?? Date.now;
 		this.#reader =
 			options.readFingerprint ??
 			(() =>
@@ -276,6 +583,16 @@ export class AgyAccountMonitor {
 						? defaultAgyAppStoragePath()
 						: options.appStoragePath,
 				));
+		if (options.pruneExternalStaleAcp) {
+			this.#externalPruner = options.pruneExternalStaleAcp;
+		} else if (
+			!options.disableExternalPrune &&
+			!options.readFingerprint &&
+			options.tokenPaths === undefined
+		) {
+			this.#externalPruner = cutoffMs =>
+				shouldPruneStaleAcpOnSwitch() ? pruneStaleExternalAgyAcp(cutoffMs) : Promise.resolve([]);
+		}
 	}
 
 	get subscriberCount(): number {
@@ -284,6 +601,29 @@ export class AgyAccountMonitor {
 
 	get lastFingerprint(): AgyAccountFingerprint | undefined {
 		return this.#lastFingerprint;
+	}
+
+	get lastSwitchAt(): number | undefined {
+		return this.#lastSwitchAt;
+	}
+
+	get lastPreviousAccountObservedAt(): number | undefined {
+		return this.#lastPreviousAccountObservedAt;
+	}
+
+	/**
+	 * Probe only when the cached fingerprint is older than `maxAgeMs` (or absent).
+	 * Keeps hot reuse paths near-zero latency while closing the polling gap after switches.
+	 */
+	probeIfStale(maxAgeMs = 1_500): Promise<AgyAccountFingerprint | undefined> {
+		if (
+			this.#lastFingerprint &&
+			this.#lastProbeAt > 0 &&
+			this.#now() - this.#lastProbeAt < maxAgeMs
+		) {
+			return Promise.resolve(this.#lastFingerprint);
+		}
+		return this.probe();
 	}
 
 	subscribe(listener: AccountMonitorListener): () => void {
@@ -309,12 +649,30 @@ export class AgyAccountMonitor {
 				return undefined;
 			}
 			if (!fp) return undefined;
+			const now = this.#now();
 			const prevId = this.#lastFingerprint?.id;
+			const prevConfirmedAt = this.#lastConfirmedAt;
 			this.#lastFingerprint = fp;
+			this.#lastProbeAt = now;
+			this.#lastConfirmedAt = now;
 			if (prevId !== undefined && prevId !== fp.id) {
+				const previousObservedAt = prevConfirmedAt > 0 ? prevConfirmedAt : now;
+				this.#lastSwitchAt = now;
+				this.#lastPreviousAccountObservedAt = previousObservedAt;
+				const switchCtx: AgyAccountSwitchContext = {
+					previousId: prevId,
+					nextId: fp.id,
+					...(fp.email ? { nextEmail: fp.email } : {}),
+					switchedAt: now,
+					previousObservedAt,
+				};
+				if (this.#externalPruner) {
+					const cutoffMs = Math.min(previousObservedAt, now - STALE_PRUNE_SAFETY_MARGIN_MS);
+					void this.#externalPruner(cutoffMs).catch(() => undefined);
+				}
 				for (const listener of [...this.#listeners]) {
 					try {
-						listener(fp);
+						listener(fp, switchCtx);
 					} catch {
 						// Isolate subscriber errors
 					}
@@ -338,6 +696,8 @@ export class AgyAccountMonitor {
 		this.#running = true;
 		const debounceMs = this.#options.debounceMs ?? 300;
 		const schedule = () => {
+			// Immediately invalidate probe freshness cache so any concurrent acquire() probes live.
+			this.#lastProbeAt = 0;
 			clearTimeout(this.#debounceTimer);
 			this.#debounceTimer = setTimeout(() => {
 				this.#debounceTimer = undefined;

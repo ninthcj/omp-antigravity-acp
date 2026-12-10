@@ -79,6 +79,7 @@ interface SessionLease {
 interface SharedProcess {
 	readonly key: string;
 	readonly credentialVersion: number;
+	readonly accountId: string | undefined;
 	readonly backing: BackingProcess;
 	readonly leases: Set<SessionLease>;
 	readonly sessionRoutes: Map<string, SessionLease>;
@@ -332,8 +333,23 @@ export class AgyProcessPool {
 			if (this.#disposed) {
 				throw new Error("Antigravity CLI process pool has been disposed");
 			}
-			const expectedVersion = this.#credentialVersion;
 			let shared = this.#active.get(poolKey);
+			if (shared && !shared.destroyed && !shared.retiring && this.#accountMonitor) {
+				const fp = await this.#accountMonitor.probeIfStale().catch(() => undefined);
+				if (this.#disposed) {
+					throw new Error("Antigravity CLI process pool has been disposed");
+				}
+				if (params.signal.aborted) {
+					throw createAbortError(params.signal, "Request was aborted");
+				}
+				// Re-read after probe: if probe() detected a switch it already called onAccountSwitch().
+				// Also guard against the initial-spawn race where `shared.accountId` differed from `fp.id`.
+				if (fp && shared.accountId && shared.accountId !== fp.id) {
+					this.onAccountSwitch();
+				}
+				shared = this.#active.get(poolKey);
+			}
+			const expectedVersion = this.#credentialVersion;
 			if (shared && (shared.destroyed || shared.retiring || shared.credentialVersion !== expectedVersion)) {
 				this.#retireProcess(shared);
 				shared = undefined;
@@ -374,6 +390,7 @@ export class AgyProcessPool {
 				waiters: 0,
 				promise: (async () => {
 					let sharedRef: SharedProcess | undefined;
+					const spawnAccountId = this.#accountMonitor?.lastFingerprint?.id;
 					const backing = await this.#spawnProcess({
 						binary: params.binary,
 						geminiDir: params.geminiDir,
@@ -403,6 +420,7 @@ export class AgyProcessPool {
 					const shared: SharedProcess = {
 						key: poolKey,
 						credentialVersion,
+						accountId: spawnAccountId ?? this.#accountMonitor?.lastFingerprint?.id,
 						backing,
 						leases: new Set(),
 						sessionRoutes: new Map(),

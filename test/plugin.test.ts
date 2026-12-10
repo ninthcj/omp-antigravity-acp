@@ -9,7 +9,15 @@ import {
 	AgyAccountMonitor,
 	AgyAccountTracker,
 	defaultAgyOauthTokenPaths,
+	formatStaleExternalAgyAcpHint,
+	isAgyAcpArgv,
+	parseDarwinPsOutput,
+	parseLinuxBootTimeSec,
+	parseLinuxProcStat,
+	parseLinuxStatusRealUid,
+	pruneStaleExternalAgyAcp,
 	readAgyAccountFingerprint,
+	shouldPruneStaleAcpOnSwitch,
 } from "../src/account-switch.ts";
 import {
 	applyAcpUsageToOutput,
@@ -905,6 +913,116 @@ describe("OMP feature compatibility fixes", () => {
 			} else {
 				process.env.PI_AGY_GEMINI_DIR = prev;
 			}
+		}
+	});
+
+	test("isAgyAcpArgv and OS process parsers match only agy acp processes", () => {
+		expect(isAgyAcpArgv(["/usr/bin/agy", "acp", "--agent", "omp-antigravity-acp"])).toBe(true);
+		expect(isAgyAcpArgv(["agy", "--gemini-dir", "/tmp/g", "acp", "--disable-telemetry"])).toBe(true);
+		expect(isAgyAcpArgv(["C:\\bin\\agy.exe", "acp"])).toBe(true);
+		expect(isAgyAcpArgv(["/usr/bin/agy", "usage", "--json"])).toBe(false);
+		expect(isAgyAcpArgv(["/usr/bin/agy", "models"])).toBe(false);
+		expect(isAgyAcpArgv(["/usr/bin/agy"])).toBe(false);
+		expect(isAgyAcpArgv(["/opt/Antigravity/resources/bin/language_server", "acp"])).toBe(false);
+		expect(isAgyAcpArgv(["/usr/bin/agy", "--", "acp"])).toBe(false);
+
+		const bootSec = parseLinuxBootTimeSec("cpu 1 2 3\nbtime 1700000000\nprocesses 99\n");
+		expect(bootSec).toBe(1700000000);
+		// Comm containing spaces and parentheses must be parsed via lastIndexOf(")")
+		const statLine =
+			"2650168 (agy (acp) worker) S 2638522 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 12345 999";
+		expect(parseLinuxProcStat(statLine, 1700000000, 100)).toEqual({
+			ppid: 2638522,
+			startedAtMs: 1700000000 * 1000 + 123450,
+		});
+		expect(parseLinuxStatusRealUid("Name:\tagy\nUid:\t1000\t1000\t1000\t1000\n")).toBe(1000);
+
+		const darwin = parseDarwinPsOutput(
+			[
+				" 100 1 Thu Dec 10 12:00:00 2026 /usr/local/bin/agy acp --agent pi-tools",
+				" 101 999 Thu Dec 10 12:05:00 2026 /usr/local/bin/agy acp --agent omp-antigravity-acp",
+				" 102 1 Thu Dec 10 12:00:00 2026 /usr/local/bin/agy usage --json",
+			].join("\n"),
+			999,
+		);
+		expect(darwin).toHaveLength(1);
+		expect(darwin[0]!.pid).toBe(100);
+	});
+
+	test("shouldPruneStaleAcpOnSwitch defaults true and honors opt-out values", () => {
+		expect(shouldPruneStaleAcpOnSwitch({})).toBe(true);
+		expect(shouldPruneStaleAcpOnSwitch({ PI_AGY_PRUNE_STALE_ACP: "1" })).toBe(true);
+		expect(shouldPruneStaleAcpOnSwitch({ PI_AGY_PRUNE_STALE_ACP: "0" })).toBe(false);
+		expect(shouldPruneStaleAcpOnSwitch({ PI_AGY_PRUNE_STALE_ACP: "false" })).toBe(false);
+		expect(shouldPruneStaleAcpOnSwitch({ PI_AGY_PRUNE_STALE_ACP: "OFF" })).toBe(false);
+	});
+
+	test("pruneStaleExternalAgyAcp signals only processes strictly older than cutoffMs", async () => {
+		const signaled: Array<{ pid: number; sig: NodeJS.Signals }> = [];
+		const pruned = await pruneStaleExternalAgyAcp(10_000, {
+			listProcesses: async () => [
+				{ pid: 1001, ppid: 500, startedAtMs: 5_000, command: "/usr/bin/agy acp --agent old-pi" },
+				{ pid: 1002, ppid: 501, startedAtMs: 9_999, command: "/usr/bin/agy acp --agent excluded" },
+				{ pid: 1003, ppid: 502, startedAtMs: 10_000, command: "/usr/bin/agy acp --agent boundary" },
+				{ pid: 1004, ppid: 503, startedAtMs: 12_000, command: "/usr/bin/agy acp --agent fresh-omp" },
+			],
+			excludePids: new Set([1002]),
+			signalProcess: (pid, sig) => signaled.push({ pid, sig }),
+		});
+		expect(pruned).toEqual([1001]);
+		expect(signaled).toEqual([{ pid: 1001, sig: "SIGTERM" }]);
+
+		const hint = formatStaleExternalAgyAcpHint([
+			{ pid: 2650168, startedAtMs: Date.UTC(2026, 11, 9, 15, 37, 35), command: "/usr/bin/agy acp" },
+		]);
+		expect(hint).toContain("PID 2650168");
+		expect(hint).toContain("overwrite shared OAuth credentials");
+	});
+
+	test("AgyAccountMonitor triggers external stale prune with previousObservedAt cutoff only on real switches", async () => {
+		let nowMs = 100_000;
+		let currentId = "kr:sub:account-a";
+		let reads = 0;
+		const pruneCutoffs: number[] = [];
+		const monitor = new AgyAccountMonitor({
+			disableFsWatch: true,
+			keyringPollMs: 0,
+			now: () => nowMs,
+			readFingerprint: async () => {
+				reads++;
+				return { id: currentId };
+			},
+			pruneExternalStaleAcp: async cutoffMs => {
+				pruneCutoffs.push(cutoffMs);
+				return [];
+			},
+		});
+
+		try {
+			await monitor.probe();
+			expect(pruneCutoffs).toEqual([]);
+			expect(reads).toBe(1);
+
+			// Within maxAgeMs, probeIfStale uses cached value without hitting reader
+			nowMs = 100_500;
+			await monitor.probeIfStale(1_500);
+			expect(reads).toBe(1);
+
+			// Same account refresh after maxAgeMs advances previousObservedAt without pruning
+			nowMs = 105_000;
+			await monitor.probeIfStale(1_500);
+			expect(reads).toBe(2);
+			expect(pruneCutoffs).toEqual([]);
+
+			// Account switches at 110_000 -> cutoff must be <= previousObservedAt (105_000)
+			nowMs = 110_000;
+			currentId = "kr:sub:account-b";
+			await monitor.probe();
+			expect(pruneCutoffs).toEqual([105_000]);
+			expect(monitor.lastSwitchAt).toBe(110_000);
+			expect(monitor.lastPreviousAccountObservedAt).toBe(105_000);
+		} finally {
+			monitor.dispose();
 		}
 	});
 });

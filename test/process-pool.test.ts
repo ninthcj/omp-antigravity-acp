@@ -959,6 +959,192 @@ describe("IsolatedAgyAgentPool account-switch and 429/quota hardening", () => {
 		pool.dispose();
 		monitor.dispose();
 	});
+
+	test("force-kills warm isolated transport on monitor switch even when initial baseline probe returned undefined", async () => {
+		let currentFp: { id: string } | undefined;
+		const monitor = new AgyAccountMonitor({
+			disableFsWatch: true,
+			keyringPollMs: 0,
+			readFingerprint: async () => currentFp,
+		});
+		const { transports, spawnTransport } = createFakeIsolatedTransportFactory(
+			async (sid, emit) => {
+				emit({
+					sessionId: sid,
+					update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } },
+				});
+				return { stopReason: "end_turn" };
+			},
+		);
+		const pool = new IsolatedAgyAgentPool(
+			{ name: "test-isolated-first-switch", description: "test", prompt: "test", tools: [] },
+			{
+				accountMonitor: monitor,
+				spawnTransport,
+			},
+		);
+
+		try {
+			// Turn 1 happens while initial fingerprint read fails (returns undefined) -> #boundAccountId stays undefined
+			await pool.runTurn({ promptText: "first" });
+			expect(transports).toHaveLength(1);
+			expect(transports[0]!.killed).toBe(false);
+
+			// Monitor subsequently establishes baseline A, then switches to B
+			currentFp = { id: "kr:sub:acct-a" };
+			await monitor.probe();
+			currentFp = { id: "kr:sub:acct-b" };
+			await monitor.probe();
+
+			// Warm transport #1 MUST be killed immediately on switch broadcast!
+			expect(transports[0]!.killed).toBe(true);
+		} finally {
+			pool.dispose();
+			monitor.dispose();
+		}
+	});
+});
+
+describe("AgyProcessPool warm-reuse verification & stale external agy diagnostic", () => {
+	test("probes account fingerprint before reusing warm pooled process and kills stale process immediately", async () => {
+		let nowMs = 10_000;
+		let currentAccount = "kr:sub:acct-1";
+		const monitor = new AgyAccountMonitor({
+			disableFsWatch: true,
+			keyringPollMs: 0,
+			now: () => nowMs,
+			readFingerprint: async () => ({ id: currentAccount }),
+		});
+		await monitor.probe();
+
+		const { records, spawnProcess } = createMockProcessFactory();
+		const pool = new AgyProcessPool({
+			spawnProcess,
+			accountMonitor: monitor,
+		});
+		const starter = pool.createTransportStarter();
+		const hostA = new AgyAcpHost({
+			startTransport: starter,
+			disableAccountWatch: true,
+		});
+		const hostB = new AgyAcpHost({
+			startTransport: starter,
+			disableAccountWatch: true,
+		});
+
+		try {
+			// Turn 1 warms process #1 on acct-1
+			const s1 = new FakeStream();
+			const r1 = hostA.step(
+				TEST_MODEL,
+				{ systemPrompt: "S", messages: [userMessage("hi")] },
+				{ cwd: "/tmp", sessionId: "s-1" },
+				s1 as unknown as AssistantMessageEventStream,
+			);
+			while (records.length === 0 || records[0]!.prompts.length < 1) await Bun.sleep(5);
+			records[0]!.emitUpdate({
+				sessionId: records[0]!.newSessions[0]!,
+				update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok1" } },
+			});
+			records[0]!.prompts[0]!.resolve({ stopReason: "end_turn" });
+			await r1;
+			expect(records).toHaveLength(1);
+			expect(records[0]!.closed).toBe(false);
+
+			// External switch happens >1.5s later without waiting for the 5s keyring poll
+			nowMs = 12_000;
+			currentAccount = "kr:sub:acct-2";
+
+			// A brand-new host acquires from pool -> acquire() probes live, kills process #1, spawns process #2
+			const s2 = new FakeStream();
+			const r2 = hostB.step(
+				TEST_MODEL,
+				{ systemPrompt: "S", messages: [userMessage("hi2")] },
+				{ cwd: "/tmp", sessionId: "s-2" },
+				s2 as unknown as AssistantMessageEventStream,
+			);
+			while (records.length < 2 || records[1]!.prompts.length < 1) await Bun.sleep(5);
+			expect(records[0]!.closed).toBe(true);
+			expect(records).toHaveLength(2);
+			records[1]!.emitUpdate({
+				sessionId: records[1]!.newSessions[0]!,
+				update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok2" } },
+			});
+			records[1]!.prompts[0]!.resolve({ stopReason: "end_turn" });
+			await r2;
+			expect(s2.finalMessage?.stopReason).toBe("stop");
+		} finally {
+			await Promise.all([hostA.dispose(), hostB.dispose()]);
+			pool.dispose();
+			monitor.dispose();
+		}
+	});
+
+	test("appends stale external agy acp diagnostic hint on AI credits/quota errors only", async () => {
+		const { records, spawnProcess } = createMockProcessFactory();
+		const pool = new AgyProcessPool({
+			spawnProcess,
+			disableAccountWatch: true,
+		});
+		const starter = pool.createTransportStarter();
+		let scanCalls = 0;
+		const host = new AgyAcpHost({
+			startTransport: starter,
+			disableAccountWatch: true,
+			findExternalStaleAcp: async () => {
+				scanCalls++;
+				return [
+					{
+						pid: 777777,
+						ppid: 7635,
+						startedAtMs: Date.now() - 10 * 60_000,
+						command: "/usr/bin/agy acp --agent omp-antigravity-acp --gemini-dir /home/u/.gemini",
+					},
+					{
+						pid: 2650168,
+						ppid: 2638522,
+						startedAtMs: Date.UTC(2026, 11, 9, 15, 37, 35),
+						command: "/usr/bin/agy acp --agent pi-tools-2638522",
+					},
+				];
+			},
+		});
+
+		try {
+			const sQuota = new FakeStream();
+			const rQuota = host.step(
+				TEST_MODEL,
+				{ systemPrompt: "S", messages: [userMessage("hello")] },
+				{ cwd: "/tmp", sessionId: "s-quota" },
+				sQuota as unknown as AssistantMessageEventStream,
+			);
+			while (records.length === 0 || records[0]!.prompts.length < 1) await Bun.sleep(5);
+			records[0]!.prompts[0]!.reject(new Error("Your AI credits balance is too low to continue."));
+			await rQuota;
+			expect(sQuota.finalMessage?.stopReason).toBe("error");
+			expect(sQuota.finalMessage?.errorMessage).toContain("Your AI credits balance is too low to continue.");
+			expect(sQuota.finalMessage?.errorMessage).toContain("PID 2650168");
+			expect(sQuota.finalMessage?.errorMessage).not.toContain("PID 777777");
+			expect(scanCalls).toBe(1);
+
+			// Non-quota errors must NOT scan or append the stale-process hint
+			const sOther = new FakeStream();
+			const rOther = host.step(
+				TEST_MODEL,
+				{ systemPrompt: "S", messages: [userMessage("hello2")] },
+				{ cwd: "/tmp", sessionId: "s-other" },
+				sOther as unknown as AssistantMessageEventStream,
+			);
+			while (records.length < 2 || records[1]!.prompts.length < 1) await Bun.sleep(5);
+			records[1]!.prompts[0]!.reject(new Error("Synthetic internal parser failure"));
+			await rOther;
+			expect(sOther.finalMessage?.errorMessage).toBe("Synthetic internal parser failure");
+			expect(scanCalls).toBe(1);
+		} finally {
+			await host.dispose();
+			pool.dispose();
+		}
+	});
 });
 
 describe("killProcessTree", () => {
