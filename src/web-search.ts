@@ -268,6 +268,7 @@ export interface AgyWebSearchOptions {
 
 export interface AgyWebSearchHandle {
 	search: (params: SearchParams) => Promise<SearchResponse>;
+	drain: () => void;
 	dispose: () => void;
 }
 
@@ -354,6 +355,7 @@ export function createAgyWebSearch(options: AgyWebSearchOptions = {}): AgyWebSea
 
 	return {
 		search,
+		drain: () => pool?.drain(),
 		dispose: () => pool?.dispose(),
 	};
 }

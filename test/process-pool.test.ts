@@ -1301,6 +1301,68 @@ describe("AgyProcessPool warm-reuse verification & stale external agy diagnostic
 			pool.dispose();
 		}
 	});
+
+	test("drain() on session_shutdown preserves in-flight turns, destroys idle processes, and allows subsequent acquires without bricking the pool", async () => {
+		const { records, spawnProcess } = createMockProcessFactory();
+		const pool = new AgyProcessPool({
+			spawnProcess,
+			disableAccountWatch: true,
+		});
+		const starter = pool.createTransportStarter();
+		const hostMain = new AgyAcpHost({ startTransport: starter, disableAccountWatch: true });
+		const hostAfter = new AgyAcpHost({ startTransport: starter, disableAccountWatch: true });
+
+		try {
+			// Start an in-flight main turn
+			const s1 = new FakeStream();
+			const r1 = hostMain.step(
+				TEST_MODEL,
+				{ systemPrompt: "S", messages: [userMessage("working")] },
+				{ cwd: "/tmp", sessionId: "s-main-live" },
+				s1 as unknown as AssistantMessageEventStream,
+			);
+			while (records.length === 0 || records[0]!.prompts.length < 1) await Bun.sleep(5);
+
+			// Simulate `/tan` or subagent firing `{ type: "session_shutdown" }` -> pool.drain()
+			pool.drain();
+
+			// Active main turn MUST NOT be killed mid-flight
+			expect(records[0]!.closed).toBe(false);
+			records[0]!.emitUpdate({
+				sessionId: records[0]!.newSessions[0]!,
+				update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "still-alive" } },
+			});
+			records[0]!.prompts[0]!.resolve({ stopReason: "end_turn" });
+			await r1;
+			expect(s1.finalMessage?.stopReason).toBe("stop");
+
+			// Once main host releases its retiring lease (or on next turn), old backing process is torn down
+			await hostMain.dispose();
+			expect(records[0]!.closed).toBe(true);
+
+			// Subsequent request MUST seamlessly spawn backing process #2 instead of throwing "pool has been disposed"
+			const s2 = new FakeStream();
+			const r2 = hostAfter.step(
+				TEST_MODEL,
+				{ systemPrompt: "S", messages: [userMessage("after-shutdown")] },
+				{ cwd: "/tmp", sessionId: "s-after-drain" },
+				s2 as unknown as AssistantMessageEventStream,
+			);
+			while (records.length < 2 || records[1]!.prompts.length < 1) await Bun.sleep(5);
+			records[1]!.emitUpdate({
+				sessionId: records[1]!.newSessions[0]!,
+				update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "recovered" } },
+			});
+			records[1]!.prompts[0]!.resolve({ stopReason: "end_turn" });
+			await r2;
+
+			expect(records).toHaveLength(2);
+			expect(s2.finalMessage?.stopReason).toBe("stop");
+		} finally {
+			await Promise.all([hostMain.dispose(), hostAfter.dispose()]);
+			pool.dispose();
+		}
+	});
 });
 
 describe("killProcessTree", () => {

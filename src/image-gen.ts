@@ -253,6 +253,7 @@ export interface AgyImageGeneratorHandle {
 		request: ImageGenerationRequest,
 		options: ImageGenerationOptions,
 	) => Promise<ImageGenerationResult>;
+	drain: () => void;
 	dispose: () => void;
 }
 
@@ -385,6 +386,7 @@ export function createAgyImageGenerator(opts: AgyImageGeneratorOptions = {}): Ag
 
 	return {
 		generate,
+		drain: () => pool?.drain(),
 		dispose: () => pool?.dispose(),
 	};
 }

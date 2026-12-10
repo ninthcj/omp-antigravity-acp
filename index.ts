@@ -422,6 +422,16 @@ export default function (pi: ExtensionAPI) {
 		void host.dispose();
 	};
 
+	const drainSessionResources = (): void => {
+		for (const host of fallbackHosts.values()) {
+			retireFallbackHost(host);
+		}
+		fallbackHosts.clear();
+		processPool.drain();
+		webSearchHandle.drain();
+		imageGeneratorHandle.drain();
+	};
+
 	const disposeAllResources = (): void => {
 		for (const host of fallbackHosts.values()) {
 			retireFallbackHost(host);
@@ -438,9 +448,6 @@ export default function (pi: ExtensionAPI) {
 	pi.on(
 		"session_shutdown",
 		(event: { sessionId?: string } | undefined) => {
-			// Only perform targeted single-session cleanup when an explicit `event.sessionId`
-			// is supplied; OMP's standard `session_shutdown` emits `{ type: "session_shutdown" }`
-			// when tearing down the whole extension runner and must dispose shared pools too.
 			if (event?.sessionId) {
 				const host = fallbackHosts.get(event.sessionId);
 				if (host) {
@@ -449,7 +456,11 @@ export default function (pi: ExtensionAPI) {
 				}
 				return;
 			}
-			disposeAllResources();
+			// OMP emits `{ type: "session_shutdown" }` (without sessionId) whenever any session
+			// disposes — including `/tan` clones, subagents, and session reloads — while the global
+			// `streamSimple` provider closure may still serve live or future turns. Drain idle/retiring
+			// processes without permanently bricking the pool (`dispose()` stays on `process.once("exit")`).
+			drainSessionResources();
 		},
 	);
 }

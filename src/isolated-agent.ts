@@ -297,6 +297,24 @@ export class IsolatedAgyAgentPool {
 		}
 	}
 
+	/**
+	 * Release idle warm transport without permanently disposing the pool (for `session_shutdown`).
+	 * If a turn is currently running on `#warm`, mark it stale so it tears down on completion.
+	 */
+	drain(): void {
+		this.#clearIdleTimer();
+		if (this.#warm) {
+			if (this.#warmBusy) {
+				this.#warmStale = true;
+			} else {
+				const warm = this.#warm;
+				this.#warm = undefined;
+				this.#warmStale = false;
+				this.#destroyTransport(warm);
+			}
+		}
+	}
+
 	dispose(): void {
 		this.#disposed = true;
 		this.#unsubscribeAccount?.();
