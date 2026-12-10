@@ -44,7 +44,13 @@ type NormalizedPart =
 	| { type: "text"; text: string }
 	| { type: "thinking"; value: string }
 	| { type: "image"; value: string }
-	| { type: "toolCall"; value: string };
+	| {
+			type: "toolCall";
+			id: string;
+			name: string;
+			args: Record<string, unknown>;
+			value: string;
+	  };
 
 export interface SyncedMessageEntry {
 	digest: string;
@@ -74,6 +80,9 @@ export type ReconcilePlan =
 const OMITTED_ALL_IMAGES_MARKER = "[image omitted: provider image limit]";
 const OMITTED_IMAGES_COUNT_RE = /^\[(\d+) images? omitted: provider image limit\]$/;
 const SHAKEN_MARKER_RE = /\[shaken ~\d+ tokens(?: — recover: [^\]]+ \(region \d+\))?\]/g;
+const WHOLE_SHAKEN_LINE_RE = /^\[shaken ~\d+ tokens(?: — recover: [^\]]+ \(region \d+\))?\]\r?$/;
+const COMPACTED_FOOTER_RE = /^\[… \d+ lines? compacted \(~\d+ tokens\)(?: — recover: [^\]]+ \(region \d+\))?\]\r?$/;
+const OMITTED_LINES_RE = /^… \[(\d+) lines? omitted\]\r?$/;
 const SUPERSEDED_READ_MARKER = "[Superseded by a newer read of this file]";
 
 function isSupersededToolResult(msg: ToolResultMessage): boolean {
@@ -85,6 +94,29 @@ function isSupersededToolResult(msg: ToolResultMessage): boolean {
 	return isPlainObject(only) && only.type === "text" && only.text === SUPERSEDED_READ_MARKER;
 }
 
+function isShakenOrCompactedToolResult(msg: ToolResultMessage): boolean {
+	let text = "";
+	if (typeof msg.content === "string") {
+		text = msg.content;
+	} else if (Array.isArray(msg.content)) {
+		const textBlocks: string[] = [];
+		for (const item of msg.content) {
+			if (isPlainObject(item) && item.type === "text" && typeof item.text === "string") {
+				textBlocks.push(item.text);
+			}
+		}
+		text = textBlocks.join("\n");
+	}
+	if (!text) return false;
+	const lines = text.split("\n");
+	for (let i = lines.length - 1; i >= 0; i--) {
+		const line = lines[i]!;
+		if (line.length === 0) continue;
+		return WHOLE_SHAKEN_LINE_RE.test(line) || COMPACTED_FOOTER_RE.test(line);
+	}
+	return false;
+}
+
 function parseOmittedImageCount(text: string): number | undefined {
 	const match = OMITTED_IMAGES_COUNT_RE.exec(text);
 	if (!match) return undefined;
@@ -92,12 +124,7 @@ function parseOmittedImageCount(text: string): number | undefined {
 	return Number.isSafeInteger(n) && n > 0 ? n : undefined;
 }
 
-/**
- * Match OMP's context-shaker text elision: one or more contiguous chunks of `original`
- * replaced with `[shaken ~N tokens ...]` markers in `elided`.
- */
-export function isTextElisionMatch(original: string, candidate: string): boolean {
-	if (original === candidate) return true;
+function matchShakenInline(original: string, candidate: string): boolean {
 	if (!candidate.includes("[shaken ~")) return false;
 	const literalSegments: string[] = [];
 	let lastEnd = 0;
@@ -127,6 +154,134 @@ export function isTextElisionMatch(original: string, candidate: string): boolean
 		cursor = found + seg.length;
 	}
 	return true;
+}
+
+function findLastCompactedFooter(lines: readonly string[]): number {
+	for (let i = lines.length - 1; i >= 0; i--) {
+		if (COMPACTED_FOOTER_RE.test(lines[i]!)) return i;
+	}
+	return -1;
+}
+
+function compactedChunkLineDelta(chunkLines: readonly string[]): number {
+	const lastFooter = findLastCompactedFooter(chunkLines);
+	let delta = 0;
+	for (let i = 0; i < chunkLines.length; i++) {
+		const line = chunkLines[i]!;
+		if (COMPACTED_FOOTER_RE.test(line)) continue;
+		if (i < lastFooter) {
+			const omitted = OMITTED_LINES_RE.exec(line);
+			if (omitted) {
+				const skip = Number(omitted[1]);
+				if (!Number.isSafeInteger(skip) || skip <= 0) return -1;
+				delta += skip;
+				continue;
+			}
+		}
+		delta++;
+	}
+	return delta;
+}
+
+function matchCompactedChunkAt(
+	oLines: readonly string[],
+	startOi: number,
+	chunkLines: readonly string[],
+): number {
+	const lastFooter = findLastCompactedFooter(chunkLines);
+	let oi = startOi;
+	for (let i = 0; i < chunkLines.length; i++) {
+		const cLine = chunkLines[i]!;
+		if (COMPACTED_FOOTER_RE.test(cLine)) continue;
+		const beforeFooter = i < lastFooter;
+		if (beforeFooter) {
+			const omitted = OMITTED_LINES_RE.exec(cLine);
+			if (omitted) {
+				const skip = Number(omitted[1]);
+				if (!Number.isSafeInteger(skip) || skip <= 0 || oi + skip > oLines.length) {
+					return -1;
+				}
+				oi += skip;
+				continue;
+			}
+		}
+		if (oi >= oLines.length) return -1;
+		const oLine = oLines[oi]!;
+		const cleanCandidateLine = cLine.endsWith("\r") ? cLine.slice(0, -1) : cLine;
+		if (
+			oLine === cLine ||
+			(beforeFooter &&
+				cleanCandidateLine.endsWith("…") &&
+				cleanCandidateLine.length > 1 &&
+				oLine.startsWith(cleanCandidateLine.slice(0, -1))) ||
+			(cLine.includes("[shaken ~") && matchShakenInline(oLine, cLine))
+		) {
+			oi++;
+			continue;
+		}
+		return -1;
+	}
+	return oi;
+}
+
+function matchCompactedLines(original: string, candidate: string): boolean {
+	const oLines = original.split("\n");
+	const cLines = candidate.split("\n");
+	if (findLastCompactedFooter(cLines) < 0) return false;
+
+	const chunks: string[][] = [[]];
+	for (const line of cLines) {
+		if (WHOLE_SHAKEN_LINE_RE.test(line)) {
+			chunks.push([]);
+		} else {
+			chunks[chunks.length - 1]!.push(line);
+		}
+	}
+
+	if (chunks.length === 1) {
+		return matchCompactedChunkAt(oLines, 0, chunks[0]!) === oLines.length;
+	}
+
+	let cursor = matchCompactedChunkAt(oLines, 0, chunks[0]!);
+	if (cursor < 0) return false;
+
+	const lastChunk = chunks[chunks.length - 1]!;
+	const lastDelta = compactedChunkLineDelta(lastChunk);
+	if (lastDelta < 0) return false;
+	const endLimit = oLines.length - lastDelta;
+	if (cursor > endLimit) return false;
+	if (matchCompactedChunkAt(oLines, endLimit, lastChunk) !== oLines.length) return false;
+
+	for (let c = 1; c < chunks.length - 1; c++) {
+		const chunk = chunks[c]!;
+		const delta = compactedChunkLineDelta(chunk);
+		if (delta < 0) return false;
+		let matchedAt = -1;
+		for (let pos = cursor; pos + delta <= endLimit; pos++) {
+			if (matchCompactedChunkAt(oLines, pos, chunk) === pos + delta) {
+				matchedAt = pos + delta;
+				break;
+			}
+		}
+		if (matchedAt < 0) return false;
+		cursor = matchedAt;
+	}
+	return true;
+}
+
+/**
+ * Match OMP's context-shaker text rewrites:
+ * - elision: contiguous chunks replaced with `[shaken ~N tokens ...]`
+ * - line compaction: kept head/tail/signal lines, `… [N line(s) omitted]`,
+ *   long-line `…` truncation, and `[… N line(s) compacted (~M tokens) ...]` footers.
+ */
+export function isTextElisionMatch(original: string, candidate: string): boolean {
+	if (original === candidate) return true;
+	const hasCompacted = candidate.includes("compacted (~");
+	if (hasCompacted && matchCompactedLines(original, candidate)) {
+		return true;
+	}
+	return matchShakenInline(original, candidate);
 }
 
 export function isUserOrDeveloperMessage(msg: Message): boolean {
@@ -205,7 +360,7 @@ function normalizeMessageForStructuralDigest(msg: Message): Record<string, unkno
 			case "text":
 				return [{ type: "text", text: part.text }];
 			case "toolCall":
-				return [{ type: "toolCall", value: part.value }];
+				return [{ type: "toolCall", id: part.id, name: part.name }];
 			case "thinking":
 			case "image":
 				return [];
@@ -263,12 +418,16 @@ function extractNormalizedParts(msg: Message): NormalizedPart[] {
 				break;
 			case "toolCall":
 				if (typeof block.id === "string" && typeof block.name === "string") {
+					const args = isPlainObject(block.arguments) ? block.arguments : {};
 					parts.push({
 						type: "toolCall",
+						id: block.id,
+						name: block.name,
+						args,
 						value: canonicalJson({
 							id: block.id,
 							name: block.name,
-							arguments: block.arguments ?? {},
+							arguments: args,
 						}),
 					});
 				}
@@ -313,6 +472,37 @@ function stripImageOmissionMarkers(parts: readonly NormalizedPart[]): {
 	};
 }
 
+function toolCallArgValueMatch(recorded: unknown, candidate: unknown, allowTextElision: boolean): boolean {
+	if (recorded === candidate) return true;
+	if (
+		allowTextElision &&
+		typeof recorded === "string" &&
+		typeof candidate === "string" &&
+		isTextElisionMatch(recorded, candidate)
+	) {
+		return true;
+	}
+	if (isPlainObject(recorded) && isPlainObject(candidate)) {
+		return toolCallArgsMatch(recorded, candidate, allowTextElision);
+	}
+	return canonicalJson(recorded) === canonicalJson(candidate);
+}
+
+function toolCallArgsMatch(
+	recorded: Record<string, unknown>,
+	candidate: Record<string, unknown>,
+	allowTextElision: boolean,
+): boolean {
+	const recKeys = Object.keys(recorded);
+	const curKeys = Object.keys(candidate);
+	if (recKeys.length !== curKeys.length) return false;
+	for (const key of recKeys) {
+		if (!Object.prototype.hasOwnProperty.call(candidate, key)) return false;
+		if (!toolCallArgValueMatch(recorded[key], candidate[key], allowTextElision)) return false;
+	}
+	return true;
+}
+
 function matchParts(
 	candidate: readonly NormalizedPart[],
 	recorded: readonly NormalizedPart[],
@@ -326,6 +516,19 @@ function matchParts(
 		if (rec.type === "text") {
 			if (cur?.type !== "text") return undefined;
 			if (cur.text !== rec.text && (!options.allowTextElision || !isTextElisionMatch(rec.text, cur.text))) {
+				return undefined;
+			}
+		} else if (rec.type === "toolCall") {
+			if (cur?.type !== "toolCall") return undefined;
+			if (
+				cur.value !== rec.value &&
+				!(
+					options.allowTextElision &&
+					cur.id === rec.id &&
+					cur.name === rec.name &&
+					toolCallArgsMatch(rec.args, cur.args, true)
+				)
+			) {
 				return undefined;
 			}
 		} else if (cur?.type !== rec.type || cur.value !== rec.value) {
@@ -351,8 +554,8 @@ function entryMatchesMessage(entry: SyncedMessageEntry, msg: Message): boolean {
 		if (msg.toolName !== rec.name || Boolean(msg.isError) !== rec.isError) {
 			return false;
 		}
-		// OMP's read-dedup replaces earlier reads of the same file in-place without setting `prunedAt`.
-		if (isSupersededToolResult(msg)) {
+		// OMP's read-dedup and line-compacting shake rewrite tool results in-place without `prunedAt`.
+		if (isSupersededToolResult(msg) || (!entry.parts && isShakenOrCompactedToolResult(msg))) {
 			return true;
 		}
 	}
@@ -360,7 +563,7 @@ function entryMatchesMessage(entry: SyncedMessageEntry, msg: Message): boolean {
 	if (!entry.parts) return false;
 
 	const currentParts = extractNormalizedParts(msg);
-	const allowTextElision = msg.role !== "toolResult";
+	const allowTextElision = true;
 	if (matchParts(currentParts, entry.parts, { allowTextElision, allowImageOmission: false }) === 0) {
 		return true;
 	}

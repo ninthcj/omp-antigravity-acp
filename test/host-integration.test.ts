@@ -1500,4 +1500,140 @@ describe("AgyAcpHost integration suite (8 failure modes)", () => {
 			}
 		}
 	});
+
+	test("14. preserves live agy conversationId across mid-turn and cross-turn OMP shake (toolCallArg + compacted prose + unpruned compacted toolResult)", async () => {
+		const readConversationId = (msg: unknown): string | undefined => {
+			if (!msg || typeof msg !== "object" || !("providerPayload" in msg)) return undefined;
+			const payload = msg.providerPayload;
+			if (!payload || typeof payload !== "object" || !("conversationId" in payload)) return undefined;
+			return typeof payload.conversationId === "string" ? payload.conversationId : undefined;
+		};
+		const clock = new VirtualClock();
+		const sendTools = [
+			{
+				name: "vibe_send",
+				description: "send message",
+				parameters: { type: "object", properties: { message: { type: "string" } }, required: ["message"] },
+			},
+		] as unknown as Context["tools"];
+		const longArg = "Line 1\nLine 2\nLine 3\nLine 4\nLine 5";
+		const longReply = [
+			"## Summary",
+			"detail A",
+			"detail B",
+			"detail C",
+			"Conclusion.",
+		].join("\n");
+
+		let promptIdx = 0;
+		const { startTransport, transports } = createMockTransportFactory({
+			onPrompt(transport, call) {
+				promptIdx++;
+				if (promptIdx === 1) {
+					void (async () => {
+						transport.emitUpdate(call.sessionId, {
+							sessionUpdate: "tool_call",
+							title: "mcp_omp_vibe_send",
+						});
+						await transport.callTool("vibe_send", { message: longArg }, call.sessionId);
+						transport.emitUpdate(call.sessionId, {
+							sessionUpdate: "tool_call",
+							title: "mcp_omp_vibe_send",
+						});
+						await transport.callTool("vibe_send", { message: "second call" }, call.sessionId);
+						transport.emitUpdate(call.sessionId, {
+							sessionUpdate: "agent_message_chunk",
+							content: { type: "text", text: longReply },
+						});
+						call.resolve({ stopReason: "end_turn" });
+					})();
+				} else {
+					transport.emitUpdate(call.sessionId, {
+						sessionUpdate: "agent_message_chunk",
+						content: { type: "text", text: "Resumed cleanly" },
+					});
+					call.resolve({ stopReason: "end_turn" });
+				}
+			},
+		});
+
+		const host = new AgyAcpHost({
+			startTransport,
+			schedule: clock.schedule,
+			disableAccountWatch: true,
+		});
+
+		try {
+			const u1 = userMsg("run workflow", 1);
+			const a1 = await runStep(host, { systemPrompt: "sys", messages: [u1], tools: sendTools });
+			expect(a1.stopReason).toBe("toolUse");
+			const tc1 = a1.content.find(b => b.type === "toolCall");
+			const tc1Id = tc1 && tc1.type === "toolCall" ? tc1.id : undefined;
+			expect(tc1Id).toBeDefined();
+			const cid1 = readConversationId(a1);
+			expect(cid1).toBeDefined();
+
+			const tr1 = toolResultMsg(tc1Id!, "vibe_send", [{ type: "text", text: "first output\na\nb\nc" }], false, 3);
+			const a2 = await runStep(host, { systemPrompt: "sys", messages: [u1, a1, tr1], tools: sendTools });
+			expect(a2.stopReason).toBe("toolUse");
+			const tc2 = a2.content.find(b => b.type === "toolCall");
+			const tc2Id = tc2 && tc2.type === "toolCall" ? tc2.id : undefined;
+			expect(tc2Id).toBeDefined();
+
+			// Mid-turn shake rewrites earlier toolCall arg and compacts tr1 WITHOUT prunedAt.
+			const a1Shaken = {
+				...a1,
+				content: a1.content.map(b =>
+					b.type === "toolCall"
+						? { ...b, arguments: { message: "[shaken ~423 tokens — recover: local://459.log (region 15)]" } }
+						: b,
+				),
+			} as unknown as Message;
+			const tr1Compacted = toolResultMsg(
+				tc1Id!,
+				"vibe_send",
+				[
+					{
+						type: "text",
+						text: "first output\n… [2 lines omitted]\nc\n[… 2 lines compacted (~40 tokens) — recover: local://612.log (region 1)]",
+					},
+				],
+				false,
+				3,
+			);
+			const tr2 = toolResultMsg(tc2Id!, "vibe_send", [{ type: "text", text: "second ok" }], false, 5);
+
+			const a3 = await runStep(host, {
+				systemPrompt: "sys",
+				messages: [u1, a1Shaken, tr1Compacted, a2, tr2],
+				tools: sendTools,
+			});
+			expect(a3.stopReason).toBe("stop");
+			expect(readConversationId(a3)).toBe(cid1);
+
+			// Cross-turn shake compacts assistant prose in a3 before next user turn.
+			const a3Compacted = {
+				...a3,
+				content: [
+					{
+						type: "text",
+						text: "## Summary\n… [3 lines omitted]\nConclusion.\n[… 3 lines compacted (~50 tokens) — recover: local://473.log (region 2)]",
+					},
+				],
+			} as unknown as Message;
+			const a4 = await runStep(host, {
+				systemPrompt: "sys",
+				messages: [u1, a1Shaken, tr1Compacted, a2, tr2, a3Compacted, userMsg("next turn", 7)],
+				tools: sendTools,
+			});
+			expect(a4.stopReason).toBe("stop");
+			expect(readConversationId(a4)).toBe(cid1);
+			// Single transport, single newSession, zero cold replays.
+			expect(transports.length).toBe(1);
+			expect(transports[0]?.newSessionCalls.length).toBe(1);
+			expect(transports[0]?.prompts.length).toBe(2);
+		} finally {
+			await host.dispose();
+		}
+	});
 });

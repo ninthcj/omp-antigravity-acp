@@ -246,6 +246,154 @@ describe("reconcileConversation, elision tolerance & replay/steering", () => {
 		}
 	});
 
+	test("matches OMP line-compacted prose, shaken/compacted toolCall args, and unpruned compacted toolResults without resetting session", () => {
+		const longLine = `prefix ${"x".repeat(260)} tail`;
+		const origLines = [
+			"## Section 1",
+			"detail line 1",
+			"detail line 2",
+			"detail line 3",
+			"## Section 2",
+			longLine,
+			"middle 1",
+			"middle 2",
+			"Conclusion line.",
+		];
+		const originalProse = origLines.join("\n");
+		const compactedProse = [
+			"## Section 1",
+			"… [3 lines omitted]",
+			"## Section 2",
+			`${longLine.slice(0, 239)}…`,
+			"… [2 lines omitted]",
+			"Conclusion line.",
+			"[… 5 lines compacted (~312 tokens) — recover: local://473.log (region 2)]",
+		].join("\n");
+
+		expect(isTextElisionMatch(originalProse, compactedProse)).toBe(true);
+		// Wrong omitted line count must not match.
+		expect(
+			isTextElisionMatch(originalProse, compactedProse.replace("… [3 lines omitted]", "… [2 lines omitted]")),
+		).toBe(false);
+		// Modified prose with a fabricated footer must not match.
+		expect(
+			isTextElisionMatch(
+				originalProse,
+				"Completely different line\n[… 5 lines compacted (~312 tokens) — recover: local://473.log (region 2)]",
+			),
+		).toBe(false);
+
+		// Mixed whole-line [shaken ~...] and compacted block in the same message.
+		const mixedOriginal = ["intro", "old block 1", "old block 2", ...origLines].join("\n");
+		const mixedCandidate = [
+			"intro",
+			"[shaken ~120 tokens — recover: local://580.log (region 1)]",
+			compactedProse,
+		].join("\n");
+		expect(isTextElisionMatch(mixedOriginal, mixedCandidate)).toBe(true);
+
+		const originalArg = "Line A\nLine B\nLine C\nLine D\nLine E";
+		const shakenArg = "[shaken ~423 tokens — recover: local://459.log (region 15)]";
+		const compactedArg = [
+			"Line A",
+			"… [3 lines omitted]",
+			"Line E",
+			"[… 3 lines compacted (~90 tokens) — recover: local://570.log (region 4)]",
+		].join("\n");
+
+		const u0 = userMsg("start task", 1);
+		const a0 = assistantMsg(
+			[
+				{ type: "text", text: originalProse },
+				{
+					type: "toolCall",
+					id: "agy_call_1",
+					name: "vibe_send",
+					arguments: { target: "worker", message: originalArg, note: originalArg },
+				},
+			],
+			undefined,
+			2,
+		);
+		const tr0 = toolResultMsg(
+			"agy_call_1",
+			"vibe_send",
+			[{ type: "text", text: "huge tool output\nline 2\nline 3\nline 4" }],
+			false,
+			3,
+		);
+		const a1 = assistantMsg([{ type: "text", text: "done" }], undefined, 4);
+
+		const synced = snapshotSyncedHistory([u0, a0, tr0, a1]);
+
+		const a0Shaken = assistantMsg(
+			[
+				{ type: "text", text: compactedProse },
+				{
+					type: "toolCall",
+					id: "agy_call_1",
+					name: "vibe_send",
+					arguments: { target: "worker", message: shakenArg, note: compactedArg },
+				},
+			],
+			undefined,
+			2,
+		);
+		// OMP's level="compact" toolResult rewrite omits `prunedAt`.
+		const tr0Compacted = toolResultMsg(
+			"agy_call_1",
+			"vibe_send",
+			[
+				{
+					type: "text",
+					text: "huge tool output\n… [2 lines omitted]\nline 4\n[… 2 lines compacted (~80 tokens) — recover: local://612.log (region 9)]",
+				},
+			],
+			false,
+			3,
+		);
+
+		const resumed = reconcileConversation([u0, a0Shaken, tr0Compacted, a1, userMsg("continue", 5)], synced);
+		expect(resumed.kind).toBe("resume");
+		if (resumed.kind === "resume") {
+			expect(resumed.input.map(m => m.content)).toEqual(["continue"]);
+		}
+
+		// Unrelated edit to a toolCall argument (no shake/compact elision) MUST diverge.
+		const a0Tampered = assistantMsg(
+			[
+				{ type: "text", text: originalProse },
+				{
+					type: "toolCall",
+					id: "agy_call_1",
+					name: "vibe_send",
+					arguments: { target: "worker", message: "different message", note: originalArg },
+				},
+			],
+			undefined,
+			2,
+		);
+		const diverged = reconcileConversation([u0, a0Tampered, tr0, a1, userMsg("continue", 5)], synced);
+		expect(diverged.kind).toBe("fresh");
+
+		// Cross-restart structural digest remains stable when only toolCall arguments are shaken.
+		const baseDigest = computeStructuralTranscriptDigest([u0, a0, tr0, a1]);
+		const a0ArgShakenOnly = assistantMsg(
+			[
+				{ type: "text", text: originalProse },
+				{
+					type: "toolCall",
+					id: "agy_call_1",
+					name: "vibe_send",
+					arguments: { target: "worker", message: shakenArg, note: compactedArg },
+				},
+			],
+			undefined,
+			2,
+		);
+		expect(computeStructuralTranscriptDigest([u0, a0ArgShakenOnly, tr0Compacted, a1])).toBe(baseDigest);
+	});
+
 	test("preserves pending toolResult + trailing steering messages on resume", () => {
 		const m0 = userMsg("run checks", 1);
 		const m1 = assistantMsg([{ type: "toolCall", id: "agy_1", name: "bash", arguments: { cmd: "ls" } }], undefined, 2);
