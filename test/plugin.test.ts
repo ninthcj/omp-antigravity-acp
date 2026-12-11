@@ -43,6 +43,7 @@ import {
 	buildDetachedToolResultBlocks,
 	buildReplayPromptBlocks,
 	buildToolResultDelivery,
+	buildToolContinuation,
 	coalescePromptBlocks,
 	computeStructuralTranscriptDigest,
 	computeTranscriptDigest,
@@ -376,7 +377,7 @@ describe("reconcileConversation, elision tolerance & replay/steering", () => {
 		const diverged = reconcileConversation([u0, a0Tampered, tr0, a1, userMsg("continue", 5)], synced);
 		expect(diverged.kind).toBe("fresh");
 
-		// Cross-restart structural digest remains stable when only toolCall arguments are shaken.
+		// After restart the original argument text is unavailable to validate an elision.
 		const baseDigest = computeStructuralTranscriptDigest([u0, a0, tr0, a1]);
 		const a0ArgShakenOnly = assistantMsg(
 			[
@@ -391,20 +392,31 @@ describe("reconcileConversation, elision tolerance & replay/steering", () => {
 			undefined,
 			2,
 		);
-		expect(computeStructuralTranscriptDigest([u0, a0ArgShakenOnly, tr0Compacted, a1])).toBe(baseDigest);
+		expect(computeStructuralTranscriptDigest([u0, a0ArgShakenOnly, tr0Compacted, a1])).not.toBe(baseDigest);
+	});
+
+	test("snapshot owns nested tool arguments and preserves persistent digest formats", () => {
+		const args = { files: [{ path: "a.ts" }] };
+		const history = [userMsg("read"), assistantMsg([{ type: "toolCall", id: "r", name: "read", arguments: args }])];
+		const snapshot = snapshotSyncedHistory(history, ["r"]);
+		expect(snapshot.digest).toBe(computeTranscriptDigest(history));
+		expect(snapshot.structureDigest).toBe(computeStructuralTranscriptDigest(history));
+		expect(snapshotSyncedHistory(history, [], false).structureDigest).toBeUndefined();
+		args.files[0]!.path = "b.ts";
+		expect(reconcileConversation([...history, toolResultMsg("r", "read", [{ type: "text", text: "ok" }])], snapshot).kind).toBe("fresh");
 	});
 
 	test("preserves pending toolResult + trailing steering messages on resume", () => {
 		const m0 = userMsg("run checks", 1);
 		const m1 = assistantMsg([{ type: "toolCall", id: "agy_1", name: "bash", arguments: { cmd: "ls" } }], undefined, 2);
-		const synced = snapshotSyncedHistory([m0, m1], "agy_1");
+		const synced = snapshotSyncedHistory([m0, m1], ["agy_1"]);
 
 		const m2 = toolResultMsg("agy_1", "bash", [{ type: "text", text: "ok" }], false, 3);
 		const m3 = userMsg("<system-notice>Background job finished</system-notice>", 4);
 		const plan = reconcileConversation([m0, m1, m2, m3], synced);
 		expect(plan.kind).toBe("resume");
 		if (plan.kind === "resume") {
-			expect(plan.toolResult?.toolCallId).toBe("agy_1");
+			expect(plan.toolResults.map(result => result.toolCallId)).toEqual(["agy_1"]);
 			expect(plan.input.map(m => m.content)).toEqual([
 				"<system-notice>Background job finished</system-notice>",
 			]);
@@ -489,6 +501,22 @@ describe("reconcileConversation, elision tolerance & replay/steering", () => {
 		expect(joined).toContain("current prompt");
 	});
 
+	test("cold replay preserves instructions, final answers and the active exchange without replaying private thinking", () => {
+		const call = (id: string) => assistantMsg([{ type: "toolCall", id, name: "read", arguments: { path: id } }]);
+		const messages = [
+			userMsg("Keep this constraint"), call("old"), toolResultMsg("old", "read", [{ type: "text", text: "irrelevant".repeat(5000) }]),
+			assistantMsg([{ type: "thinking", thinking: "old speculation".repeat(5000) }, { type: "text", text: "Confirmed answer" }]),
+			call("pending"), toolResultMsg("pending", "read", [{ type: "text", text: "ACTIVE RESULT" }]), userMsg("Continue"),
+		];
+		const { blocks, totalBytes, omittedBytes } = buildReplayPromptBlocks(messages, 1024);
+		const text = blocks.flatMap(b => b.type === "text" ? [b.text] : []).join("\n");
+		expect(text).toMatch(/Keep this constraint[\s\S]+Confirmed answer[\s\S]+<tool_call id="pending"[\s\S]+ACTIVE RESULT[\s\S]+Continue/);
+		expect(text).not.toContain("old speculation");
+		expect(text).not.toContain('id="old"');
+		expect(omittedBytes).toBeGreaterThan(0);
+		expect(totalBytes).toBeLessThanOrEqual(1024);
+	});
+
 	test("buildReplayPromptBlocks keeps combined checkpoint + trailing prompt strictly below agy 192,000-byte cap", () => {
 		const messages: Message[] = [];
 		for (let i = 0; i < 40; i++) {
@@ -508,6 +536,21 @@ describe("reconcileConversation, elision tolerance & replay/steering", () => {
 		expect(joined).toContain("第一段：Slice 2.5 源头快修并重跑 runs/slice2_ja/");
 		expect(joined).toContain("END_MARKER");
 		expect(joined).not.toContain("\uFFFD");
+	});
+
+	test("one ACP budget covers every result frame and the trailing instruction", () => {
+		const results = ["first", "second"].map(id => toolResultMsg(id, "read", [{ type: "text", text: `start:${id}${"数据".repeat(60000)}end:${id}` }]));
+		for (const detached of [false, true]) {
+			const { prompt } = buildToolContinuation(results, [userMsg("new instruction")], detached);
+			const text = prompt.flatMap(b => b.type === "text" ? [b.text] : []).join("\n");
+			expect(Buffer.byteLength(text)).toBeLessThanOrEqual(180_000);
+			for (const result of results) {
+				expect(text).toContain(`id="${result.toolCallId}"`);
+				expect(text).toContain(`start:${result.toolCallId}`);
+				expect(text).toContain(`end:${result.toolCallId}`);
+			}
+			expect(text.endsWith("new instruction")).toBe(true);
+		}
 	});
 
 	test("buildToolResultDelivery and buildDetachedToolResultBlocks bound >200KB outputs below agy 192KB cap cleanly", () => {
@@ -627,6 +670,9 @@ describe("reconcileConversation read-supersede & cross-restart structural digest
 			expect(plan.conversationId).toBe("22222222-2222-4222-8222-222222222222");
 			expect(plan.input.map(m => m.content)).toEqual(["follow up after restart"]);
 		}
+
+		const editedCall = assistantMsg([{ type: "toolCall", id: "tc-1", name: "read", arguments: { path: "b.ts" } }], undefined, 2);
+		expect(reconcileConversation([restoredM0, editedCall, restoredTr0, restoredA1, userMsg("follow up", 5)], undefined).kind).toBe("fresh");
 
 		// Real divergence (edited user prompt) MUST NOT match structureDigest
 		const editedM0 = userMsg([{ type: "text", text: "inspect DIFFERENT file" }], 1);

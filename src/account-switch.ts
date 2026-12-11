@@ -195,7 +195,7 @@ export async function readAgyAccountFingerprint(
  */
 export class AgyAccountTracker {
 	#boundId: string | undefined;
-	readonly #reader: AccountFingerprintReader;
+	readonly readFingerprint: AccountFingerprintReader;
 
 	constructor(
 		tokenPaths?: string | string[],
@@ -203,7 +203,7 @@ export class AgyAccountTracker {
 		options?: { readFingerprint?: AccountFingerprintReader },
 	) {
 		if (options?.readFingerprint) {
-			this.#reader = options.readFingerprint;
+			this.readFingerprint = options.readFingerprint;
 		} else {
 			const resolved =
 				tokenPaths === undefined
@@ -211,7 +211,7 @@ export class AgyAccountTracker {
 					: Array.isArray(tokenPaths)
 						? tokenPaths
 						: [tokenPaths];
-			this.#reader = () => readAgyAccountFingerprint(resolved, appStoragePath);
+			this.readFingerprint = () => readAgyAccountFingerprint(resolved, appStoragePath);
 		}
 	}
 
@@ -220,13 +220,13 @@ export class AgyAccountTracker {
 	}
 
 	async syncBaseline(): Promise<string | undefined> {
-		const fp = await this.#reader();
+		const fp = await this.readFingerprint();
 		if (fp) this.#boundId = fp.id;
 		return this.#boundId;
 	}
 
 	async detectSwitch(): Promise<AgyAccountSwitchEvent | undefined> {
-		const fp = await this.#reader();
+		const fp = await this.readFingerprint();
 		if (!fp) return undefined;
 		return this.observeFingerprint(fp);
 	}
@@ -778,7 +778,7 @@ let sharedAccountMonitor: AgyAccountMonitor | undefined;
 
 export function getSharedAccountMonitor(): AgyAccountMonitor {
 	if (!sharedAccountMonitor) {
-		sharedAccountMonitor = new AgyAccountMonitor();
+		sharedAccountMonitor = new AgyAccountMonitor({ disableExternalPrune: true });
 	}
 	return sharedAccountMonitor;
 }

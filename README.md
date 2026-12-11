@@ -10,9 +10,9 @@ Standalone [Oh My Pi (OMP)](https://github.com/can1357/oh-my-pi) provider extens
 - **Native external login** — does not force `--gemini-dir` isolation or `/login`; directly uses your local `agy` login state (including external switchers like Cockpit Tools).
 - **Privacy-wrapper friendly** — respects `PI_AGY_PATH` (e.g. a local launcher that blocks `--remote-control` and adds `--disable-telemetry`).
 - **Automatic model discovery** — runs `agy models` dynamically and merges effort suffixes (`-low` / `-medium` / `-high` / `-xhigh`) into canonical OMP effort models.
-- **Pure event-driven account switch recovery** — watches Antigravity OAuth token files and `app_storage.json`, resetting the warm ACP process cleanly when you switch accounts externally (ignores routine same-account token refreshes).
+- **Finish the current step before rotation** — after outstanding work is recorded and the old ACP processes have exited, the plugin launches `agy acp` directly. Each replacement must negotiate `initialize` or be closed and reaped. Only then is the main agent asked to review; OMP may start a missing transport on demand.
 - **Clean system prompt & strict isolation** — main chat uses a minimal custom agent (`excludeDefaultComponents: true`, `tools: []`) so OMP owns the full system prompt and toolset; optional native `agy` capabilities (`search_web`, `generate_image`) run in dedicated single-tool isolated agents without exposing `agy` shell/file/browser/subagent tools to chat.
-- **Native OMP provider capabilities** — integrates quota reporting (`agy usage --json` → `/usage`), provider KDL rules (`preserves-max-output-tokens: false`, `web-search`, `web-search-model`, `image-model`), opt-in Google Vertex Grounding web search (`webSearch`), and opt-in image generation (`antigravity-acp/agy-image` via `generateImage`) without hijacking your existing `modelRoles.web` or `modelRoles.image` defaults.
+- **Model-only by default** — chat, vision input, OMP tools, and pooled subagent sessions work without the Antigravity quota, search, or image-generation hooks.
 
 ## Prerequisites
 
@@ -70,7 +70,7 @@ edit:
 
 ### Optional Native Capabilities (`usage`, `webSearch`, `generateImage`)
 
-All native capabilities are exposed through OMP's standard `registerProvider()` hooks and **never override** your explicit `modelRoles.web` or `modelRoles.image` settings:
+Start OMP normally for model-only mode. Run `PI_AGY_MODE=full omp` to enable the three hooks below. Start a new OMP process after changing the environment. This switch only affects this provider; OMP's other providers and model roles are unchanged. If upgrading from an older version, a cached `agy-image` listing can remain until the next catalog refresh (`omp models refresh`).
 
 - **Quota (`/usage` & status bar)**: Automatically fetches Gemini and Claude/GPT 5-hour & weekly remaining quotas from `agy usage --json` (zero tokens consumed).
 - **Web Search (Google Vertex Grounding)**: Opt in via `modelRoles.web` (e.g. `antigravity-acp/gemini-4-hydrogen` or `web/hosted` during an `antigravity-acp` session). Runs in an isolated `search_web`-only agent and automatically unwraps `vertexaisearch.cloud.google.com/grounding-api-redirect/...` links to canonical URLs.

@@ -131,7 +131,8 @@ export class AcpClient {
 			},
 			clientInfo: { name: "omp-antigravity-acp", version: "0.2.0" },
 		});
-		return isPlainObject(res) ? res : {};
+		if (!isPlainObject(res) || res.protocolVersion !== 1) throw new Error("Antigravity CLI did not negotiate ACP protocol version 1");
+		return res;
 	}
 
 	async newSession(params: {
@@ -430,6 +431,8 @@ export class AcpClient {
 		this.#closed = true;
 		for (const pending of this.#pending.values()) pending.reject(reason);
 		this.#pending.clear();
+		// Losing the stdio channel need not mean the child has exited.
+		if (this.#proc.exitCode === null && !this.#proc.signalCode) killProcessTree(this.#proc, this.#detached);
 		this.#onClose(reason);
 	}
 }

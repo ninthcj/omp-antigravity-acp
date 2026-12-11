@@ -14,7 +14,7 @@ import {
 	IMAGE_GENERATION_MODEL,
 } from "../src/image-gen.ts";
 import { ensureIsolatedAgent, formatIsolatedAgentMarkdown } from "../src/isolated-agent.ts";
-import { API_ID, IMAGE_MODEL_ID, PROVIDER_ID, PROVIDER_RULES } from "../src/models.ts";
+import { API_ID, FULL_PROVIDER_RULES, IMAGE_MODEL_ID, PROVIDER_ID, PROVIDER_RULES } from "../src/models.ts";
 import { createAgyUsageProvider, parseAgyUsageJson } from "../src/usage.ts";
 import {
 	createAgyWebSearch,
@@ -484,10 +484,10 @@ describe("agy generateImage hook", () => {
 
 describe("provider rules & image model metadata", () => {
 	test("exposes valid PROVIDER_RULES and dedicated image-kind catalog model", () => {
-		expect(PROVIDER_RULES["preserves-max-output-tokens"]).toBe(false);
-		expect(PROVIDER_RULES["web-search"]).toBe("openrouter");
-		expect(PROVIDER_RULES["web-search-model"]).toBe(`${PROVIDER_ID}/gemini-4-hydrogen`);
-		expect(PROVIDER_RULES["image-model"]).toBe(`${PROVIDER_ID}/${IMAGE_MODEL_ID}`);
+		expect(PROVIDER_RULES).toEqual({ "preserves-max-output-tokens": false });
+		expect(FULL_PROVIDER_RULES["web-search"]).toBe("openrouter");
+		expect(FULL_PROVIDER_RULES["web-search-model"]).toBe(`${PROVIDER_ID}/gemini-4-hydrogen`);
+		expect(FULL_PROVIDER_RULES["image-model"]).toBe(`${PROVIDER_ID}/${IMAGE_MODEL_ID}`);
 		expect(IMAGE_GENERATION_MODEL.id).toBe(IMAGE_MODEL_ID);
 		expect(IMAGE_GENERATION_MODEL.kind).toBe("image");
 		expect(IMAGE_GENERATION_MODEL.api).toBe("google-generative-ai");

@@ -10,9 +10,9 @@
 - **直接复用本地原生登录态** —— 不强制 `--gemini-dir` 隔离，无需 `/login`，直接复用本地 `agy` 登录状态（完美兼容 Cockpit Tools 等外部切号工具）。
 - **兼容本地隐私包装脚本** —— 支持 `PI_AGY_PATH` 环境变量（例如屏蔽 `--remote-control` 并追加 `--disable-telemetry` 的自定义 `agy` 启动器）。
 - **动态模型发现** —— 启动时调用 `agy models` 自动发现可用模型，并将 `-low` / `-medium` / `-high` / `-xhigh` 档位合并为 OMP 原生推理强度（effort）模型。
-- **事件驱动切号恢复** —— 监听 Antigravity OAuth 令牌文件与 `app_storage.json`，外部切号时自动重置热 ACP 进程与会话（忽略同账号常规 token 刷新）。
+- **切号时先收尾** —— 等活动步骤和工具结果收尾，确认旧 ACP 进程已退出，再直接启动 `agy acp`。新进程必须完成 `initialize` 握手；启动失败则关闭并等待退出，下一次 OMP 请求可按需拉起。随后只提醒主代理检查工作。
 - **纯净系统提示词与严格隔离边界** —— 主对话注册最小化自定义 agent（`excludeDefaultComponents: true`, `tools: []`），由 OMP 完整掌控系统提示词与工具集；可选的原生 `agy` 能力（`search_web`、`generate_image`）均运行在独立的单工具隔离 agent 中，绝不向主对话放开 `agy` 内置终端/文件/浏览器/子代理工具。
-- **原生 OMP Provider 能力接入** —— 原生接入配额查询（`agy usage --json` → `/usage`）、Provider KDL 规则（`preserves-max-output-tokens: false`、`web-search`、`web-search-model`、`image-model`）、可选 Google Vertex Grounding 联网搜索（`webSearch`）与可选原生生图（`antigravity-acp/agy-image`，`generateImage`），**不抢占**已配置的 `modelRoles.web` 或 `modelRoles.image` 默认引擎。
+- **默认仅接入模型** —— 保留对话、图片输入、OMP 工具调用和子代理会话复用，不启用 Antigravity 配额查询、联网搜索或生图。
 
 ## 前置要求
 
@@ -70,7 +70,7 @@ edit:
 
 ### 可选原生能力（`usage`、`webSearch`、`generateImage`）
 
-所有扩展能力均通过 OMP 原生 `registerProvider()` 钩子按需注册，**不会覆盖**你已显式配置的 `modelRoles.web` 或 `modelRoles.image`：
+正常启动 OMP 即为极简模式；如需下面三项能力，用 `PI_AGY_MODE=full omp` 启动。修改环境变量后请重新启动 OMP。开关只影响本供应商，不修改 OMP 其他供应商或模型角色。旧版升级后，模型目录可能暂时显示缓存的 `agy-image`，刷新目录（`omp models refresh`）后消失。
 
 - **配额查询（`/usage` 与状态栏）**：自动通过 `agy usage --json` 获取 Gemini 与 Claude/GPT 组的 5 小时及周剩余额度（零 token 消耗）。
 - **联网搜索（Google Vertex Grounding）**：可在 `modelRoles.web` 中按需选用（例如 `antigravity-acp/gemini-4-hydrogen`，或在 `antigravity-acp` 会话中通过 `web/hosted` 自动路由）。运行在仅含 `search_web` 的独立隔离 agent 中，并自动将 `vertexaisearch.cloud.google.com/grounding-api-redirect/...` 跳转链接解包为真实目标 URL。

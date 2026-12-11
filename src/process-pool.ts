@@ -78,6 +78,7 @@ interface SessionLease {
 
 interface SharedProcess {
 	readonly key: string;
+	readonly shape: Pick<StartTransportParams, "binary" | "geminiDir" | "cwd" | "tools">;
 	readonly credentialVersion: number;
 	readonly accountId: string | undefined;
 	readonly backing: BackingProcess;
@@ -98,13 +99,8 @@ interface InflightSpawn {
 
 async function defaultSpawnBackingProcess(params: SpawnBackingProcessParams): Promise<BackingProcess> {
 	await ensureBridgeAgent(params.geminiDir);
-	const closed = Promise.withResolvers<void>();
-	let stopped = false;
-	const markClosed = () => {
-		if (stopped) return;
-		stopped = true;
-		closed.resolve();
-	};
+	params.signal.throwIfAborted();
+	let exited: Promise<void> | undefined;
 
 	const bridge = new McpBridge(params.tools, params.onCall);
 	let client: AcpClient | undefined;
@@ -155,13 +151,12 @@ async function defaultSpawnBackingProcess(params: SpawnBackingProcessParams): Pr
 			}
 		})();
 
-		void proc.exited.finally(markClosed);
+		exited = proc.exited.then(() => {});
 
 		client = new AcpClient(
 			proc,
 			params.onUpdate,
 			err => {
-				markClosed();
 				const detail = stderrTail.trim();
 				params.onDisconnect(
 					detail && !err.message.includes(detail)
@@ -178,6 +173,7 @@ async function defaultSpawnBackingProcess(params: SpawnBackingProcessParams): Pr
 		};
 		params.signal.addEventListener("abort", onAbort, { once: true });
 		try {
+			params.signal.throwIfAborted();
 			await client.initialize();
 		} finally {
 			params.signal.removeEventListener("abort", onAbort);
@@ -187,17 +183,16 @@ async function defaultSpawnBackingProcess(params: SpawnBackingProcessParams): Pr
 			client,
 			mcpServers: params.tools.length > 0 ? [bridge.mcpServerConfig] : [],
 			additionalDirectories: bridge.additionalDirectories,
-			closed: closed.promise,
+			closed: exited,
 			close: () => {
-				markClosed();
 				client?.close();
 				bridge.close();
 			},
 		};
 	} catch (error) {
-		markClosed();
 		client?.close();
 		bridge.close();
+		await exited;
 		throw error;
 	}
 }
@@ -230,6 +225,7 @@ export class AgyProcessPool {
 	readonly #active = new Map<string, SharedProcess>();
 	readonly #retiring = new Set<SharedProcess>();
 	readonly #inflight = new Map<string, InflightSpawn>();
+	readonly #exits = new Set<Promise<void>>();
 	#credentialVersion = 0;
 	#disposed = false;
 
@@ -287,6 +283,15 @@ export class AgyProcessPool {
 		}
 		this.#active.clear();
 		this.#retiring.clear();
+	}
+
+	get warmShapes() { return [...this.#active.values()].map(process => process.shape); }
+
+	async closeForRotation(): Promise<void> {
+		const starting = [...this.#inflight.values()].map(entry => entry.promise);
+		this.onAccountSwitch();
+		await Promise.allSettled(starting);
+		await Promise.all(this.#exits);
 	}
 
 	/**
@@ -425,9 +430,12 @@ export class AgyProcessPool {
 							this.#handleProcessDisconnect(sharedRef, error);
 						},
 					});
+					this.#exits.add(backing.closed);
+					void backing.closed.finally(() => this.#exits.delete(backing.closed));
 
 					const shared: SharedProcess = {
 						key: poolKey,
+						shape: { binary: params.binary, geminiDir: params.geminiDir, cwd: params.cwd, tools: params.tools },
 						credentialVersion,
 						accountId: spawnAccountId ?? this.#accountMonitor?.lastFingerprint?.id,
 						backing,
@@ -439,9 +447,11 @@ export class AgyProcessPool {
 					};
 					sharedRef = shared;
 
-					if (this.#disposed || credentialVersion !== this.#credentialVersion) {
+					if (controller.signal.aborted || this.#disposed || credentialVersion !== this.#credentialVersion) {
 						shared.retiring = true;
 						this.#destroyProcess(shared);
+						await backing.closed;
+						controller.signal.throwIfAborted();
 						return shared;
 					}
 
@@ -462,13 +472,15 @@ export class AgyProcessPool {
 		inflight.waiters++;
 		try {
 			return await raceWithSignal(inflight.promise, params.signal);
-		} catch (error) {
-			if (inflight.waiters <= 1 && this.#inflight.get(poolKey) === inflight) {
-				inflight.controller.abort(error);
-			}
-			throw error;
 		} finally {
-			inflight.waiters = Math.max(0, inflight.waiters - 1);
+			if (--inflight.waiters === 0 && params.signal.aborted) {
+				inflight.controller.abort(params.signal.reason);
+				const unused = await inflight.promise.catch(() => undefined);
+				if (unused && !unused.leases.size) {
+					this.#destroyProcess(unused);
+					await unused.backing.closed;
+				}
+			}
 		}
 	}
 

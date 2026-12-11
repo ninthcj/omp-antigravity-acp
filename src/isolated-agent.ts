@@ -14,6 +14,7 @@ import { type AgyAccountMonitor, getSharedAccountMonitor } from "./account-switc
 import { resolveAgyBinary } from "./models.ts";
 import {
 	API_ERROR_RE,
+	type AccountAvailability,
 	createAbortError,
 	defaultGeminiDir,
 	detachedSpawnOption,
@@ -129,6 +130,7 @@ export interface IsolatedLiveTransport {
 	kill: () => void;
 	setUpdateHandler: (handler: ((event: AcpSessionUpdate) => void) | undefined) => void;
 	onClosePromise: Promise<Error>;
+	readonly exited?: Promise<number>;
 }
 
 export type IsolatedTransportSpawner = (cwd: string, signal?: AbortSignal) => Promise<IsolatedLiveTransport>;
@@ -173,10 +175,13 @@ export class IsolatedAgyAgentPool {
 	readonly #idleStopMs: number;
 	readonly #startupTimeoutMs: number;
 	readonly #accountMonitor: AgyAccountMonitor | undefined;
+	readonly #trackExit?: (exit: Promise<number>) => void;
+	readonly #accountAvailability?: AccountAvailability;
 	readonly #spawnTransportOverride: IsolatedTransportSpawner | undefined;
 	#unsubscribeAccount: (() => void) | undefined;
 
 	#warm: IsolatedLiveTransport | undefined;
+	#warmCwd = tmpdir();
 	#warmBusy = false;
 	#warmStale = false;
 	#warmCredentialVersion = 0;
@@ -192,8 +197,10 @@ export class IsolatedAgyAgentPool {
 			binary?: string;
 			geminiDir?: string;
 			idleStopMs?: number;
+			trackExit?: (exit: Promise<number>) => void;
 			startupTimeoutMs?: number;
 			accountMonitor?: AgyAccountMonitor;
+			accountAvailability?: AccountAvailability;
 			disableAccountWatch?: boolean;
 			spawnTransport?: IsolatedTransportSpawner;
 		},
@@ -202,8 +209,10 @@ export class IsolatedAgyAgentPool {
 		this.#binary = options?.binary;
 		this.#geminiDir = options?.geminiDir;
 		this.#idleStopMs = options?.idleStopMs ?? DEFAULT_IDLE_STOP_MS;
+		this.#trackExit = options?.trackExit;
 		this.#startupTimeoutMs = options?.startupTimeoutMs ?? DEFAULT_STARTUP_TIMEOUT_MS;
 		this.#spawnTransportOverride = options?.spawnTransport;
+		this.#accountAvailability = options?.accountAvailability;
 		this.#accountMonitor = options?.disableAccountWatch
 			? undefined
 			: (options?.accountMonitor ?? getSharedAccountMonitor());
@@ -238,18 +247,19 @@ export class IsolatedAgyAgentPool {
 		}
 	}
 
-	async #checkAccountBeforeAcquire(): Promise<void> {
+	async #checkAccountBeforeAcquire(): Promise<string | undefined> {
 		if (!this.#accountMonitor) return;
 		const fp = await this.#accountMonitor.probe().catch(() => undefined);
 		if (!fp) return;
 		if (!this.#boundAccountId) {
 			this.#boundAccountId = fp.id;
-			return;
+			return fp.id;
 		}
 		if (fp.id !== this.#boundAccountId) {
 			this.#boundAccountId = fp.id;
 			this.#handleAccountSwitch();
 		}
+		return fp.id;
 	}
 
 	async runTurn(req: IsolatedTurnRequest): Promise<IsolatedTurnResult> {
@@ -260,12 +270,14 @@ export class IsolatedAgyAgentPool {
 			throw new Error(`Isolated Antigravity agent pool (${this.#spec.name}) is disposed`);
 		}
 
-		await this.#checkAccountBeforeAcquire();
+		const accountId = await this.#checkAccountBeforeAcquire();
+		this.#accountAvailability?.check(accountId);
 
 		const { transport, ephemeral } = await this.#acquireTransport(req.cwd ?? tmpdir(), req.signal);
 		try {
 			return await this.#executeTurnOnTransport(transport, req);
 		} catch (error) {
+			if (!req.signal?.aborted) this.#accountAvailability?.observe(accountId, error);
 			if (isQuotaOrAuthError(error)) {
 				void this.#accountMonitor?.probe().catch(() => undefined);
 			}
@@ -295,6 +307,21 @@ export class IsolatedAgyAgentPool {
 				}
 			}
 		}
+	}
+
+	restartWarm(): ((signal: AbortSignal) => Promise<void>) | undefined {
+		if (!this.#warm) return undefined;
+		const cwd = this.#warmCwd;
+		return async signal => {
+			const { transport, ephemeral } = await this.#acquireTransport(cwd, signal);
+			if (ephemeral) {
+				this.#destroyTransport(transport);
+				await transport.exited;
+				throw Error("Warm transport ownership changed during initialization");
+			}
+			this.#warmBusy = false;
+			this.#scheduleIdleStop();
+		};
 	}
 
 	drain(): void {
@@ -394,6 +421,7 @@ export class IsolatedAgyAgentPool {
 			const transport = await this.#spawnTransport(cwd, signal);
 			if (useAsWarm && !this.#disposed && spawnVersion === this.#credentialVersion) {
 				this.#warm = transport;
+				this.#warmCwd = cwd;
 				this.#warmCredentialVersion = spawnVersion;
 				this.#warmStale = false;
 				return { transport, ephemeral: false };
@@ -441,6 +469,7 @@ export class IsolatedAgyAgentPool {
 				},
 			},
 		);
+		this.#trackExit?.(proc.exited);
 
 		let stderrTail = "";
 		void (async () => {
@@ -477,6 +506,7 @@ export class IsolatedAgyAgentPool {
 
 		const transport: IsolatedLiveTransport = {
 			client,
+			exited: proc.exited,
 			kill: () => {
 				killProcessTree(proc, detached);
 			},
@@ -492,6 +522,7 @@ export class IsolatedAgyAgentPool {
 			return transport;
 		} catch (error) {
 			this.#destroyTransport(transport);
+			await proc.exited;
 			throw error;
 		}
 	}

@@ -20,7 +20,9 @@ import {
 	type SpawnBackingProcessParams,
 } from "../src/process-pool.ts";
 import type { AcpPromptBlock } from "../src/reconcile.ts";
+import { createAgyUsageProvider } from "../src/usage.ts";
 import {
+	AccountAvailability,
 	detachedSpawnOption,
 	killProcessTree,
 	RateLimitError,
@@ -235,6 +237,27 @@ function createMockProcessFactory() {
 
 	return { records, spawnProcess };
 }
+
+test("last cancelled startup waits for the backing process to exit even when it finishes the handshake late", async () => {
+	const spawn = createMockProcessFactory();
+	const started = Promise.withResolvers<void>(), handshake = Promise.withResolvers<void>();
+	const closing = Promise.withResolvers<void>(), exited = Promise.withResolvers<void>();
+	const pool = new AgyProcessPool({ disableAccountWatch: true, spawnProcess: async params => {
+		const backing = await spawn.spawnProcess(params);
+		started.resolve(); await handshake.promise;
+		return { ...backing, closed: exited.promise, close() { backing.close(); closing.resolve(); } };
+	} });
+	const controller = new AbortController();
+	try {
+		const result = pool.acquire({ binary: "fixture", geminiDir: "/tmp", cwd: "/tmp", tools: [], signal: controller.signal, onCall: async () => ({content:[]}), onUpdate() {}, onDisconnect() {} });
+		let finished = false;
+		const rejected = result.catch(error => { finished = true; return error; });
+		await started.promise; controller.abort(); handshake.resolve(); await closing.promise;
+		expect(finished).toBe(false);
+		exited.resolve(); expect((await rejected).name).toBe("AbortError");
+		expect(pool.activeProcessCount).toBe(0);
+	} finally { handshake.resolve(); exited.resolve(); pool.dispose(); }
+});
 
 describe("AgyProcessPool multiplexing and isolation", () => {
 	test("multiplexes session/fork onto the SAME pooled process without disturbing the parent session route", async () => {
@@ -844,6 +867,31 @@ describe("IsolatedAgyAgentPool account-switch and 429/quota hardening", () => {
 		};
 		return { transports, spawnTransport };
 	}
+
+	test("isolated inference and quota polling share the same local account observation", async () => {
+		const accountAvailability = new AccountAvailability();
+		const readFingerprint = async () => ({ id: "test-account" });
+		const monitor = new AgyAccountMonitor({ disableFsWatch: true, keyringPollMs: 0, readFingerprint });
+		const { transports, spawnTransport } = createFakeIsolatedTransportFactory(async () => {
+			throw new Error("This service has been disabled in this account");
+		});
+		let commands = 0;
+		const usage = createAgyUsageProvider({ accountAvailability, readAccountFingerprint: readFingerprint, runCommand: async () => {
+			commands++;
+			return { exitCode: 1, stdout: "", stderr: "" };
+		} });
+		const pool = new IsolatedAgyAgentPool({ name: "test", description: "test", tools: [] }, { accountMonitor: monitor, accountAvailability, spawnTransport });
+		try {
+			await expect(pool.runTurn({ promptText: "first" })).rejects.toThrow("disabled");
+			await expect(pool.runTurn({ promptText: "second" })).rejects.toThrow("Request not sent");
+			expect(transports).toHaveLength(1);
+			await usage.fetchUsage({ provider: "antigravity-acp", credential: { type: "api_key", apiKey: "external" } }, { fetch });
+			expect(commands).toBe(0);
+		} finally {
+			pool.dispose();
+			monitor.dispose();
+		}
+	});
 
 	test("force-kills warm and busy transports immediately on account switch (zero old-account survivors)", async () => {
 		let fp: AgyAccountFingerprint = { id: "acct-1", email: "a@example.com" };

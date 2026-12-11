@@ -1,10 +1,11 @@
+import type { AgyAccountMonitor } from "./account-switch.ts";
 import type { SearchParams, SearchResponse, SearchSource } from "@oh-my-pi/pi-coding-agent";
 import {
 	type IsolatedAgentSpec,
 	IsolatedAgyAgentPool,
 	type IsolatedTurnRunner,
 } from "./isolated-agent.ts";
-import { API_ERROR_RE, toAgyProviderError } from "./utils.ts";
+import { API_ERROR_RE, type AccountAvailability, toAgyProviderError } from "./utils.ts";
 
 export const SEARCH_AGENT_NAME = "omp-antigravity-acp-search";
 
@@ -256,7 +257,11 @@ export async function unwrapAndDedupeSources(
 	return { sources: deduped, answer: rewrittenAnswer };
 }
 
+
 export interface AgyWebSearchOptions {
+	accountAvailability?: AccountAvailability;
+	accountMonitor?: AgyAccountMonitor;
+	trackExit?: (exit: Promise<number>) => void;
 	binary?: string;
 	geminiDir?: string;
 	idleStopMs?: number;
@@ -268,6 +273,7 @@ export interface AgyWebSearchOptions {
 
 export interface AgyWebSearchHandle {
 	search: (params: SearchParams) => Promise<SearchResponse>;
+	restartWarm: () => ((signal: AbortSignal) => Promise<void>) | undefined;
 	drain: () => void;
 	dispose: () => void;
 }
@@ -275,11 +281,7 @@ export interface AgyWebSearchHandle {
 export function createAgyWebSearch(options: AgyWebSearchOptions = {}): AgyWebSearchHandle {
 	const pool = options.runTurn
 		? undefined
-		: new IsolatedAgyAgentPool(SEARCH_AGENT_SPEC, {
-				binary: options.binary,
-				geminiDir: options.geminiDir,
-				idleStopMs: options.idleStopMs,
-			});
+		: new IsolatedAgyAgentPool(SEARCH_AGENT_SPEC, options);
 
 	const runTurn: IsolatedTurnRunner = options.runTurn ?? (req => pool!.runTurn(req));
 
@@ -355,6 +357,7 @@ export function createAgyWebSearch(options: AgyWebSearchOptions = {}): AgyWebSea
 
 	return {
 		search,
+		restartWarm: () => pool?.restartWarm(),
 		drain: () => pool?.drain(),
 		dispose: () => pool?.dispose(),
 	};

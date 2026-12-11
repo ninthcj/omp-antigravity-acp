@@ -1,3 +1,4 @@
+import path from "node:path";
 import * as piAi from "@oh-my-pi/pi-ai";
 import {
 	AssistantMessageEventStream,
@@ -7,20 +8,23 @@ import {
 	type Model,
 	type SimpleStreamOptions,
 } from "@oh-my-pi/pi-ai";
-import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
-import { AgyAcpHost, ConversationTailTracker, isEphemeralRequest, type CostCalculator } from "./src/host.ts";
+import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
+import { AgyAccountMonitor, findStaleExternalAgyAcp, getSharedAccountMonitor } from "./src/account-switch.ts";
+import { AgyAcpHost, ConversationTailTracker, DEFAULT_STARTUP_TIMEOUT_MS, StepWriter, isEphemeralRequest, type CostCalculator, type StartTransportParams } from "./src/host.ts";
+import { PAUSE_NOTICE, REVIEW_NOTICE, StepRotation } from "./src/rotation.ts";
 import { createAgyImageGenerator, IMAGE_GENERATION_MODEL } from "./src/image-gen.ts";
 import { AgyProcessPool } from "./src/process-pool.ts";
 import {
 	API_ID,
 	discoverAgyModels,
 	FALLBACK_MODELS,
+	FULL_PROVIDER_RULES,
 	type ModelMetadataReference,
 	PROVIDER_ID,
 	PROVIDER_RULES,
 } from "./src/models.ts";
 import { createAgyUsageProvider } from "./src/usage.ts";
-import { extractErrorHttpStatus, isAccountBlockedError, toAgyProviderError } from "./src/utils.ts";
+import { AccountAvailability, defaultGeminiDir, extractErrorHttpStatus, isAccountBlockedError, toAgyProviderError } from "./src/utils.ts";
 import { createAgyWebSearch } from "./src/web-search.ts";
 
 const BUNDLED_CATALOG_PROVIDERS = [
@@ -210,16 +214,71 @@ function hasHashlineEditTool(context: Context): boolean {
 	return false;
 }
 
+// OMP may bind the extension separately for child sessions in the same runtime.
+const accountAvailability = new AccountAvailability();
+
 export default function (pi: ExtensionAPI) {
 	const fallbackHosts = new Map<string, AgyAcpHost>();
 	const pendingDispose = new WeakSet<AgyAcpHost>();
-	const processPool = new AgyProcessPool();
+	const monitor = getSharedAccountMonitor();
+	const processPool = new AgyProcessPool({ disableAccountWatch: true });
 	const sharedTransportStarter = processPool.createTransportStarter();
+	let shapes: Pick<StartTransportParams, "binary" | "geminiDir" | "cwd" | "tools">[] = [];
+	let warmHelpers: ((signal: AbortSignal) => Promise<void>)[] = [];
 	const conversationTailTracker = new ConversationTailTracker();
 	const concurrencyGate = createOptionalConcurrencyGate();
-	const usageProvider = createAgyUsageProvider();
-	const webSearchHandle = createAgyWebSearch();
-	const imageGeneratorHandle = createAgyImageGenerator();
+	let owner: ExtensionContext | undefined;
+	const exits = new Set<Promise<number>>();
+	const rotation: StepRotation = new StepRotation(path.join(defaultGeminiDir(), ".omp-acp-peers"), monitor, {
+		pause() {
+			if (owner && !owner.isIdle()) pi.sendMessage({ customType: "omp-step-pause", content: PAUSE_NOTICE, display: true }, { deliverAs: "nextTurn", triggerTurn: false });
+		},
+		async close() {
+			shapes = processPool.warmShapes;
+			warmHelpers = extras ? [extras.web.restartWarm(), extras.image.restartWarm()].filter(r => r !== undefined) : [];
+			extras?.web.drain(); extras?.image.drain();
+			await Promise.all([processPool.closeForRotation(), ...exits]);
+			conversationTailTracker.clear();
+		},
+		async checkClosed() {
+			const cutoff = monitor.lastSwitchAt;
+			if (cutoff && (await findStaleExternalAgyAcp(cutoff)).length) throw Error("仍有未退出的外部 ACP 进程；请在其工作收尾后关闭，再执行 /agy-recheck。");
+		},
+		async initialize(signal) {
+			await accountMonitor.probe();
+			const deadline = AbortSignal.any([signal, AbortSignal.timeout(DEFAULT_STARTUP_TIMEOUT_MS)]);
+			const starts = shapes.map(async shape => {
+				const lease = await processPool.acquire({ ...shape, signal: deadline, onCall: async () => ({ content: [], isError: true }), onUpdate() {}, onDisconnect() {} });
+				lease.close();
+			});
+			await Promise.allSettled([...starts, ...warmHelpers.map(warm => warm(deadline))]);
+			shapes = []; warmHelpers = [];
+		},
+		review() {
+			if (owner?.agent.kind === "main") pi.sendMessage({ customType: "omp-work-review", content: REVIEW_NOTICE, display: true }, { triggerTurn: true, deliverAs: "followUp" });
+		},
+		failed(error) { if (owner?.agent.kind === "main") owner.ui.notify(`ACP 未就绪，任务保持暂停：${String(error)}`, "warning"); },
+	});
+	const accountMonitor = new AgyAccountMonitor({ readFingerprint: async () => rotation.fingerprint, disableFsWatch: true, keyringPollMs: 0 });
+	const capabilityOptions = { accountAvailability, accountMonitor, trackExit(exit: Promise<number>) { exits.add(exit); void exit.finally(() => exits.delete(exit)); } };
+	const extras = process.env.PI_AGY_MODE === "full" ? {
+		usage: createAgyUsageProvider({ accountAvailability }),
+		web: createAgyWebSearch(capabilityOptions), image: createAgyImageGenerator(capabilityOptions),
+	} : undefined;
+	async function guarded<T>(run: () => Promise<T>): Promise<T> {
+		await rotation.connect();
+		if (!rotation.enter()) throw Error(PAUSE_NOTICE);
+		try { return await run(); } finally { rotation.leave(); }
+	}
+	pi.on("session_start", async (_event, ctx) => {
+		owner = ctx;
+		if (ctx.model?.provider === PROVIDER_ID) await rotation.connect();
+	});
+	pi.on("before_subagent_spawn", async (event, ctx) => {
+		if (ctx.agent.kind === "main" && event.patterns.some(model => model.startsWith(`${PROVIDER_ID}/`))) await rotation.connect();
+	});
+	pi.on("turn_end", (event, ctx) => rotation.recorded(ctx.sessionManager.getSessionId(), event.toolResults));
+	pi.on("agent_end", (_event, ctx) => rotation.settled(ctx.sessionManager.getSessionId()));
 	let warnedHashline = false;
 	let activeCalculateCost: CostCalculator = fallbackCalculateCost;
 	void loadCatalogHelpers().then(helpers => {
@@ -247,6 +306,8 @@ export default function (pi: ExtensionAPI) {
 		}
 	};
 
+	const hostOptions = { calculateCost: calculateCostProxy, startTransport: sharedTransportStarter, conversationTailTracker, accountAvailability, accountMonitor, readAccountFingerprint: async () => rotation.fingerprint };
+
 	const acquireHost = (
 		context: Context,
 		options: ExtendedStreamOptions | undefined,
@@ -257,12 +318,7 @@ export default function (pi: ExtensionAPI) {
 		if (isEphemeralRequest(context, options)) {
 			evictFallbackIdleHosts("");
 			return {
-				host: new AgyAcpHost({
-					calculateCost: calculateCostProxy,
-					ephemeral: true,
-					startTransport: sharedTransportStarter,
-					conversationTailTracker,
-				}),
+				host: new AgyAcpHost({ ...hostOptions, ephemeral: true }),
 				ephemeral: true,
 			};
 		}
@@ -276,22 +332,13 @@ export default function (pi: ExtensionAPI) {
 			if (existing instanceof AgyAcpHost) {
 				if (!hasTools && (existing.isBusy || existing.hasTools)) {
 					return {
-						host: new AgyAcpHost({
-							calculateCost: calculateCostProxy,
-							ephemeral: true,
-							startTransport: sharedTransportStarter,
-							conversationTailTracker,
-						}),
+						host: new AgyAcpHost({ ...hostOptions, ephemeral: true }),
 						ephemeral: true,
 					};
 				}
 				return { host: existing, ephemeral: false };
 			}
-			const host = new AgyAcpHost({
-				calculateCost: calculateCostProxy,
-				startTransport: sharedTransportStarter,
-				conversationTailTracker,
-			});
+			const host = new AgyAcpHost(hostOptions);
 			sessionState.set(key, host);
 			return { host, ephemeral: false };
 		}
@@ -303,21 +350,14 @@ export default function (pi: ExtensionAPI) {
 		if (existing) {
 			if (!hasTools && (existing.isBusy || existing.hasTools)) {
 				return {
-					host: new AgyAcpHost({
-						calculateCost: calculateCostProxy,
-						ephemeral: true,
-						startTransport: sharedTransportStarter,
-						conversationTailTracker,
-					}),
+					host: new AgyAcpHost({ ...hostOptions, ephemeral: true }),
 					ephemeral: true,
 				};
 			}
 			return { host: existing, ephemeral: false };
 		}
 		const host: AgyAcpHost = new AgyAcpHost({
-			calculateCost: calculateCostProxy,
-			startTransport: sharedTransportStarter,
-			conversationTailTracker,
+			...hostOptions,
 			idleStopMs: FALLBACK_HOST_IDLE_MS,
 			onIdleStop: () => {
 				if (fallbackHosts.get(key) === host && !host.hasPendingTurn) {
@@ -330,19 +370,32 @@ export default function (pi: ExtensionAPI) {
 		return { host, ephemeral: false };
 	};
 
+	pi.registerCommand("agy-recheck", {
+		description: "Retry failed ACP readiness checks or clear a local suspension after reinstatement (no model prompt sent)",
+		handler: async (_args, ctx) => {
+			const fp = await getSharedAccountMonitor().probe();
+			if (rotation.stage === "failed") {
+				rotation.retry();
+				ctx.ui.notify("已重新检查 ACP 就绪状态；确认前任务保持暂停。", "info");
+				return;
+			}
+			const cleared = fp && accountAvailability.forget(fp.id);
+			ctx.ui.notify(cleared ? "Local suspension cleared. Your next request will check access." : "No local suspension cleared.", "info");
+		},
+	});
+
 	pi.registerProvider(PROVIDER_ID, {
 		baseUrl: "http://127.0.0.1",
 		apiKey: "external",
 		api: API_ID as Api,
-		rules: PROVIDER_RULES,
-		usage: usageProvider,
-		webSearch: webSearchHandle.search,
-		generateImage: imageGeneratorHandle.generate,
-		// Keep static models empty so OMP's startup fast-path uses the full cached
-		// catalog in models.db (262K maxTokens, real cost, native rules) instead of
-		// shadowing it with minimal placeholders; fetchDynamicModels still falls back
-		// to FALLBACK_MODELS if `agy models` fails.
-		models: [],
+		rules: extras ? FULL_PROVIDER_RULES : PROVIDER_RULES,
+		...(extras && {
+			usage: { ...extras.usage, fetchUsage: (...args: Parameters<typeof extras.usage.fetchUsage>) => guarded(() => extras.usage.fetchUsage(...args)) },
+			webSearch: (...args: Parameters<typeof extras.web.search>) => guarded(() => extras.web.search(...args)),
+			generateImage: (...args: Parameters<typeof extras.image.generate>) => guarded(() => extras.image.generate(...args)),
+		}),
+		// OMP caches the dynamic roster by provider, not by mode.
+		models: extras ? [IMAGE_GENERATION_MODEL] : [],
 		fetchDynamicModels: async () => {
 			const helpers = await loadCatalogHelpers();
 			activeCalculateCost = helpers.calculateCost;
@@ -350,9 +403,7 @@ export default function (pi: ExtensionAPI) {
 				lookupOmpBundledMetadata(id, helpers.getBundledModel),
 			);
 			const chatModels = discovered.length > 0 ? discovered : FALLBACK_MODELS;
-			return chatModels.some(m => m.id === IMAGE_GENERATION_MODEL.id)
-				? chatModels
-				: [...chatModels, IMAGE_GENERATION_MODEL];
+			return chatModels.filter(m => m.id !== IMAGE_GENERATION_MODEL.id);
 		},
 		streamSimple: (model: Model<Api>, context: Context, options?: SimpleStreamOptions) => {
 			if (!warnedHashline && hasHashlineEditTool(context)) {
@@ -366,10 +417,23 @@ export default function (pi: ExtensionAPI) {
 			const { host, ephemeral } = acquireHost(context, extOptions);
 			const run = (async () => {
 				let acquired = false;
+				let admitted = false;
+				const session = extOptions?.sessionId ?? owner?.sessionManager.getSessionId();
 				try {
 					if (concurrencyGate) {
 						await concurrencyGate.acquire(extOptions?.signal);
 						acquired = true;
+					}
+					await rotation.connect();
+					if (session && !ephemeral && host.pendingToolIds) {
+						const start = context.messages.findLastIndex(m => m.role === "assistant");
+						rotation.recorded(session, context.messages.slice(start + 1).filter(m => m.role === "toolResult"));
+					}
+					admitted = rotation.enter();
+					if (!admitted) {
+						const local = new StepWriter(model, stream);
+						local.text(PAUSE_NOTICE); local.finish("stop");
+						return;
 					}
 					await host.step(model, context, extOptions, stream);
 				} catch (error) {
@@ -406,7 +470,8 @@ export default function (pi: ExtensionAPI) {
 					stream.end(failed);
 				} finally {
 					if (acquired) concurrencyGate?.release();
-					if (ephemeral || pendingDispose.delete(host)) await host.dispose();
+					try { if (ephemeral || pendingDispose.delete(host)) await host.dispose(); }
+					finally { if (admitted) rotation.leave(session, ephemeral ? undefined : host.pendingToolIds); }
 				}
 			})();
 			void run;
@@ -422,42 +487,37 @@ export default function (pi: ExtensionAPI) {
 		void host.dispose();
 	};
 
-	const drainSessionResources = (): void => {
-		for (const host of fallbackHosts.values()) {
-			retireFallbackHost(host);
-		}
-		fallbackHosts.clear();
-		processPool.drain();
-		webSearchHandle.drain();
-		imageGeneratorHandle.drain();
-	};
 
 	const disposeAllResources = (): void => {
+		rotation.dispose();
+		accountMonitor.dispose();
 		for (const host of fallbackHosts.values()) {
 			retireFallbackHost(host);
 		}
 		fallbackHosts.clear();
 		conversationTailTracker.clear();
 		processPool.dispose();
-		webSearchHandle.dispose();
-		imageGeneratorHandle.dispose();
+		extras?.web.dispose();
+		extras?.image.dispose();
 	};
 
 	process.once("exit", disposeAllResources);
 
 	pi.on(
 		"session_shutdown",
-		(event: { sessionId?: string } | undefined) => {
-			if (event?.sessionId) {
-				const host = fallbackHosts.get(event.sessionId);
-				if (host) {
-					fallbackHosts.delete(event.sessionId);
-					retireFallbackHost(host);
-				}
-				return;
+		(event, ctx) => {
+			const session = ("sessionId" in event && typeof event.sessionId === "string" && event.sessionId) || ctx?.sessionManager?.getSessionId();
+			if (!session) return;
+			rotation.settled(session);
+			if (owner?.sessionManager.getSessionId() === session) {
+				process.off("exit", disposeAllResources);
+				disposeAllResources(); owner = undefined;
 			}
-			// OMP emits session_shutdown without sessionId on sub-session teardown while the global streamSimple remains active.
-			drainSessionResources();
+			const host = fallbackHosts.get(session);
+			if (host) {
+				fallbackHosts.delete(session);
+				retireFallbackHost(host);
+			}
 		},
 	);
 }

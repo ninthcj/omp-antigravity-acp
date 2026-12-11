@@ -1,3 +1,4 @@
+import type { AgyAccountMonitor } from "./account-switch.ts";
 import { randomUUID } from "node:crypto";
 import { mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -19,7 +20,7 @@ import {
 	type IsolatedTurnRunner,
 } from "./isolated-agent.ts";
 import { IMAGE_MODEL_ID } from "./models.ts";
-import { API_ERROR_RE, isAbortError, isQuotaOrAuthError, RateLimitError, toAgyProviderError } from "./utils.ts";
+import { API_ERROR_RE, type AccountAvailability, isAbortError, isQuotaOrAuthError, RateLimitError, toAgyProviderError } from "./utils.ts";
 
 type ProviderHttpErrorCtor = new (
 	message: string,
@@ -237,7 +238,11 @@ function zeroUsage(acpUsage?: {
 	};
 }
 
+
 export interface AgyImageGeneratorOptions {
+	accountAvailability?: AccountAvailability;
+	accountMonitor?: AgyAccountMonitor;
+	trackExit?: (exit: Promise<number>) => void;
 	binary?: string;
 	geminiDir?: string;
 	idleStopMs?: number;
@@ -254,17 +259,14 @@ export interface AgyImageGeneratorHandle {
 		options: ImageGenerationOptions,
 	) => Promise<ImageGenerationResult>;
 	drain: () => void;
+	restartWarm: () => ((signal: AbortSignal) => Promise<void>) | undefined;
 	dispose: () => void;
 }
 
 export function createAgyImageGenerator(opts: AgyImageGeneratorOptions = {}): AgyImageGeneratorHandle {
 	const pool = opts.runTurn
 		? undefined
-		: new IsolatedAgyAgentPool(IMAGE_AGENT_SPEC, {
-				binary: opts.binary,
-				geminiDir: opts.geminiDir,
-				idleStopMs: opts.idleStopMs,
-			});
+		: new IsolatedAgyAgentPool(IMAGE_AGENT_SPEC, opts);
 
 	const runTurn: IsolatedTurnRunner = opts.runTurn ?? (req => pool!.runTurn(req));
 	const cleanupBrainArtifacts = opts.cleanupBrainArtifacts ?? true;
@@ -386,6 +388,7 @@ export function createAgyImageGenerator(opts: AgyImageGeneratorOptions = {}): Ag
 
 	return {
 		generate,
+		restartWarm: () => pool?.restartWarm(),
 		drain: () => pool?.drain(),
 		dispose: () => pool?.dispose(),
 	};

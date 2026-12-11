@@ -113,6 +113,26 @@ export class AccountBlockedError extends Error {
 	}
 }
 
+export class AccountAvailability {
+	readonly #suspensions = new Map<string, AccountBlockedError>();
+
+	check(accountId: string | undefined): void {
+		const suspension = accountId && this.#suspensions.get(accountId);
+		if (suspension) throw suspension;
+	}
+
+	forget(accountId: string): boolean {
+		return this.#suspensions.delete(accountId);
+	}
+
+	observe(accountId: string | undefined, error: unknown): void {
+		if (!accountId || this.#suspensions.has(accountId) || !(error instanceof Error)) return;
+		if (/\bthis service has been disabled in this account\b|\b(?:account_disabled|workspace_tos_violation|tos_violation_contact_support)\b/i.test(error.message)) {
+			this.#suspensions.set(accountId, new AccountBlockedError(`Request not sent. Previous account suspension: ${error.message}\nAfter reinstatement, run /agy-recheck.`));
+		}
+	}
+}
+
 export const API_ERROR_RE =
 	/(?:^|\n)[^\S\n]*(?:\u26A0\uFE0F?[^\S\n]*)?API error \(attempt \d+\):[^\S\n]*([^\n]+)/;
 export const TRAILING_WARNING_RE = /^\s*\u26A0\uFE0F?[^\S\n]*([\s\S]+?)\s*$/;

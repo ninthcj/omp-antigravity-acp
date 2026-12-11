@@ -9,7 +9,7 @@ import {
 	readAgyAccountFingerprint,
 } from "./account-switch.ts";
 import { PROVIDER_ID, resolveAgyBinary } from "./models.ts";
-import { detachedSpawnOption, isPlainObject, killProcessTree } from "./utils.ts";
+import { type AccountAvailability, detachedSpawnOption, isPlainObject, killProcessTree } from "./utils.ts";
 
 const HOUR_MS = 60 * 60 * 1000;
 const DAY_MS = 24 * HOUR_MS;
@@ -48,6 +48,7 @@ export interface AgyUsageCommandPayload {
 }
 
 export interface AgyUsageProviderOptions {
+	accountAvailability?: AccountAvailability;
 	binary?: string;
 	timeoutMs?: number;
 	cacheTtlMs?: number;
@@ -430,11 +431,13 @@ export function createAgyUsageProvider(options: AgyUsageProviderOptions = {}): U
 						} catch {}
 					}
 
+					options.accountAvailability?.check(fp?.id);
 					const cmdResult = options.runCommand
 						? await options.runCommand(binary, params.signal)
 						: await defaultRunUsageCommand(binary, timeoutMs, params.signal);
 					if (params.signal?.aborted) return null;
 					if (cmdResult.exitCode !== 0) {
+						options.accountAvailability?.observe(fp?.id, new Error(cmdResult.stderr));
 						ctx.logger?.debug("agy usage command failed", {
 							exitCode: cmdResult.exitCode,
 							stderr: cmdResult.stderr.slice(0, 500),

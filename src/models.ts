@@ -5,24 +5,16 @@ export const PROVIDER_ID = "antigravity-acp";
 export const API_ID = "omp-antigravity-acp";
 export const IMAGE_MODEL_ID = "agy-image";
 
-/**
- * OMP runtime KDL provider rules applied to `antigravity-acp` models:
- * - `preserves-max-output-tokens: false` because `agy acp` does not enforce a
- *   per-request output token cap.
- * - `web-search: "openrouter"` selects OMP's credential-presence grounded
- *   availability check (non-keyless, API-agnostic) while actual execution is
- *   owned by this provider's `webSearch` hook (isolated `agy` `search_web`).
- * - `web-search-model` prefers the fastest Gemini model when `web/hosted`
- *   expands on an `antigravity-acp` session.
- * - `image-model` links `antigravity-acp` chat sessions to the dedicated
- *   `antigravity-acp/agy-image` model when no explicit `modelRoles.image` wins.
- */
-export const PROVIDER_RULES: Readonly<Record<string, unknown>> = {
+export const PROVIDER_RULES = {
 	"preserves-max-output-tokens": false,
+} as const;
+
+export const FULL_PROVIDER_RULES = {
+	...PROVIDER_RULES,
 	"web-search": "openrouter",
 	"web-search-model": `${PROVIDER_ID}/gemini-4-hydrogen`,
 	"image-model": `${PROVIDER_ID}/${IMAGE_MODEL_ID}`,
-};
+} as const;
 
 const EFFORT_ORDER = ["minimal", "low", "medium", "high", "xhigh"] as const;
 type EffortLevel = (typeof EFFORT_ORDER)[number];

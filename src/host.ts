@@ -41,12 +41,9 @@ import { resolveAgyBinary } from "./models.ts";
 import {
 	type AcpPromptBlock,
 	type AgyProviderPayload,
-	buildDetachedToolResultBlocks,
+	buildToolContinuation,
 	buildReplayPromptBlocks,
-	buildToolResultDelivery,
 	coalescePromptBlocks,
-	computeStructuralTranscriptDigest,
-	computeTranscriptDigest,
 	contentToPromptBlocks,
 	DEFAULT_MAX_REPLAY_BYTES,
 	PROVIDER_PAYLOAD_TYPE,
@@ -57,6 +54,7 @@ import {
 import {
 	ACCOUNT_BLOCKED_RE,
 	ACCOUNT_SWITCH_RESET_MESSAGE,
+	AccountAvailability,
 	API_ERROR_RE,
 	canonicalJson,
 	createAbortError,
@@ -88,7 +86,7 @@ excludeDefaultComponents: true
 ---
 `;
 
-const DEFAULT_STARTUP_TIMEOUT_MS = 60_000;
+export const DEFAULT_STARTUP_TIMEOUT_MS = 60_000;
 const DEFAULT_ANNOUNCEMENT_TIMEOUT_MS = 2_000;
 const DEFAULT_HOLD_LIMIT_MS = 165_000;
 const DEFAULT_CANCEL_TIMEOUT_MS = 5_000;
@@ -208,6 +206,7 @@ export interface AgyAcpHostOptions {
 	schedule?: TimerScheduler;
 	startTransport?: StartTransportFn;
 	accountMonitor?: AgyAccountMonitor;
+	accountAvailability?: AccountAvailability;
 	readAccountFingerprint?: AccountFingerprintReader;
 	disableAccountWatch?: boolean;
 	/** L2 test seam: override read-only stale external `agy acp` lookup for quota error hints. */
@@ -319,10 +318,13 @@ interface ActivePrompt {
 
 interface ParkedToolCall {
 	call: ToolCall;
-	state: "parked" | "cancelling" | "detached";
 	settle: (output: McpToolOutput) => void;
 	expiry: ScheduledTimer;
-	expired?: boolean;
+}
+
+interface ParkedToolBatch {
+	calls: ParkedToolCall[];
+	state: "parked" | "cancelling" | "detached";
 	drain?: Promise<void>;
 }
 
@@ -705,7 +707,7 @@ export function applyAcpUsageToOutput(
 	}
 }
 
-class StepWriter {
+export class StepWriter {
 	readonly output: AssistantMessage & {
 		providerPayload?: AgyProviderPayload;
 		errorStatus?: number;
@@ -1069,6 +1071,7 @@ export class AgyAcpHost {
 	readonly #conversationTailTracker: ConversationTailTracker;
 
 	readonly #accountTracker: AgyAccountTracker;
+	readonly #accountAvailability: AccountAvailability;
 	readonly #accountMonitor: AgyAccountMonitor | undefined;
 	readonly #findExternalStaleAcp:
 		| ((cutoffMs: number) => Promise<ExternalAgyAcpProcess[]>)
@@ -1081,7 +1084,7 @@ export class AgyAcpHost {
 	#transport: ActiveTransport | undefined;
 	#session: ActiveSession | undefined;
 	#synced: SyncedHistoryState | undefined;
-	#parked: ParkedToolCall | undefined;
+	#parked: ParkedToolBatch | undefined;
 	readonly #queuedCalls: ParkedToolCall[] = [];
 	#activeRequest: ActiveRequest | undefined;
 	#activePrompt: ActivePrompt | undefined;
@@ -1112,6 +1115,7 @@ export class AgyAcpHost {
 		this.#startTransport = options.startTransport ?? defaultStartTransport;
 		this.#requireToolAnnouncement = options.requireToolAnnouncement ?? true;
 		this.#ephemeral = options.ephemeral ?? false;
+		this.#accountAvailability = options.accountAvailability ?? new AccountAvailability();
 		this.#conversationTailTracker = options.conversationTailTracker ?? new ConversationTailTracker();
 
 		if (
@@ -1162,6 +1166,8 @@ export class AgyAcpHost {
 			this.#activeRequest !== undefined
 		);
 	}
+
+	get pendingToolIds(): readonly string[] | undefined { return this.#parked?.calls.map(item => item.call.id); }
 
 	get isBusy(): boolean {
 		return this.#activeRequest !== undefined;
@@ -1230,24 +1236,11 @@ export class AgyAcpHost {
 		};
 		signal?.addEventListener("abort", onAbort, { once: true });
 
+		let requestAccountId: string | undefined;
 		try {
 			if (signal?.aborted) onAbort();
 			req.controller.signal.throwIfAborted();
 			await ensurePiAiSchemaHelpers();
-
-			// Detect account switch before reusing any live process or session.
-			let credentialChanged = this.#switchedSinceLastStep;
-			this.#switchedSinceLastStep = false;
-			const pendingSwitch = this.#pendingAccountSwitch ?? (await this.#accountTracker.detectSwitch());
-			if (pendingSwitch) {
-				this.#pendingAccountSwitch = undefined;
-				this.#accountTracker.acknowledge(pendingSwitch.nextId);
-				this.#credentialVersion++;
-				credentialChanged = true;
-			} else if (!this.#accountTracker.boundId) {
-				await this.#accountTracker.syncBaseline();
-			}
-			const currentAccountHash = this.#currentAccountHash();
 
 			const opts = options as
 				| (SimpleStreamOptions & { cwd?: string; toolChoice?: unknown; parentSessionId?: string })
@@ -1265,6 +1258,26 @@ export class AgyAcpHost {
 			const systemPrompt = resolveEffectiveSystemPrompt(rawSystemPrompt, toolChoice, context.messages, tools);
 			const systemKey = systemPrompt;
 
+			let plan = reconcileConversation(context.messages, this.#synced);
+			// A watched live session stays bound until its account-change event retires the transport.
+			const watchedAccount = this.#unsubscribeAccount && plan.kind === "resume" &&
+				this.#session?.loaded && this.#session.systemKey === systemKey && this.#session.model === model.id &&
+				this.#session.requestedEffort === reasoning && this.#transport?.toolsKey === toolsKey &&
+				this.#transport.cwd === cwd && !this.#transport.transport.isRetiring?.() && this.#accountTracker.boundId;
+			let credentialChanged = this.#switchedSinceLastStep;
+			this.#switchedSinceLastStep = false;
+			const fp = watchedAccount ? undefined : await this.#accountTracker.readFingerprint();
+			const pendingSwitch = this.#pendingAccountSwitch ?? (fp && this.#accountTracker.observeFingerprint(fp));
+			if (pendingSwitch) {
+				this.#pendingAccountSwitch = undefined;
+				this.#accountTracker.acknowledge(pendingSwitch.nextId);
+				this.#credentialVersion++;
+				credentialChanged = true;
+			}
+			const currentAccountHash = this.#currentAccountHash();
+			requestAccountId = watchedAccount || fp?.id;
+			this.#accountAvailability.check(requestAccountId);
+
 			const currentTransport = this.#transport;
 			const needTransportRestart =
 				!currentTransport ||
@@ -1273,7 +1286,6 @@ export class AgyAcpHost {
 				currentTransport.credentialVersion !== this.#credentialVersion ||
 				Boolean(currentTransport.transport.isRetiring?.());
 
-			let plan = reconcileConversation(context.messages, this.#synced);
 			const parkedIncompatible =
 				this.#parked !== undefined &&
 				this.#parked.state !== "detached" &&
@@ -1287,7 +1299,7 @@ export class AgyAcpHost {
 				(!this.#session ||
 					credentialChanged ||
 					parkedIncompatible ||
-					(plan.toolResult !== undefined && !this.#parked))
+					(plan.toolResults.length > 0 && !this.#parked))
 			) {
 				plan = reconcileConversation(context.messages, undefined);
 			}
@@ -1360,7 +1372,7 @@ export class AgyAcpHost {
 					try {
 						await this.#awaitSetup(this.#forkSession(sessionIdToFork, systemPrompt, systemKey, cwd));
 					} catch (error) {
-						if (req.controller.signal.aborted) throw error;
+						if (req.controller.signal.aborted || isAccountBlockedError(error)) throw error;
 						// session/fork failed (e.g. older agy without session/fork or missing parent) ->
 						// keep healthy transport if intact; restart only if disconnected or timed out.
 						const timedOut = error instanceof Error && error.message.includes("setup timed out");
@@ -1375,7 +1387,7 @@ export class AgyAcpHost {
 				try {
 					await this.#awaitSetup(this.#loadSession(sessionIdToLoad, systemPrompt, systemKey, cwd));
 				} catch (error) {
-					if (req.controller.signal.aborted) throw error;
+					if (req.controller.signal.aborted || isAccountBlockedError(error)) throw error;
 					// session/resume failed -> restart transport and fall back to fresh replay.
 					this.#stopTransport();
 					await this.#startOrRestartTransport(tools, toolsKey, cwd, req);
@@ -1389,6 +1401,7 @@ export class AgyAcpHost {
 				// Keep untrusted conversation history out of systemInstruction (avoids CloudCode
 				// systemPrompt WAF false-429s, prompt-injection elevation, and maxMessageTokens=0).
 				const replay = buildReplayPromptBlocks(plan.replay, this.#maxReplayBytes);
+				if (replay.omittedBytes > 0) console.warn(`[antigravity-acp] Cold replay omitted ${replay.omittedBytes} bytes to fit the ACP input budget. The local transcript is unchanged.`);
 				freshPromptBlocks = replay.blocks;
 				const activeTransport = this.#requireTransport();
 				await this.#awaitSetup(this.#closeCurrentSession());
@@ -1421,20 +1434,12 @@ export class AgyAcpHost {
 				const parked = this.#parked;
 				if (parked?.drain) await this.#awaitSetup(parked.drain);
 
-				if (plan.toolResult && parked?.state === "detached") {
+				if (parked?.state === "detached") {
 					this.#takeParked();
-					const blocks = [
-						...buildDetachedToolResultBlocks(plan.toolResult),
-						...plan.input.flatMap(m => contentToPromptBlocks(m.content)),
-					];
-					this.#sendPrompt(blocks);
+					this.#sendPrompt(buildToolContinuation(plan.toolResults, plan.input, true).prompt);
 				} else {
-					parked?.expiry.cancel();
-					const delivery = plan.toolResult ? buildToolResultDelivery(plan.toolResult) : undefined;
-					const steeringBlocks = [
-						...(delivery?.prompt ?? []),
-						...plan.input.flatMap(m => contentToPromptBlocks(m.content)),
-					];
+					for (const item of parked?.calls ?? []) item.expiry.cancel();
+					const { replies, prompt: steeringBlocks } = buildToolContinuation(plan.toolResults, plan.input);
 					if (steeringBlocks.length > 0) {
 						const priorPrompt = this.#activePrompt;
 						this.#sendPrompt(steeringBlocks);
@@ -1450,18 +1455,16 @@ export class AgyAcpHost {
 						}
 					}
 					if (parked?.drain) await this.#awaitSetup(parked.drain);
-					if (delivery) {
+					if (replies.size) {
 						if (this.#parked !== parked || !parked || parked.state !== "parked") {
 							throw new Error("Antigravity CLI tool continuation was interrupted");
 						}
 						if (this.#session?.id) {
 							this.#conversationTailTracker.markInFlight(this.#session.id);
 						}
-						this.#takeParked()?.settle(delivery.mcp);
-						const queued = this.#queuedCalls.shift();
-						if (queued) {
-							this.#parkAndYield(queued, req);
-						}
+						this.#takeParked();
+						for (const item of parked.calls) item.settle(replies.get(item.call.id)!);
+						if (this.#queuedCalls.length) this.#parkAndYield(req);
 					} else if (steeringBlocks.length === 0) {
 						throw new Error("Antigravity CLI has nothing new to send for this request");
 					}
@@ -1481,6 +1484,7 @@ export class AgyAcpHost {
 
 			await req.done.promise;
 		} catch (error) {
+			if (!req.aborted) this.#accountAvailability.observe(requestAccountId, error);
 			this.#fail(error);
 			const rawErr = req.aborted || isAbortError(error)
 				? createAbortError(signal, "Request was aborted")
@@ -1903,11 +1907,13 @@ export class AgyAcpHost {
 		}
 	}
 
-	#takeParked(): ParkedToolCall | undefined {
+	#takeParked(output?: McpToolOutput): void {
 		const parked = this.#parked;
 		this.#parked = undefined;
-		parked?.expiry.cancel();
-		return parked;
+		for (const item of parked?.calls ?? []) {
+			item.expiry.cancel();
+			if (output) item.settle(output);
+		}
 	}
 
 	#settleQueued(output: McpToolOutput): void {
@@ -1917,9 +1923,9 @@ export class AgyAcpHost {
 		}
 	}
 
-	#detachParked(parked: ParkedToolCall): void {
+	#detachParked(parked: ParkedToolBatch): void {
 		if (this.#parked !== parked || parked.state !== "parked") return;
-		parked.expiry.cancel();
+		for (const item of parked.calls) item.expiry.cancel();
 		this.#settleQueued(
 			makeMcpErrorOutput("Tool call cancelled before execution: the turn was interrupted."),
 		);
@@ -1929,11 +1935,8 @@ export class AgyAcpHost {
 				throw new Error("Antigravity CLI tool call was interrupted during cancellation");
 			}
 			parked.state = "detached";
-			parked.settle(
-				makeMcpErrorOutput(
-					"Tool transport cancelled while the host continues execution; the actual result will follow in a new turn.",
-				),
-			);
+			const output = makeMcpErrorOutput("Tool transport cancelled while the host continues execution; the actual result will follow in a new turn.");
+			for (const item of parked.calls) item.settle(output);
 		});
 		parked.drain.catch(err => this.#fail(err));
 	}
@@ -1969,14 +1972,14 @@ export class AgyAcpHost {
 
 	async #resetActiveTurn(): Promise<void> {
 		this.#synced = undefined;
-		this.#parked?.expiry.cancel();
+		for (const item of this.#parked?.calls ?? []) item.expiry.cancel();
 		try {
 			if (this.#parked?.drain) await this.#parked.drain;
 			await this.#cancelActivePrompt();
 			const cancelled = makeMcpErrorOutput(
 				"Tool call cancelled: the supplied conversation changed.",
 			);
-			this.#takeParked()?.settle(cancelled);
+			this.#takeParked(cancelled);
 			this.#settleQueued(cancelled);
 		} catch {
 			this.#stopTransport();
@@ -2034,38 +2037,40 @@ export class AgyAcpHost {
 				name,
 				arguments: validatedArgs,
 			},
-			state: "parked",
 			settle: reply.resolve,
 			expiry: this.#schedule(this.#holdLimitMs, () => {
-				if (this.#parked === parked) {
-					this.#detachParked(parked);
-				} else {
-					parked.expired = true;
+				if (this.#parked?.calls.includes(parked)) this.#detachParked(this.#parked);
+				else {
+					const index = this.#queuedCalls.indexOf(parked);
+					if (index >= 0) this.#queuedCalls.splice(index, 1);
+					parked.settle(makeMcpErrorOutput("Tool deadline expired before dispatch; no execution occurred."));
 				}
 			}),
 		};
 
-		if (liveReq && !this.#parked) {
-			this.#parkAndYield(parked, liveReq);
-		} else {
-			this.#queuedCalls.push(parked);
+		this.#queuedCalls.push(parked);
+		if (liveReq && !this.#parked && this.#queuedCalls.length === 1) {
+			queueMicrotask(() => {
+				if (this.#activeRequest !== liveReq || liveReq.writer.done || this.#transport !== transport || !this.#queuedCalls.length || this.#parked) return;
+				try { this.#parkAndYield(liveReq); } catch (error) { this.#fail(error); }
+			});
 		}
 		return reply.promise;
 	}
 
-	#parkAndYield(parked: ParkedToolCall, req: ActiveRequest): void {
+	#parkAndYield(req: ActiveRequest): void {
 		const sessionId = this.#session?.id;
 		if (!sessionId) throw new Error("Antigravity CLI conversation is unavailable");
 
-		this.#parked = parked;
+		const calls = this.#queuedCalls.splice(0);
+		this.#parked = { calls, state: "parked" };
 		this.#flushWarningBuffer(req.writer);
-		req.writer.toolCall(parked.call);
+		for (const item of calls) req.writer.toolCall(item.call);
 		if (this.#lastUsedContextTokens > 0) {
 			req.writer.applyUsage({ used: this.#lastUsedContextTokens });
 		}
-		const transcript = [...req.messages, req.writer.output];
-		const digest = computeTranscriptDigest(transcript);
-		const structureDigest = computeStructuralTranscriptDigest(transcript);
+		const snapshot = snapshotSyncedHistory([...req.messages, req.writer.output], calls.map(item => item.call.id), !this.#ephemeral);
+		const { digest, structureDigest } = snapshot;
 		const accountHash = this.#currentAccountHash();
 		req.writer.finish(
 			"toolUse",
@@ -2080,11 +2085,8 @@ export class AgyAcpHost {
 					}
 				: undefined,
 		);
-		this.#synced = snapshotSyncedHistory(transcript, parked.call.id);
+		this.#synced = snapshot;
 		req.done.resolve();
-		if (parked.expired) {
-			this.#detachParked(parked);
-		}
 	}
 
 	#waitForAnnouncement(name: string): Promise<boolean> {
@@ -2253,9 +2255,8 @@ export class AgyAcpHost {
 			req.writer.applyUsage(res.usage);
 		}
 
-		const transcript = [...req.messages, req.writer.output];
-		const digest = computeTranscriptDigest(transcript);
-		const structureDigest = computeStructuralTranscriptDigest(transcript);
+		const snapshot = snapshotSyncedHistory([...req.messages, req.writer.output], [], !this.#ephemeral);
+		const { digest, structureDigest } = snapshot;
 		const sessionId = this.#session?.id;
 		const stopReason = res.stopReason === "max_tokens" ? "length" : "stop";
 		const accountHash = this.#currentAccountHash();
@@ -2275,7 +2276,7 @@ export class AgyAcpHost {
 					}
 				: undefined,
 		);
-		this.#synced = snapshotSyncedHistory(transcript);
+		this.#synced = snapshot;
 		req.done.resolve();
 	}
 
@@ -2297,7 +2298,7 @@ export class AgyAcpHost {
 		this.#activePrompt = undefined;
 
 		const stoppedOutput = makeMcpErrorOutput("Antigravity CLI process stopped.");
-		this.#takeParked()?.settle(stoppedOutput);
+		this.#takeParked(stoppedOutput);
 		this.#settleQueued(stoppedOutput);
 		this.#synced = undefined;
 		if (this.#session) {

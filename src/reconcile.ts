@@ -48,7 +48,6 @@ type NormalizedPart =
 			type: "toolCall";
 			id: string;
 			name: string;
-			args: Record<string, unknown>;
 			value: string;
 	  };
 
@@ -56,17 +55,18 @@ export interface SyncedMessageEntry {
 	digest: string;
 	role: string;
 	parts?: NormalizedPart[];
-	turnDigest?: string;
 	toolResult?: { id: string; name: string; isError: boolean };
 }
 
 export interface SyncedHistoryState {
 	entries: SyncedMessageEntry[];
-	pendingToolCallId?: string;
+	pendingToolCallIds: readonly string[];
+	digest: string;
+	structureDigest?: string;
 }
 
 export type ReconcilePlan =
-	| { kind: "resume"; toolResult?: ToolResultMessage; input: Message[] }
+	| { kind: "resume"; toolResults: ToolResultMessage[]; input: Message[] }
 	| {
 			kind: "resume_session";
 			conversationId: string;
@@ -344,7 +344,7 @@ export function computeTranscriptDigest(messages: readonly Message[]): string {
 	return hash.digest("hex");
 }
 
-function normalizeMessageForStructuralDigest(msg: Message): Record<string, unknown> {
+function normalizeMessageForStructuralDigest(msg: Message, parts?: NormalizedPart[]): Record<string, unknown> {
 	if (msg.role === "toolResult") {
 		return {
 			role: msg.role,
@@ -354,13 +354,13 @@ function normalizeMessageForStructuralDigest(msg: Message): Record<string, unkno
 		};
 	}
 
-	const stripped = stripImageOmissionMarkers(extractNormalizedParts(msg)).parts;
+	const stripped = stripImageOmissionMarkers(parts ?? extractNormalizedParts(msg)).parts;
 	const stableParts = stripped.flatMap(part => {
 		switch (part.type) {
 			case "text":
 				return [{ type: "text", text: part.text }];
 			case "toolCall":
-				return [{ type: "toolCall", id: part.id, name: part.name }];
+				return [{ type: "toolCall", value: part.value }];
 			case "thinking":
 			case "image":
 				return [];
@@ -423,7 +423,6 @@ function extractNormalizedParts(msg: Message): NormalizedPart[] {
 						type: "toolCall",
 						id: block.id,
 						name: block.name,
-						args,
 						value: canonicalJson({
 							id: block.id,
 							name: block.name,
@@ -526,7 +525,7 @@ function matchParts(
 					options.allowTextElision &&
 					cur.id === rec.id &&
 					cur.name === rec.name &&
-					toolCallArgsMatch(rec.args, cur.args, true)
+					toolCallArgsMatch(JSON.parse(rec.value).arguments, JSON.parse(cur.value).arguments, true)
 				)
 			) {
 				return undefined;
@@ -610,18 +609,23 @@ function readAgyProviderPayload(msg: Message): AgyProviderPayload | undefined {
 
 export function snapshotSyncedHistory(
 	messages: readonly Message[],
-	pendingToolCallId?: string,
+	pendingToolCallIds: readonly string[] = [],
+	resumable = true,
 ): SyncedHistoryState {
+	const transcript = createHash("sha256");
+	const structure = resumable ? createHash("sha256") : undefined;
 	const entries: SyncedMessageEntry[] = messages.map(msg => {
 		const hasImages =
 			Array.isArray(msg.content) &&
 			msg.content.some(block => isPlainObject(block) && block.type === "image");
-		const payload = readAgyProviderPayload(msg);
+		const parts = msg.role !== "toolResult" || hasImages ? extractNormalizedParts(msg) : undefined;
+		const line = canonicalJson(normalizeMessageForDigest(msg)) + "\n";
+		transcript.update(line);
+		structure?.update(canonicalJson(normalizeMessageForStructuralDigest(msg, parts)) + "\n");
 		return {
-			digest: computeTranscriptDigest([msg]),
+			digest: createHash("sha256").update(line).digest("hex"),
 			role: msg.role,
-			...(msg.role !== "toolResult" || hasImages ? { parts: extractNormalizedParts(msg) } : {}),
-			...(payload ? { turnDigest: payload.digest } : {}),
+			...(parts ? { parts } : {}),
 			...(msg.role === "toolResult"
 				? {
 						toolResult: {
@@ -633,7 +637,7 @@ export function snapshotSyncedHistory(
 				: {}),
 		};
 	});
-	return { entries, ...(pendingToolCallId ? { pendingToolCallId } : {}) };
+	return { entries, pendingToolCallIds, digest: transcript.digest("hex"), structureDigest: structure?.digest("hex") };
 }
 
 export function reconcileConversation(
@@ -646,38 +650,35 @@ export function reconcileConversation(
 		synced.entries.every((entry, i) => entryMatchesMessage(entry, messages[i]!))
 	) {
 		const tail = messages.slice(synced.entries.length);
-		const first = tail[0];
-		const toolResult =
-			synced.pendingToolCallId !== undefined &&
-			first?.role === "toolResult" &&
-			first.toolCallId === synced.pendingToolCallId
-				? first
-				: undefined;
-		const input = toolResult ? tail.slice(1) : tail;
-		if ((synced.pendingToolCallId === undefined || toolResult) && input.every(isUserOrDeveloperMessage)) {
-			return { kind: "resume", ...(toolResult ? { toolResult } : {}), input };
+		const waiting = new Set(synced.pendingToolCallIds);
+		const toolResults: ToolResultMessage[] = [];
+		const input: Message[] = [];
+		for (const msg of tail) {
+			if (msg.role === "toolResult" && waiting.delete(msg.toolCallId)) toolResults.push(msg);
+			else if (isUserOrDeveloperMessage(msg)) input.push(msg);
+			else break;
+		}
+		if (!waiting.size && toolResults.length + input.length === tail.length) {
+			return { kind: "resume", toolResults, input };
 		}
 	}
 
-	for (let i = messages.length - 1; i >= 0; i--) {
-		const payload = readAgyProviderPayload(messages[i]!);
-		if (!payload) continue;
-		const tail = messages.slice(i + 1);
-		if (tail.length === 0 || !tail.every(isUserOrDeveloperMessage)) continue;
-		const prefix = messages.slice(0, i + 1);
+	const lastResponse = messages.findLastIndex(msg => !isUserOrDeveloperMessage(msg));
+	const payload = lastResponse >= 0 && readAgyProviderPayload(messages[lastResponse]!);
+	if (payload && lastResponse + 1 < messages.length) {
+		const prefix = messages.slice(0, lastResponse + 1);
 		const exactMatch = computeTranscriptDigest(prefix) === payload.digest;
 		const structuralMatch =
 			!exactMatch &&
 			payload.structureDigest !== undefined &&
 			computeStructuralTranscriptDigest(prefix) === payload.structureDigest;
-		if (!exactMatch && !structuralMatch) continue;
-		return {
+		if (exactMatch || structuralMatch) return {
 			kind: "resume_session",
 			conversationId: payload.conversationId,
 			digest: payload.digest,
 			...(payload.accountHash ? { accountHash: payload.accountHash } : {}),
 			...(payload.ownerSessionId ? { ownerSessionId: payload.ownerSessionId } : {}),
-			input: tail,
+			input: messages.slice(lastResponse + 1),
 		};
 	}
 
@@ -834,11 +835,6 @@ function renderReplayMessageBlocks(msg: Message): AcpPromptBlock[] {
 						blocks.push({ type: "image", data: item.data, mimeType: item.mimeType });
 					}
 					break;
-				case "thinking":
-					if (typeof item.thinking === "string") {
-						blocks.push({ type: "text", text: `<thinking>${item.thinking}</thinking>` });
-					}
-					break;
 				case "toolCall":
 					if (typeof item.id === "string" && typeof item.name === "string") {
 						blocks.push({
@@ -878,11 +874,16 @@ export interface ReplayPromptResult {
 	omittedBytes: number;
 }
 
+enum ReplayPriority {
+	Continuation,
+	Instruction,
+	Answer,
+	PastExchange,
+}
+
 /**
  * Serialize replay messages (for `fresh` or `restore` plans) into ACP prompt blocks.
- * Trailing user/developer messages are budgeted FIRST so the latest user request can NEVER
- * be pushed past agy's 192,000-byte `USER_INPUT` cap; earlier history fills only the
- * remaining budget inside `<conversation-checkpoint>` from newest to oldest.
+ * Reserve the live input first, then pack history in dependency groups and emit it chronologically.
  */
 export function buildReplayPromptBlocks(
 	messages: readonly Message[],
@@ -913,67 +914,73 @@ export function buildReplayPromptBlocks(
 	const trailingBytes = measureTextBlocksBytes(boundedTrailing.blocks);
 
 	// 2. Give `<conversation-checkpoint>` ONLY the remaining budget below `maxReplayBytes`.
-	const checkpointBudget = Math.max(0, maxReplayBytes - trailingBytes);
-	const footerText = "</conversation-checkpoint>";
-	const framingBytes =
-		Buffer.byteLength(CHECKPOINT_HEADER, "utf8") +
-		Buffer.byteLength(footerText, "utf8") +
-		96; // Reserve for omission notice + block separators.
-
-	if (splitIdx > 0 && checkpointBudget > framingBytes) {
-		const renderedMessages = messages.slice(0, splitIdx).map(msg => {
-			const msgBlocks = renderReplayMessageBlocks(msg);
-			return { blocks: msgBlocks, bytes: measureTextBlocksBytes(msgBlocks) };
-		});
-
-		const kept: AcpPromptBlock[][] = [];
-		let usedBytes = framingBytes;
-		let omittedCount = 0;
-
-		for (let i = renderedMessages.length - 1; i >= 0; i--) {
-			const item = renderedMessages[i]!;
-			if (usedBytes + item.bytes <= checkpointBudget) {
-				kept.push(item.blocks);
-				usedBytes += item.bytes;
-			} else {
-				if (kept.length === 0) {
-					const remaining = checkpointBudget - usedBytes;
-					if (remaining > 256) {
-						const bounded = boundTextBlocksToBudget(item.blocks, remaining);
-						kept.push(bounded.blocks);
-						usedBytes += measureTextBlocksBytes(bounded.blocks);
-						omittedBytes += bounded.omittedBytes;
-						for (let j = i - 1; j >= 0; j--) {
-							omittedCount++;
-							omittedBytes += renderedMessages[j]!.bytes;
-						}
-						break;
-					}
-				}
-				for (let j = i; j >= 0; j--) {
-					omittedCount++;
-					omittedBytes += renderedMessages[j]!.bytes;
-				}
-				break;
-			}
+	const checkpointBudget = maxReplayBytes - trailingBytes;
+	const history = messages.slice(0, splitIdx);
+	const groups: { first: number; frames: AcpPromptBlock[][]; priority: ReplayPriority; bytes: number }[] = [];
+	for (let i = 0; i < history.length; i++) {
+		const first = i;
+		const msg = history[i]!;
+		const calls = new Set(msg.role === "assistant" && Array.isArray(msg.content)
+			? msg.content.flatMap(b => b.type === "toolCall" ? [b.id] : []) : []);
+		const frames = [renderReplayMessageBlocks(msg)];
+		while (calls.size && i + 1 < history.length) {
+			const result = history[i + 1]!;
+			if (result.role !== "toolResult" || !calls.delete(result.toolCallId)) break;
+			frames.push(renderReplayMessageBlocks(result));
+			i++;
 		}
-		kept.reverse();
+		const exchange = frames.length > 1 || calls.size > 0 || msg.role === "toolResult";
+		// A trailing tool exchange is the state from which the next step continues.
+		const priority = exchange
+			? (i === history.length - 1 ? ReplayPriority.Continuation : ReplayPriority.PastExchange)
+			: (isUserOrDeveloperMessage(msg) ? ReplayPriority.Instruction : ReplayPriority.Answer);
+		groups.push({ first, frames, priority, bytes: frames.reduce((n, frame) => n + measureTextBlocksBytes(frame), 0) });
+	}
+	const omissionNotice = (n: number) => `[${n} earlier message(s) omitted to stay within ACP replay budget]`;
+	const footerText = "</conversation-checkpoint>";
+	const frameBytes = (text: string) => Buffer.byteLength(text) + 2;
+	const framingBytes = frameBytes(CHECKPOINT_HEADER) + frameBytes(footerText);
+	const historyBytes = groups.reduce((n, g) => n + g.bytes, 0);
+	if (history.length && checkpointBudget >= framingBytes) {
+		let remaining = checkpointBudget - framingBytes;
+		if (historyBytes > remaining) remaining -= frameBytes(omissionNotice(history.length));
+		const selected = new Map<number, AcpPromptBlock[][]>();
+		let omittedCount = history.length;
+		const candidates = groups.toSorted((a, b) => a.priority - b.priority || b.first - a.first);
+		const keep = (group: typeof groups[number], frames: AcpPromptBlock[][]) => {
+			selected.set(group.first, frames);
+			omittedCount -= frames.length;
+			remaining -= frames.reduce((n, f) => n + measureTextBlocksBytes(f), 0);
+		};
+		// Keep complete instructions, answers and the pending exchange before spending space on fragments.
+		for (const g of candidates) {
+			if (g.priority !== ReplayPriority.PastExchange && g.bytes <= remaining) keep(g, g.frames);
+		}
+		for (const g of candidates) {
+			if (selected.has(g.first)) continue;
+			if (g.bytes <= remaining) {
+				keep(g, g.frames);
+				continue;
+			}
+			const last = g.frames.at(-1)!;
+			const body = last.slice(1, -1);
+			const available = remaining - (g.bytes - measureTextBlocksBytes(body));
+			if (g.priority === ReplayPriority.PastExchange || available <= 0 || !body.length) continue;
+			const bounded = boundTextBlocksToBudget(body, available);
+			if (measureTextBlocksBytes(bounded.blocks) > available) continue;
+			omittedBytes += bounded.omittedBytes;
+			keep(g, [...g.frames.slice(0, -1), [last[0]!, ...bounded.blocks, last.at(-1)!]]);
+		}
+		omittedBytes += groups.reduce((n, g) => n + (selected.has(g.first) ? 0 : g.bytes), 0);
 
 		blocks.push({ type: "text", text: CHECKPOINT_HEADER });
-		if (omittedCount > 0) {
-			blocks.push({
-				type: "text",
-				text: `[${omittedCount} earlier message(s) omitted to stay within ACP replay budget]`,
-			});
+		if (omittedCount && checkpointBudget >= framingBytes + frameBytes(omissionNotice(omittedCount))) {
+			blocks.push({ type: "text", text: omissionNotice(omittedCount) });
 		}
-		for (const msgBlocks of kept) {
-			blocks.push(...msgBlocks);
-		}
+		for (const group of groups) for (const frame of selected.get(group.first) ?? []) blocks.push(...frame);
 		blocks.push({ type: "text", text: footerText });
-	} else if (splitIdx > 0) {
-		for (const msg of messages.slice(0, splitIdx)) {
-			omittedBytes += measureTextBlocksBytes(renderReplayMessageBlocks(msg));
-		}
+	} else {
+		omittedBytes += historyBytes;
 	}
 
 	blocks.push(...boundedTrailing.blocks);
@@ -986,14 +993,9 @@ export function buildReplayPromptBlocks(
 	};
 }
 
-/**
- * Split a live `toolResult` into MCP reply + optional ACP prompt steering blocks.
- * - Text ≤ 8 KiB with no images → pure inline MCP reply (`prompt: []`).
- * - Text > 8 KiB or any images → short reference via MCP + full content/images via prompt steering.
- */
-export function buildToolResultDelivery(toolResult: ToolResultMessage): {
+function toolResultFrame(toolResult: ToolResultMessage, detached: boolean): {
 	mcp: McpToolOutput;
-	prompt: AcpPromptBlock[];
+	frame?: { header: string; body: AcpPromptBlock[] };
 } {
 	const textBlocks: McpContent[] = [];
 	const imageBlocks: Array<{ type: "image"; data: string; mimeType: string }> = [];
@@ -1015,13 +1017,12 @@ export function buildToolResultDelivery(toolResult: ToolResultMessage): {
 
 	const isError = Boolean(toolResult.isError);
 	const steerWhole = textBytes > MCP_INLINE_TOOL_RESULT_BYTES;
-	if (!steerWhole && imageBlocks.length === 0) {
+	if (!detached && !steerWhole && imageBlocks.length === 0) {
 		return {
 			mcp: {
 				content: textBlocks.length > 0 ? textBlocks : [{ type: "text", text: "" }],
 				...(isError ? { isError: true } : {}),
 			},
-			prompt: [],
 		};
 	}
 
@@ -1032,55 +1033,48 @@ export function buildToolResultDelivery(toolResult: ToolResultMessage): {
 		text: `[${steerWhole ? "Full output" : "Images"} delivered in the matching ${tagHeader} prompt block]`,
 	};
 
-	const steeredBlocks: AcpPromptBlock[] = steerWhole
-		? contentToPromptBlocks(toolResult.content)
-		: imageBlocks;
-	const footer = "</tool_result>";
-	const bodyBudget = Math.max(
-		1024,
-		MAX_SINGLE_MESSAGE_BYTES -
-			Buffer.byteLength(tagHeader, "utf8") -
-			Buffer.byteLength(footer, "utf8") -
-			16,
-	);
-	const boundedSteered = steerWhole
-		? boundTextBlocksToBudget(steeredBlocks, bodyBudget).blocks
-		: steeredBlocks;
+	const header = detached
+		? `The previous turn was cancelled before the tool transport deadline. This is the actual result; do not repeat the completed call.\n${tagHeader}`
+		: tagHeader;
+	const body = detached || steerWhole ? contentToPromptBlocks(toolResult.content) : imageBlocks;
 
 	return {
 		mcp: {
 			content: steerWhole ? [referenceStub] : [...textBlocks, referenceStub],
 			...(isError ? { isError: true } : {}),
 		},
-		prompt: coalescePromptBlocks([
-			{ type: "text", text: tagHeader },
-			...boundedSteered,
-			{ type: "text", text: footer },
-		]),
+		frame: { header, body },
 	};
 }
 
-/**
- * Format a tool result whose parked MCP call exceeded the 165s hold limit and was detached.
- */
-export function buildDetachedToolResultBlocks(toolResult: ToolResultMessage): AcpPromptBlock[] {
-	const errorAttr = toolResult.isError ? ' error="true"' : "";
-	const header =
-		`The previous turn was cancelled before the tool transport deadline while the host continued running \`${toolResult.toolName}\`. ` +
-		`That execution has now finished. This is its actual result; do not repeat the completed call.\n` +
-		`<tool_result id="${toolResult.toolCallId}" name="${toolResult.toolName}"${errorAttr}>`;
+export function buildToolContinuation(results: readonly ToolResultMessage[], input: readonly Message[], detached = false) {
+	const replies = new Map<string, McpToolOutput>();
+	const frames = results.flatMap(result => {
+		const { mcp, frame } = toolResultFrame(result, detached);
+		replies.set(result.toolCallId, mcp);
+		return frame ? [{ ...frame, bytes: measureTextBlocksBytes(frame.body) }] : [];
+	});
 	const footer = "</tool_result>";
-	const bodyBudget = Math.max(
-		1024,
-		MAX_SINGLE_MESSAGE_BYTES -
-			Buffer.byteLength(header, "utf8") -
-			Buffer.byteLength(footer, "utf8") -
-			16,
-	);
-	const boundedBody = boundTextBlocksToBudget(contentToPromptBlocks(toolResult.content), bodyBudget).blocks;
-	return coalescePromptBlocks([
-		{ type: "text", text: header },
-		...boundedBody,
-		{ type: "text", text: footer },
-	]);
+	const framingBytes = frames.reduce((n, frame) => n + Buffer.byteLength(frame.header) + Buffer.byteLength(footer) + 4, 0);
+	if (framingBytes > MAX_SINGLE_MESSAGE_BYTES) throw new Error("Tool batch headers exceed the ACP prompt budget");
+	const steering = boundTextBlocksToBudget(input.flatMap(msg => contentToPromptBlocks(msg.content)), MAX_SINGLE_MESSAGE_BYTES - framingBytes).blocks;
+	let remaining = MAX_SINGLE_MESSAGE_BYTES - framingBytes - measureTextBlocksBytes(steering);
+	const bySize = frames.toSorted((a, b) => a.bytes - b.bytes);
+	for (const [i, frame] of bySize.entries()) {
+		const share = Math.max(0, Math.floor(remaining / (bySize.length - i)));
+		if (frame.bytes > share) frame.body = coalescePromptBlocks(boundTextBlocksToBudget(frame.body, share).blocks);
+		remaining -= measureTextBlocksBytes(frame.body);
+	}
+	const prompt: AcpPromptBlock[] = [];
+	for (const frame of frames) prompt.push({ type: "text", text: frame.header }, ...frame.body, { type: "text", text: footer });
+	return { replies, prompt: coalescePromptBlocks([...prompt, ...steering]) };
+}
+
+export function buildToolResultDelivery(result: ToolResultMessage) {
+	const { replies, prompt } = buildToolContinuation([result], []);
+	return { mcp: replies.get(result.toolCallId)!, prompt };
+}
+
+export function buildDetachedToolResultBlocks(result: ToolResultMessage): AcpPromptBlock[] {
+	return buildToolContinuation([result], [], true).prompt;
 }

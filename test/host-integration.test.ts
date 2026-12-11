@@ -28,7 +28,7 @@ import {
 import type { McpToolOutput } from "../src/mcp-bridge.ts";
 import { MCP_INLINE_TOOL_RESULT_BYTES, PROVIDER_PAYLOAD_TYPE } from "../src/reconcile.ts";
 import type { AcpPromptBlock } from "../src/reconcile.ts";
-import type { ScheduledTimer, TimerScheduler } from "../src/utils.ts";
+import { AccountAvailability, type ScheduledTimer, type TimerScheduler } from "../src/utils.ts";
 
 class VirtualClock {
 	now = 0;
@@ -333,6 +333,49 @@ async function flushMicrotasks(rounds = 32): Promise<void> {
 }
 
 describe("AgyAcpHost integration suite (8 failure modes)", () => {
+	test("shares confirmed suspensions across main and ephemeral hosts, without latching transient errors", async () => {
+		const availability = new AccountAvailability();
+		let failure = "";
+		let prompts = 0;
+		const { startTransport, transports } = createMockTransportFactory({
+			onPrompt(transport, call) {
+				prompts++;
+				if (failure) return call.reject(new Error(failure));
+				transport.emitUpdate(call.sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } });
+				call.resolve({ stopReason: "end_turn" });
+			},
+		});
+		let identity: string | undefined = "first";
+		const options = { startTransport, accountAvailability: availability, readAccountFingerprint: async () => identity ? { id: identity } : undefined };
+		const main = new AgyAcpHost(options);
+		const child = new AgyAcpHost({ ...options, ephemeral: true });
+		const context = { messages: [userMsg("check")] };
+		try {
+			for (const temporary of ["429 RESOURCE_EXHAUSTED", "HTTP 403 permission denied", "VALIDATION_REQUIRED", "connection reset"]) {
+				failure = temporary;
+				expect((await runStep(main, context)).stopReason).toBe("error");
+				failure = "";
+				expect((await runStep(child, context)).stopReason).toBe("stop");
+			}
+			failure = "This service has been disabled in this account for violation of Terms of Service.";
+			expect((await runStep(main, context)).stopReason).toBe("error");
+			const before = [prompts, transports.length];
+			failure = "";
+			expect((await runStep(child, context)).errorMessage).toContain("disabled in this account");
+			expect([prompts, transports.length]).toEqual(before);
+			identity = "second";
+			expect((await runStep(child, context)).stopReason).toBe("stop");
+			identity = undefined;
+			expect((await runStep(main, context)).stopReason).toBe("stop");
+			identity = "first";
+			expect(availability.forget(identity)).toBe(true);
+			expect((await runStep(main, context)).stopReason).toBe("stop");
+		} finally {
+			await main.dispose();
+			await child.dispose();
+		}
+	});
+
 	test("1. intercepts split ⚠️ API error / 429 mid-stream without leaking warning banner", async () => {
 		const clock = new VirtualClock();
 		const { startTransport, transports } = createMockTransportFactory({
@@ -579,11 +622,11 @@ describe("AgyAcpHost integration suite (8 failure modes)", () => {
 		}
 	});
 
-	test("4. queues concurrent MCP tool calls and yields them sequentially without loss", async () => {
+	test("dispatches ready tool calls together, matches reversed results by ID and skips hot credential probes", async () => {
 		const clock = new VirtualClock();
 		const settled: Array<{ name: string; text: string }> = [];
 
-		const { startTransport } = createMockTransportFactory({
+		const { startTransport, transports } = createMockTransportFactory({
 			async onPrompt(transport, call) {
 				transport.emitUpdate(call.sessionId, {
 					sessionUpdate: "tool_call",
@@ -613,10 +656,14 @@ describe("AgyAcpHost integration suite (8 failure modes)", () => {
 			},
 		});
 
+		const fp = { id: "monitored-account" };
+		const monitor = new AgyAccountMonitor({ readFingerprint: async () => fp, disableFsWatch: true, keyringPollMs: 0 });
+		let probes = 0;
 		const host = new AgyAcpHost({
 			startTransport,
 			schedule: clock.schedule,
-			disableAccountWatch: true,
+			accountMonitor: monitor,
+			readAccountFingerprint: async () => { probes++; return fp; },
 		});
 		const tools = [
 			{ name: "read", description: "Read", parameters: { type: "object", properties: {} } as never },
@@ -625,32 +672,56 @@ describe("AgyAcpHost integration suite (8 failure modes)", () => {
 		try {
 			const m0 = userMsg("read and grep", 1);
 			const turn1 = await runStep(host, { systemPrompt: "sys", messages: [m0], tools });
-			const tc1 = turn1.content.find(b => b.type === "toolCall");
-			if (!tc1 || tc1.type !== "toolCall") throw new Error("Expected first toolCall");
-			expect(tc1.name).toBe("read");
-
-			const tr1 = toolResultMsg(tc1.id, "read", [{ type: "text", text: "CONTENT_A" }], false, 3);
-			const turn2 = await runStep(host, {
-				systemPrompt: "sys",
-				messages: [m0, turn1, tr1],
-				tools,
-			});
-			expect(turn2.stopReason).toBe("toolUse");
-			const tc2 = turn2.content.find(b => b.type === "toolCall");
-			if (!tc2 || tc2.type !== "toolCall") throw new Error("Expected second toolCall");
-			expect(tc2.name).toBe("grep");
-
-			const tr2 = toolResultMsg(tc2.id, "grep", [{ type: "text", text: "MATCH_FOO" }], false, 5);
-			const turn3 = await runStep(host, {
-				systemPrompt: "sys",
-				messages: [m0, turn1, tr1, turn2, tr2],
-				tools,
-			});
-			expect(turn3.stopReason).toBe("stop");
+			const calls = turn1.content.filter(b => b.type === "toolCall");
+			expect(calls.map(c => c.name)).toEqual(["read", "grep"]);
+			expect(settled).toHaveLength(0);
+			const tr1 = toolResultMsg(calls[0]!.id, "read", [{ type: "text", text: "CONTENT_A" }]);
+			const tr2 = toolResultMsg(calls[1]!.id, "grep", [{ type: "text", text: "MATCH_FOO" }]);
+			expect((await runStep(host, { systemPrompt: "sys", messages: [m0, turn1, tr2, tr1], tools })).stopReason).toBe("stop");
+			expect(transports).toHaveLength(1);
+			expect(transports[0]!.prompts).toHaveLength(1);
+			expect(probes).toBe(1);
 			expect(settled).toEqual([
 				{ name: "read", text: "CONTENT_A" },
 				{ name: "grep", text: "MATCH_FOO" },
 			]);
+		} finally {
+			await host.dispose();
+			monitor.dispose();
+		}
+	});
+
+	test("a batch that reaches its tool deadline detaches once and delivers both results without executing either again", async () => {
+		const clock = new VirtualClock();
+		const released = Promise.withResolvers<McpToolOutput[]>();
+		const { startTransport, transports } = createMockTransportFactory({ async onPrompt(t, p) {
+			if (t.prompts.length === 1) {
+				const calls = ["one", "two"].map(path => {
+					t.emitUpdate(p.sessionId, { sessionUpdate: "tool_call", title: "mcp_omp_read" });
+					return t.callTool("read", { path }, p.sessionId);
+				});
+				released.resolve(await Promise.all(calls));
+				return;
+			}
+			t.emitUpdate(p.sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "done" } });
+			p.resolve({ stopReason: "end_turn" });
+		} });
+		const host = new AgyAcpHost({ startTransport, schedule: clock.schedule, disableAccountWatch: true, holdLimitMs: 100 });
+		const tools = [{name: "read", description: "read", parameters: { type: "object", properties: {} } as never }];
+		try {
+			const u = userMsg("read");
+			const turn = await runStep(host, { messages: [u], tools });
+			const calls = turn.content.filter(b => b.type === "toolCall");
+			expect(calls).toHaveLength(2);
+			clock.advance(100);
+			expect((await released.promise).map(r => r.isError)).toEqual([true, true]);
+			const results = calls.map(c => toolResultMsg(c.id, c.name, [{ type: "text", text: c.id }]));
+			const done = await runStep(host, { messages: [u, turn, ...results], tools });
+			expect(done.stopReason).toBe("stop");
+			expect(transports[0]!.cancelCalls).toHaveLength(1);
+			expect(transports[0]!.newSessionCalls).toHaveLength(1);
+			expect(transports[0]!.prompts).toHaveLength(2);
+			for (const c of calls) expect(JSON.stringify(transports[0]!.prompts[1]!.prompt)).toContain(c.id);
 		} finally {
 			await host.dispose();
 		}
