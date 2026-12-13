@@ -11,7 +11,9 @@ Standalone [Oh My Pi (OMP)](https://github.com/can1357/oh-my-pi) provider extens
 - **Privacy-wrapper friendly** — respects `PI_AGY_PATH` (e.g. a local launcher that blocks `--remote-control` and adds `--disable-telemetry`).
 - **Automatic model discovery** — runs `agy models` dynamically and merges effort suffixes (`-low` / `-medium` / `-high` / `-xhigh`) into canonical OMP effort models.
 - **Finish the current step before rotation** — after outstanding work is recorded and the old ACP processes have exited, the plugin launches `agy acp` directly. Each replacement must negotiate `initialize` or be closed and reaped. Only then is the main agent asked to review; OMP may start a missing transport on demand.
-- **Clean system prompt & strict isolation** — main chat uses a minimal custom agent (`excludeDefaultComponents: true`, `tools: []`) so OMP owns the full system prompt and toolset; optional native `agy` capabilities (`search_web`, `generate_image`) run in dedicated single-tool isolated agents without exposing `agy` shell/file/browser/subagent tools to chat.
+- **Prompt and tool isolation** — main chat uses a minimal agent (`tools: []`, `inheritCustomizations: false`, `excludeDefaultComponents: true`) with OMP tools over MCP. `systemPrompt.append` adds OMP instructions; it does not replace agy's internal instructions. Optional search and image generation use separate single-tool agents.
+- **Negotiated recovery** — each process initializes once. Session options determine model and effort selection. The bridge prefers advertised `resume` over `load`; it replays on attachment only when the operation is unavailable or the session is missing. Rate limits, quota and authentication failures do not restart the shared process or trigger replay. Missing required OMP prompt or tool support fails explicitly rather than switching to the default agent.
+- **OMP owns history** — no handoff prompt matching. OMP controls compaction and memory; runtime compaction is reported as a notice. The bridge rejects oversized live and one-shot inputs rather than silently summarizing incomplete material. Superseded prompt usage is billed separately from context occupancy.
 - **Model-only by default** — chat, vision input, OMP tools, and pooled subagent sessions work without the Antigravity quota, search, or image-generation hooks.
 
 ## Prerequisites
@@ -51,9 +53,7 @@ omp --model antigravity-acp/gemini-4-neon
 Empirical testing and session-log audits on `antigravity-acp` established two critical OMP settings:
 
 1. **Scope `sloppy` by provider (`"antigravity-acp/"`) instead of by individual model name**:
-   - OMP's default `hashline` edit schema triggers Google Antigravity false `429 RESOURCE_EXHAUSTED` / hangs — this is an Antigravity backend restriction, not a model-family issue.
-   - `apply_patch` passes Google's WAF, but forces verbatim old-line recitation across every hunk, resulting in high failure rates on multi-hunk / long-line / large-block edits (~24.4% on `gemini-4-neon`, ~47.7% on `gemini-4-hydrogen`).
-   - OMP's native `sloppy` mode passes Google's WAF cleanly while avoiding old-body recitation (`*** Replace Block: <opener>` rewrites whole blocks without repeating old lines; `*** Find` / `*** Replace` / `*** Insert After` matches short unique substrings).
+   - `sloppy` locates changes by short unique substrings, reducing the need to reproduce every old line in large, multi-hunk edits. An edit mode alone does not establish the cause of a 429.
    - Because OMP matches `edit.modelVariants` keys as case-insensitive substrings against `<provider>/<modelId>`, a single `"antigravity-acp/"` entry covers every model routed through this provider (Gemini, Claude, and future models) while keeping `hashline` untouched for all other providers.
 2. **Set `edit.streamingAbort: false`**:
    - `agy` delivers complete MCP `tools/call` arguments in one shot rather than streaming tokens incrementally.
@@ -94,7 +94,11 @@ Start OMP normally for model-only mode. Run `PI_AGY_MODE=full omp` to enable the
 
 ```bash
 bun test
+# Linux: real OMP with mock ACP, and an isolated initialize-only handshake with a trusted agy binary.
+OMP_TEST_BINARY="$(command -v omp)" AGY_TEST_BINARY=/usr/bin/agy bun test
 ```
+
+For upgrade checks, set `OMP_TEST_STABLE_ROOT` and `OMP_TEST_MAIN_ROOT` to OMP source checkouts, and `OMP_TEST_TYPESCRIPT` to a trusted `typescript/lib/typescript.js` installed alongside `@types/bun` and `@types/node`. Run `bun test test/omp-upgrade.test.ts` to check provider types without executing checkout code.
 
 ## License
 

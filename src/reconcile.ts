@@ -25,7 +25,6 @@ const AGY_USER_INPUT_WRAPPER_RESERVE = 12_000;
  * `<ADDITIONAL_METADATA>`, and `<USER_SETTINGS_CHANGE>` wrappers below 192,000 bytes.
  */
 export const DEFAULT_MAX_REPLAY_BYTES = AGY_USER_INPUT_MAX_BYTES - AGY_USER_INPUT_WRAPPER_RESERVE;
-const MAX_SINGLE_MESSAGE_BYTES = DEFAULT_MAX_REPLAY_BYTES;
 
 export interface AgyProviderPayload {
 	type: typeof PROVIDER_PAYLOAD_TYPE;
@@ -293,7 +292,7 @@ function normalizeMessageForDigest(msg: Message): Record<string, unknown> {
 		typeof msg.content === "string"
 			? [{ type: "text", text: msg.content }]
 			: Array.isArray(msg.content)
-				? msg.content.flatMap(block => {
+				? msg.content.flatMap<Record<string, unknown>>(block => {
 						if (!isPlainObject(block)) return [];
 						switch (block.type) {
 							case "text":
@@ -355,7 +354,7 @@ function normalizeMessageForStructuralDigest(msg: Message, parts?: NormalizedPar
 	}
 
 	const stripped = stripImageOmissionMarkers(parts ?? extractNormalizedParts(msg)).parts;
-	const stableParts = stripped.flatMap(part => {
+	const stableParts = stripped.flatMap<Record<string, string>>(part => {
 		switch (part.type) {
 			case "text":
 				return [{ type: "text", text: part.text }];
@@ -813,6 +812,22 @@ function boundTextBlocksToBudget(
 	return { blocks: out, omittedBytes };
 }
 
+// Complete small results first, then split what remains among the larger peers.
+function fitResultBodies(frames: { body: AcpPromptBlock[]; bytes: number }[], remaining: number): number {
+	let omittedBytes = 0;
+	const bySize = frames.toSorted((a, b) => a.bytes - b.bytes);
+	for (const [i, frame] of bySize.entries()) {
+		const share = Math.max(0, Math.floor(remaining / (bySize.length - i)));
+		if (frame.bytes > share) {
+			const bounded = boundTextBlocksToBudget(frame.body, share);
+			frame.body = coalescePromptBlocks(bounded.blocks);
+			omittedBytes += bounded.omittedBytes;
+		}
+		remaining -= measureTextBlocksBytes(frame.body);
+	}
+	return omittedBytes;
+}
+
 function renderReplayMessageBlocks(msg: Message): AcpPromptBlock[] {
 	const blocks: AcpPromptBlock[] = [];
 	const tag = msg.role === "toolResult" ? "tool_result" : msg.role;
@@ -850,14 +865,33 @@ function renderReplayMessageBlocks(msg: Message): AcpPromptBlock[] {
 	return blocks;
 }
 
-function measureTextBlocksBytes(blocks: readonly AcpPromptBlock[]): number {
+function measureTextBlocksBytes(blocks: readonly AcpPromptBlock[], coalesce = false): number {
 	let total = 0;
+	let adjacent = false;
 	for (const block of blocks) {
 		if (block.type === "text") {
-			total += Buffer.byteLength(block.text, "utf8") + 2;
+			if (coalesce && !block.text.length) continue;
+			// Adjacent text shares a block: one newline rather than a new block allowance.
+			total += Buffer.byteLength(block.text, "utf8") + (adjacent ? 1 : 2);
+			adjacent = coalesce;
+		} else {
+			adjacent = false;
 		}
 	}
 	return total;
+}
+
+/** Check the actual coalesced USER_INPUT, including the per-text-block allowance. */
+export function assertPromptBudget(blocks: readonly AcpPromptBlock[], maxBytes = DEFAULT_MAX_REPLAY_BYTES): void {
+	const bytes = measureTextBlocksBytes(blocks, true);
+	const limit = Math.min(maxBytes, DEFAULT_MAX_REPLAY_BYTES);
+	if (bytes > limit) {
+		throw new Error(`ACP input too large: ${bytes} UTF-8 bytes exceed the ${limit}-byte prompt budget. Shorten or split the current input.`);
+	}
+}
+
+function contextTooLarge(bytes: number, limit: number): Error {
+	return new Error(`ACP context too large: ${bytes} UTF-8 bytes exceed the ${limit}-byte prompt budget. Reduce the context in OMP before retrying.`);
 }
 
 const CHECKPOINT_HEADER =
@@ -888,7 +922,9 @@ enum ReplayPriority {
 export function buildReplayPromptBlocks(
 	messages: readonly Message[],
 	maxReplayBytes = DEFAULT_MAX_REPLAY_BYTES,
+	{ requireFullHistory = false }: { requireFullHistory?: boolean } = {},
 ): ReplayPromptResult {
+	maxReplayBytes = Math.min(maxReplayBytes, DEFAULT_MAX_REPLAY_BYTES);
 	let splitIdx = messages.length;
 	while (splitIdx > 0 && isUserOrDeveloperMessage(messages[splitIdx - 1]!)) {
 		splitIdx--;
@@ -903,15 +939,13 @@ export function buildReplayPromptBlocks(
 		if (!isUserOrDeveloperMessage(msg)) continue;
 		rawTrailingBlocks.push(...contentToPromptBlocks(msg.content));
 	}
-	if (rawTrailingBlocks.length === 0 && splitIdx > 0) {
-		rawTrailingBlocks.push({ type: "text", text: CHECKPOINT_CONTINUATION_PROMPT });
+	const trailing = coalescePromptBlocks(rawTrailingBlocks);
+	assertPromptBudget(trailing, maxReplayBytes);
+	if (!trailing.length && splitIdx > 0) {
+		trailing.push({ type: "text", text: CHECKPOINT_CONTINUATION_PROMPT });
 	}
-	const boundedTrailing = boundTextBlocksToBudget(
-		rawTrailingBlocks,
-		Math.min(maxReplayBytes, MAX_SINGLE_MESSAGE_BYTES),
-	);
-	omittedBytes += boundedTrailing.omittedBytes;
-	const trailingBytes = measureTextBlocksBytes(boundedTrailing.blocks);
+	const trailingBytes = measureTextBlocksBytes(trailing);
+	if (trailingBytes > maxReplayBytes) throw contextTooLarge(trailingBytes, maxReplayBytes);
 
 	// 2. Give `<conversation-checkpoint>` ONLY the remaining budget below `maxReplayBytes`.
 	const checkpointBudget = maxReplayBytes - trailingBytes;
@@ -941,9 +975,21 @@ export function buildReplayPromptBlocks(
 	const frameBytes = (text: string) => Buffer.byteLength(text) + 2;
 	const framingBytes = frameBytes(CHECKPOINT_HEADER) + frameBytes(footerText);
 	const historyBytes = groups.reduce((n, g) => n + g.bytes, 0);
+	if (history.length) {
+		const full: AcpPromptBlock[] = [
+			{ type: "text", text: CHECKPOINT_HEADER },
+			...groups.flatMap(group => group.frames.flat()),
+			{ type: "text", text: footerText },
+			...trailing,
+		];
+		const totalBytes = measureTextBlocksBytes(full, true);
+		if (totalBytes <= maxReplayBytes) return { blocks: coalescePromptBlocks(full), totalBytes, omittedBytes: 0 };
+		// Only OMP may select or shorten the source material of a one-shot request.
+		if (requireFullHistory) throw contextTooLarge(totalBytes, maxReplayBytes);
+	}
 	if (history.length && checkpointBudget >= framingBytes) {
 		let remaining = checkpointBudget - framingBytes;
-		if (historyBytes > remaining) remaining -= frameBytes(omissionNotice(history.length));
+		remaining -= frameBytes(omissionNotice(history.length));
 		const selected = new Map<number, AcpPromptBlock[][]>();
 		let omittedCount = history.length;
 		const candidates = groups.toSorted((a, b) => a.priority - b.priority || b.first - a.first);
@@ -952,9 +998,39 @@ export function buildReplayPromptBlocks(
 			omittedCount -= frames.length;
 			remaining -= frames.reduce((n, f) => n + measureTextBlocksBytes(f), 0);
 		};
-		// Keep complete instructions, answers and the pending exchange before spending space on fragments.
+		// After a tool-only cutover there is no trailing instruction: the original task is still live.
+		if (!rawTrailingBlocks.length && groups.at(-1)?.priority === ReplayPriority.Continuation) {
+			const last = groups.findLastIndex(g => g.priority === ReplayPriority.Instruction);
+			for (let i = last; i >= 0 && groups[i]!.priority === ReplayPriority.Instruction; i--) {
+				const g = groups[i]!;
+				if (g.bytes > remaining) throw contextTooLarge(historyBytes + framingBytes + trailingBytes, maxReplayBytes);
+				keep(g, g.frames);
+			}
+		}
+		// Preserve the active calls and all result labels together, even when multiple results overflow.
 		for (const g of candidates) {
-			if (g.priority !== ReplayPriority.PastExchange && g.bytes <= remaining) keep(g, g.frames);
+			if (g.priority === ReplayPriority.PastExchange || selected.has(g.first)) continue;
+			if (g.bytes <= remaining) {
+				keep(g, g.frames);
+			} else if (g.priority === ReplayPriority.Continuation) {
+				const results = g.frames.flatMap((frame, index) => {
+					if (history[g.first + index]!.role !== "toolResult") return [];
+					const body = frame.slice(1, -1);
+					return [{ index, body, bytes: measureTextBlocksBytes(body) }];
+				});
+				const available = remaining - g.bytes + results.reduce((n, result) => n + result.bytes, 0);
+				if (available <= 0) {
+					if (!rawTrailingBlocks.length) throw contextTooLarge(historyBytes + framingBytes + trailingBytes, maxReplayBytes);
+					continue;
+				}
+				omittedBytes += fitResultBodies(results, available);
+				const frames = [...g.frames];
+				for (const { index, body } of results) {
+					const frame = frames[index]!;
+					frames[index] = [frame[0]!, ...body, frame.at(-1)!];
+				}
+				keep(g, frames);
+			}
 		}
 		for (const g of candidates) {
 			if (selected.has(g.first)) continue;
@@ -965,7 +1041,7 @@ export function buildReplayPromptBlocks(
 			const last = g.frames.at(-1)!;
 			const body = last.slice(1, -1);
 			const available = remaining - (g.bytes - measureTextBlocksBytes(body));
-			if (g.priority === ReplayPriority.PastExchange || available <= 0 || !body.length) continue;
+			if (g.priority === ReplayPriority.PastExchange || g.priority === ReplayPriority.Continuation || available <= 0 || !body.length) continue;
 			const bounded = boundTextBlocksToBudget(body, available);
 			if (measureTextBlocksBytes(bounded.blocks) > available) continue;
 			omittedBytes += bounded.omittedBytes;
@@ -980,10 +1056,11 @@ export function buildReplayPromptBlocks(
 		for (const group of groups) for (const frame of selected.get(group.first) ?? []) blocks.push(...frame);
 		blocks.push({ type: "text", text: footerText });
 	} else {
+		if (!rawTrailingBlocks.length && history.length) throw contextTooLarge(historyBytes + framingBytes + trailingBytes, maxReplayBytes);
 		omittedBytes += historyBytes;
 	}
 
-	blocks.push(...boundedTrailing.blocks);
+	blocks.push(...trailing);
 	const coalesced = coalescePromptBlocks(blocks);
 
 	return {
@@ -1055,16 +1132,15 @@ export function buildToolContinuation(results: readonly ToolResultMessage[], inp
 		return frame ? [{ ...frame, bytes: measureTextBlocksBytes(frame.body) }] : [];
 	});
 	const footer = "</tool_result>";
-	const framingBytes = frames.reduce((n, frame) => n + Buffer.byteLength(frame.header) + Buffer.byteLength(footer) + 4, 0);
-	if (framingBytes > MAX_SINGLE_MESSAGE_BYTES) throw new Error("Tool batch headers exceed the ACP prompt budget");
-	const steering = boundTextBlocksToBudget(input.flatMap(msg => contentToPromptBlocks(msg.content)), MAX_SINGLE_MESSAGE_BYTES - framingBytes).blocks;
-	let remaining = MAX_SINGLE_MESSAGE_BYTES - framingBytes - measureTextBlocksBytes(steering);
-	const bySize = frames.toSorted((a, b) => a.bytes - b.bytes);
-	for (const [i, frame] of bySize.entries()) {
-		const share = Math.max(0, Math.floor(remaining / (bySize.length - i)));
-		if (frame.bytes > share) frame.body = coalescePromptBlocks(boundTextBlocksToBudget(frame.body, share).blocks);
-		remaining -= measureTextBlocksBytes(frame.body);
-	}
+	const steering = coalescePromptBlocks(input.flatMap(msg => contentToPromptBlocks(msg.content)));
+	assertPromptBudget(steering);
+	// Images are mandatory and break text runs even when all result text is omitted.
+	const envelope = frames.flatMap(({ header, body }): AcpPromptBlock[] => [
+		{ type: "text", text: header }, ...body.filter(block => block.type === "image"), { type: "text", text: footer },
+	]);
+	const required = measureTextBlocksBytes([...envelope, ...steering], true);
+	if (required > DEFAULT_MAX_REPLAY_BYTES) throw contextTooLarge(required, DEFAULT_MAX_REPLAY_BYTES);
+	fitResultBodies(frames, DEFAULT_MAX_REPLAY_BYTES - required);
 	const prompt: AcpPromptBlock[] = [];
 	for (const frame of frames) prompt.push({ type: "text", text: frame.header }, ...frame.body, { type: "text", text: footer });
 	return { replies, prompt: coalescePromptBlocks([...prompt, ...steering]) };

@@ -196,14 +196,19 @@ export function isAccountBlockedError(error: unknown): boolean {
 }
 
 export function extractErrorHttpStatus(error: unknown): number | undefined {
-	if (error && typeof error === "object") {
-		const rec = error as Record<string, unknown>;
-		for (const key of ["status", "statusCode", "errorStatus"]) {
-			const val = rec[key];
-			if (typeof val === "number" && val >= 100 && val <= 599) return val;
+	if (isAccountBlockedError(error)) return 403;
+	if (isPlainObject(error)) {
+		if (error.code === -32000) return 401; // ACP authentication required
+		for (const source of [error, error.data]) {
+			if (!isPlainObject(source)) continue;
+			for (const status of [source.status, source.statusCode, source.errorStatus, source.code]) {
+				if (typeof status === "number" && status >= 400 && status <= 599) return status;
+			}
 		}
 	}
-	if (isAccountBlockedError(error)) return 403;
+	const msg = error instanceof Error ? error.message : typeof error === "string" ? error : "";
+	if (AUTH_ERROR_RE.test(msg)) return /\b403\b/.test(msg) ? 403 : 401;
+	if (RATE_LIMIT_RE.test(msg)) return 429;
 	return undefined;
 }
 
@@ -222,10 +227,8 @@ export function toAgyProviderError(detail: string): Error {
 }
 
 export function isQuotaOrAuthError(error: unknown): boolean {
-	if (error instanceof RateLimitError || error instanceof AccountBlockedError) return true;
-	const msg = error instanceof Error ? error.message : typeof error === "string" ? error : "";
-	if (!msg) return false;
-	return ACCOUNT_BLOCKED_RE.test(msg) || RATE_LIMIT_RE.test(msg) || AUTH_ERROR_RE.test(msg);
+	const status = extractErrorHttpStatus(error);
+	return status === 429 || status === 401 || status === 403;
 }
 
 /**

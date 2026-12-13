@@ -41,6 +41,10 @@ test.skipIf(!process.env.OMP_TEST_BINARY)("OMP starts both queued tools before e
 		});
 		expect(run.stdout.toString() + run.stderr.toString()).toContain("OFFLINE_ACP_OK");
 		expect(run.exitCode).toBe(0);
+		const wire = (await readFile(path.join(home, "acp-events"), "utf8")).trim().split("\n").map(line => JSON.parse(line));
+		expect(wire.filter(e => e.method === "initialize")).toHaveLength(1);
+		expect(wire.filter(e => e.method === "session/prompt")).toHaveLength(1);
+		expect(wire.some(e => e.method === "session/set_config_option")).toBe(false);
 		const events = (await readFile(path.join(home, "tools"), "utf8")).trim().split("\n");
 		expect(events.slice(0, 2)).toEqual(["prime start", "prime done"]);
 		expect(events.slice(2, 4).sort()).toEqual(["A start", "B start"]);

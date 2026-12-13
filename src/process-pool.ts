@@ -1,10 +1,11 @@
 import {
 	AcpClient,
+	SessionUnavailableError,
 	type AcpConfigOption,
 	type AcpMcpHttpServer,
-	type AcpPromptBlock,
 	type AcpPromptResponse,
 	type AcpSessionInfo,
+	type ExistingSessionParams,
 	type AcpSessionUpdate,
 } from "./acp-client.ts";
 import { type AgyAccountMonitor, getSharedAccountMonitor } from "./account-switch.ts";
@@ -22,6 +23,7 @@ import {
 	type McpToolDefinition,
 	type McpToolOutput,
 } from "./mcp-bridge.ts";
+import type { AcpPromptBlock } from "./reconcile.ts";
 import {
 	ACCOUNT_SWITCH_RESET_MESSAGE,
 	canonicalJson,
@@ -164,7 +166,7 @@ async function defaultSpawnBackingProcess(params: SpawnBackingProcessParams): Pr
 						: err,
 				);
 			},
-			{ detached: Boolean(spawnOpts.detached) },
+			{ detached: Boolean(spawnOpts.detached), sessionUpdates: { notices: true, compaction: true } },
 		);
 
 		const onAbort = () => {
@@ -210,10 +212,8 @@ async function defaultSpawnBackingProcess(params: SpawnBackingProcessParams): Pr
  *   tool-less `compaction`/`memory`/`title` turns), multiple sessions multiplex concurrently
  *   over ONE `agy acp` process via `session/new`, `session/resume`, `session/cancel`, and
  *   `session/close`, routing MCP tool calls by `antigravity.google/conversation_id`.
- * - Account switches or fatal/429/auth retirements evict the backing process from the pool
- *   immediately: idle processes are killed at once; busy processes finish their in-flight
- *   sibling turns and self-terminate the moment the last lease releases, while retrying hosts
- *   immediately spawn a fresh process with updated credentials.
+ * - Provider refusals are request-local. Transport failure and explicit account rotation
+ *   are the pool's responsibility; one throttled session must not evict its siblings.
  */
 export class AgyProcessPool {
 	readonly #idleStopMs: number;
@@ -511,50 +511,43 @@ export class AgyProcessPool {
 		};
 
 		const backingClient = shared.backing.client;
+		const attach = async (params: ExistingSessionParams, method: "loadSession" | "resumeSession") => {
+			const { sessionId } = params;
+			// A failed reattachment must not remove an existing live route or steal a sibling's.
+			const previous = shared.sessionRoutes.get(sessionId);
+			bindSession(sessionId);
+			try {
+				const info = await backingClient[method]!(params);
+				if (info.sessionId !== sessionId) {
+					unbindSession(sessionId);
+					bindSession(info.sessionId);
+				}
+				return info;
+			} catch (error) {
+				if (previous !== lease) {
+					unbindSession(sessionId);
+					if (previous && !previous.closed && !shared.sessionRoutes.has(sessionId)) {
+						shared.sessionRoutes.set(sessionId, previous);
+					}
+				}
+				throw error;
+			}
+		};
 		const wrappedClient: AcpClientLike = {
-			initialize: async () => ({}),
+			initialize: () => backingClient.initialize(),
 			newSession: async sessionParams => {
 				const info: AcpSessionInfo = await backingClient.newSession(sessionParams);
 				bindSession(info.sessionId);
 				return info;
 			},
-			resumeSession: backingClient.resumeSession
-				? async sessionParams => {
-						// Bind proactively so any replay updates emitted during resume route here.
-						bindSession(sessionParams.sessionId);
-						try {
-							const info = await backingClient.resumeSession!(sessionParams);
-							if (info.sessionId !== sessionParams.sessionId) {
-								unbindSession(sessionParams.sessionId);
-								bindSession(info.sessionId);
-							}
-							return info;
-						} catch (error) {
-							unbindSession(sessionParams.sessionId);
-							throw error;
-						}
-					}
-				: undefined,
-			loadSession: async sessionParams => {
-				bindSession(sessionParams.sessionId);
-				try {
-					const info = await backingClient.loadSession(sessionParams);
-					if (info.sessionId !== sessionParams.sessionId) {
-						unbindSession(sessionParams.sessionId);
-						bindSession(info.sessionId);
-					}
-					return info;
-				} catch (error) {
-					unbindSession(sessionParams.sessionId);
-					throw error;
-				}
-			},
+			resumeSession: backingClient.resumeSession ? params => attach(params, "resumeSession") : undefined,
+			loadSession: params => attach(params, "loadSession"),
 			forkSession: backingClient.forkSession
 				? async sessionParams => {
 						// Never touch the parent session's route in sessionRoutes; bind only the new forked id.
 						const info = await backingClient.forkSession!(sessionParams);
 						if (!info.sessionId || info.sessionId === sessionParams.sessionId) {
-							throw new Error("ACP session/fork did not return a distinct sessionId");
+							throw new SessionUnavailableError("ACP session/fork did not return a distinct sessionId");
 						}
 						if (lease.closed) {
 							if (!shared.destroyed) {

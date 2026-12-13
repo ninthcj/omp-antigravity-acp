@@ -11,7 +11,9 @@
 - **兼容本地隐私包装脚本** —— 支持 `PI_AGY_PATH` 环境变量（例如屏蔽 `--remote-control` 并追加 `--disable-telemetry` 的自定义 `agy` 启动器）。
 - **动态模型发现** —— 启动时调用 `agy models` 自动发现可用模型，并将 `-low` / `-medium` / `-high` / `-xhigh` 档位合并为 OMP 原生推理强度（effort）模型。
 - **切号时先收尾** —— 等活动步骤和工具结果收尾，确认旧 ACP 进程已退出，再直接启动 `agy acp`。新进程必须完成 `initialize` 握手；启动失败则关闭并等待退出，下一次 OMP 请求可按需拉起。随后只提醒主代理检查工作。
-- **纯净系统提示词与严格隔离边界** —— 主对话注册最小化自定义 agent（`excludeDefaultComponents: true`, `tools: []`），由 OMP 完整掌控系统提示词与工具集；可选的原生 `agy` 能力（`search_web`、`generate_image`）均运行在独立的单工具隔离 agent 中，绝不向主对话放开 `agy` 内置终端/文件/浏览器/子代理工具。
+- **提示与工具隔离** —— 主对话使用最小化自定义 agent（`tools: []`、`inheritCustomizations: false`、`excludeDefaultComponents: true`），通过 MCP 提供 OMP 工具。OMP 指令使用 `systemPrompt.append` 追加，不替换 agy 的底层指令。可选搜索、生图各用独立的单工具 agent。
+- **按协商结果续接** —— 每个进程只握手一次，模型和推理档位以会话选项为准。恢复时优先使用已声明的 `resume`，其次 `load`；缺少恢复能力或旧会话不存在时才为此重放。普通 429、额度耗尽和鉴权失败不触发共享进程换代或自动重放。缺少必需的 OMP 提示或工具能力时，插件会报错，不改用默认 agent。
+- **上下文归 OMP 管理** —— 不识别交接模板的语言或关键词。OMP 负责压缩、记忆提取与落盘；运行时的压缩事件只作通知。无法完整传递当前输入或一次性请求时，插件明确报错，不提交残缺的摘要。中断请求的已返回用量与当前上下文占用分开计算。
 - **默认仅接入模型** —— 保留对话、图片输入、OMP 工具调用和子代理会话复用，不启用 Antigravity 配额查询、联网搜索或生图。
 
 ## 前置要求
@@ -51,9 +53,7 @@ omp --model antigravity-acp/gemini-4-neon
 基于 `antigravity-acp` 真机实测与全量会话日志审计，强烈建议配置以下两项：
 
 1. **按供应商前缀 `"antigravity-acp/"` 配置 `sloppy`，而不是按单个模型名枚举**：
-   - OMP 默认的 `hashline` 编辑协议会触发 Google Antigravity 后端风控（返回误报 `429 RESOURCE_EXHAUSTED` 或请求卡死超时）——这是 **Antigravity 供应商侧限制**，而非某个模型本身的问题。
-   - `apply_patch` 虽可通过风控，但每次修改都必须逐字复述全部旧行与上下文，在多 hunk、超长行、大块重构场景下失败率很高（实测 `gemini-4-neon` 约 24.4%，`gemini-4-hydrogen` 约 47.7%）。
-   - OMP 原生的 `sloppy` 模式既能正常通过 Google 风控，又彻底消除了旧代码默写负担（`*** Replace Block: <首行>` 可直接整块重写函数而无需复述旧函数体；`*** Find` / `*** Replace` / `*** Insert After` 只需匹配简短唯一子串）。
+   - `sloppy` 可以用简短的唯一子串定位修改，避免多处变更或超长行要求逐字复述全部旧内容。编辑模式不是 429 的诊断依据。
    - OMP 的 `edit.modelVariants` 会将配置键作为不区分大小写的子串匹配 `<provider>/<modelId>`，因此**仅需一条 `"antigravity-acp/": sloppy`** 即可覆盖该供应商下的全部模型（Gemini、Claude 及未来新增模型），同时完全不影响其他供应商继续使用 OMP 原生 `hashline`。
 2. **设置 `edit.streamingAbort: false`**：
    - `agy` 是在模型把整个工具参数完全生成完毕后，通过 MCP `tools/call` 一次性整包发给插件的，不存在逐 token 流式参数。
@@ -94,7 +94,11 @@ edit:
 
 ```bash
 bun test
+# Linux：真实 OMP 连接本地模拟 ACP；原版 agy 只在隔离容器内握手，不读登录凭据。
+OMP_TEST_BINARY="$(command -v omp)" AGY_TEST_BINARY=/usr/bin/agy bun test
 ```
+
+升级时可设置 `OMP_TEST_STABLE_ROOT`、`OMP_TEST_MAIN_ROOT` 指向两份 OMP 源码，`OMP_TEST_TYPESCRIPT` 指向独立安装的 `typescript/lib/typescript.js`（同一 `node_modules` 内安装 `@types/bun` 和 `@types/node`），再运行 `bun test test/omp-upgrade.test.ts`。这一步只读取上游类型，不执行上游检出代码。
 
 ## 许可证
 

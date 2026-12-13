@@ -9,6 +9,7 @@ import type {
 	Context,
 	Message,
 	Model,
+	SimpleStreamOptions,
 	ToolResultMessage,
 } from "@oh-my-pi/pi-ai";
 import { AgyAccountMonitor } from "../src/account-switch.ts";
@@ -99,13 +100,15 @@ interface MockTransportRecord {
 	readonly prompts: MockPromptCall[];
 	closed: boolean;
 	emitUpdate: (sessionId: string, update: Record<string, unknown>) => void;
-	callTool: (name: string, args: unknown, conversationId?: string) => Promise<McpToolOutput>;
+	callTool: (name: string, args: Record<string, unknown>, conversationId?: string) => Promise<McpToolOutput>;
 	crash: (reason: string) => void;
 }
 
 interface MockHarnessOptions {
-	failLoadSession?: boolean;
-	failForkSession?: boolean;
+	cancelUsage?: AcpPromptResponse["usage"];
+	configOptions?: AcpConfigOption[];
+	loadError?: Error;
+	forkError?: Error;
 	omitForkSession?: boolean;
 	forkReturnsSameId?: boolean;
 	hangInitialize?: boolean;
@@ -116,11 +119,14 @@ interface MockHarnessOptions {
 	) => void | Promise<void>;
 }
 
+const HIGH = "high" as SimpleStreamOptions["reasoning"];
 const TEST_MODEL: Model<Api> = {
 	id: "gemini-4-neon",
 	name: "Gemini 4 Neon",
 	api: "antigravity-acp" as Api,
 	provider: "antigravity-acp",
+	identity: { class: "gemini" },
+	compat: undefined,
 	baseUrl: "http://127.0.0.1",
 	reasoning: true,
 	input: ["text", "image"],
@@ -197,13 +203,11 @@ function createMockTransportFactory(options: MockHarnessOptions = {}) {
 				record.newSessionCalls.push(req);
 				sessionCounter++;
 				const sessionId = `11111111-1111-4111-8111-${String(sessionCounter).padStart(12, "0")}`;
-				return { sessionId, configOptions: DEFAULT_CONFIG_OPTIONS };
+				return { sessionId, configOptions: options.configOptions ?? DEFAULT_CONFIG_OPTIONS };
 			},
 			async loadSession(req): Promise<AcpSessionInfo> {
 				record.loadSessionCalls.push(req);
-				if (options.failLoadSession) {
-					throw new Error("Simulated session/load failure");
-				}
+				if (options.loadError) throw options.loadError;
 				return { sessionId: req.sessionId, configOptions: DEFAULT_CONFIG_OPTIONS };
 			},
 			...(options.omitForkSession
@@ -214,12 +218,9 @@ function createMockTransportFactory(options: MockHarnessOptions = {}) {
 							cwd: string;
 							systemPrompt?: string;
 						}): Promise<AcpSessionInfo> {
+							expect(this).toBe(client);
 							record.forkSessionCalls.push(req);
-							if (options.failForkSession) {
-								const err = new Error("Method not found") as Error & { code?: number };
-								err.code = -32601;
-								throw err;
-							}
+							if (options.forkError) throw options.forkError;
 							if (options.forkReturnsSameId) {
 								return { sessionId: req.sessionId, configOptions: DEFAULT_CONFIG_OPTIONS };
 							}
@@ -233,7 +234,8 @@ function createMockTransportFactory(options: MockHarnessOptions = {}) {
 			},
 			async setConfigOption(req) {
 				record.setConfigCalls.push(req);
-				return { configOptions: DEFAULT_CONFIG_OPTIONS };
+				return { configOptions: (options.configOptions ?? DEFAULT_CONFIG_OPTIONS).map(option =>
+					option.id === req.configId ? { ...option, currentValue: req.value } : option) };
 			},
 			prompt(req): Promise<AcpPromptResponse> {
 				const deferred = Promise.withResolvers<AcpPromptResponse>();
@@ -251,7 +253,7 @@ function createMockTransportFactory(options: MockHarnessOptions = {}) {
 				record.cancelCalls.push(req.sessionId);
 				const active = record.prompts[record.prompts.length - 1];
 				if (active) {
-					active.resolve({ stopReason: "cancelled" });
+					active.resolve({ stopReason: "cancelled", usage: options.cancelUsage });
 				}
 			},
 			close() {
@@ -399,7 +401,7 @@ describe("AgyAcpHost integration suite (8 failure modes)", () => {
 		});
 		try {
 			const res = await runStep(host, {
-				systemPrompt: "Be helpful.",
+				systemPrompt: ["Be helpful."],
 				messages: [userMsg("hello")],
 			});
 			expect(res.stopReason).toBe("error");
@@ -407,7 +409,8 @@ describe("AgyAcpHost integration suite (8 failure modes)", () => {
 			// Raw warning text must NOT leak into content blocks
 			const textBlocks = res.content.filter(b => b.type === "text");
 			expect(textBlocks.length).toBe(0);
-			expect(transports[0]?.closed).toBe(true);
+			expect(transports[0]?.closed).toBe(false);
+			expect(transports[0]?.cancelCalls).toHaveLength(1);
 		} finally {
 			await host.dispose();
 		}
@@ -445,7 +448,7 @@ describe("AgyAcpHost integration suite (8 failure modes)", () => {
 		];
 		try {
 			const m0 = userMsg("run long build", 1);
-			const turn1 = await runStep(host, { systemPrompt: "sys", messages: [m0], tools });
+			const turn1 = await runStep(host, { systemPrompt: ["sys"], messages: [m0], tools });
 			expect(turn1.stopReason).toBe("toolUse");
 			const tc = turn1.content.find(b => b.type === "toolCall");
 			expect(tc?.type).toBe("toolCall");
@@ -458,7 +461,7 @@ describe("AgyAcpHost integration suite (8 failure modes)", () => {
 
 			const tr = toolResultMsg(tc.id, "bash", [{ type: "text", text: "BUILD OK" }], false, 3);
 			const turn2 = await runStep(host, {
-				systemPrompt: "sys",
+				systemPrompt: ["sys"],
 				messages: [m0, turn1, tr],
 				tools,
 			});
@@ -477,6 +480,7 @@ describe("AgyAcpHost integration suite (8 failure modes)", () => {
 		let promptNum = 0;
 		const detachedMcpReply = Promise.withResolvers<McpToolOutput>();
 		const { startTransport, transports } = createMockTransportFactory({
+			cancelUsage: { inputTokens: 100, outputTokens: 10, cachedReadTokens: 60, thoughtTokens: 4 },
 			async onPrompt(transport, call) {
 				promptNum++;
 				if (promptNum === 1) {
@@ -493,7 +497,7 @@ describe("AgyAcpHost integration suite (8 failure modes)", () => {
 					sessionUpdate: "agent_message_chunk",
 					content: { type: "text", text: "Received detached result!" },
 				});
-				call.resolve({ stopReason: "end_turn" });
+				call.resolve({ stopReason: "end_turn", usage: { inputTokens: 20, outputTokens: 3 } });
 			},
 		});
 
@@ -511,7 +515,7 @@ describe("AgyAcpHost integration suite (8 failure modes)", () => {
 		];
 		try {
 			const m0 = userMsg("run 200s build", 1);
-			const turn1 = await runStep(host, { systemPrompt: "sys", messages: [m0], tools });
+			const turn1 = await runStep(host, { systemPrompt: ["sys"], messages: [m0], tools });
 			expect(turn1.stopReason).toBe("toolUse");
 			const tc = turn1.content.find(b => b.type === "toolCall");
 			if (!tc || tc.type !== "toolCall") throw new Error("Expected toolCall");
@@ -527,7 +531,7 @@ describe("AgyAcpHost integration suite (8 failure modes)", () => {
 			clock.advance(34_000);
 			const tr = toolResultMsg(tc.id, "bash", [{ type: "text", text: "DONE AT 200S" }], false, 3);
 			const turn2 = await runStep(host, {
-				systemPrompt: "sys",
+				systemPrompt: ["sys"],
 				messages: [m0, turn1, tr],
 				tools,
 			});
@@ -540,6 +544,10 @@ describe("AgyAcpHost integration suite (8 failure modes)", () => {
 			expect(turn2.content.find(b => b.type === "text")).toMatchObject({
 				text: "Received detached result!",
 			});
+			expect(turn1.usage.totalTokens).toBe(0);
+			expect(turn2.usage).toMatchObject({ totalTokens: 193, contextTokens: 20, reasoningTokens: 4 });
+			const turn3 = await runStep(host, { systemPrompt: ["sys"], messages: [m0, turn1, tr, turn2, userMsg("next")], tools });
+			expect(turn3.usage.totalTokens).toBe(23);
 		} finally {
 			await host.dispose();
 		}
@@ -566,12 +574,14 @@ describe("AgyAcpHost integration suite (8 failure modes)", () => {
 						sessionUpdate: "agent_message_chunk",
 						content: { type: "text", text: "Analyzed huge output and image." },
 					});
-					active.resolve({ stopReason: "end_turn" });
+					transport.emitUpdate(call.sessionId, { sessionUpdate: "usage_update", used: 75 });
+					active.resolve({ stopReason: "end_turn", usage: { inputTokens: 20, outputTokens: 3, thoughtTokens: 1 } });
 				} else {
 					// Real agy accepts steering by immediately resolving the superseded prior prompt
 					steeringPromptBlocks = call.prompt;
 					steeringCall = call;
-					transport.prompts[0]?.resolve({ stopReason: "end_turn" });
+					const usage = { input_tokens: 100, output_tokens: 10, cacheReadTokens: 60, reasoningTokens: 4, totalTokens: 170 };
+					transport.prompts[0]?.resolve({ stopReason: "end_turn", usage });
 				}
 			},
 		});
@@ -590,7 +600,7 @@ describe("AgyAcpHost integration suite (8 failure modes)", () => {
 		];
 		try {
 			const m0 = userMsg("inspect big file", 1);
-			const turn1 = await runStep(host, { systemPrompt: "sys", messages: [m0], tools });
+			const turn1 = await runStep(host, { systemPrompt: ["sys"], messages: [m0], tools });
 			const tc = turn1.content.find(b => b.type === "toolCall");
 			if (!tc || tc.type !== "toolCall") throw new Error("Expected toolCall");
 
@@ -605,12 +615,13 @@ describe("AgyAcpHost integration suite (8 failure modes)", () => {
 				3,
 			);
 			const turn2 = await runStep(host, {
-				systemPrompt: "sys",
+				systemPrompt: ["sys"],
 				messages: [m0, turn1, tr],
 				tools,
 			});
 
 			expect(turn2.stopReason).toBe("stop");
+			expect(turn2.usage).toMatchObject({ input: 120, output: 13, cacheRead: 60, totalTokens: 193, contextTokens: 75, reasoningTokens: 5 });
 			const mcpFirst = mcpReply?.content[0];
 			expect(mcpFirst?.type === "text" ? mcpFirst.text : "").toContain(tc.id);
 			expect(steeringPromptBlocks?.some(b => b.type === "image")).toBe(true);
@@ -628,14 +639,9 @@ describe("AgyAcpHost integration suite (8 failure modes)", () => {
 
 		const { startTransport, transports } = createMockTransportFactory({
 			async onPrompt(transport, call) {
-				transport.emitUpdate(call.sessionId, {
-					sessionUpdate: "tool_call",
-					title: "mcp_ide-tools_read",
-				});
-				transport.emitUpdate(call.sessionId, {
-					sessionUpdate: "tool_call",
-					title: "mcp_ide-tools_grep",
-				});
+				transport.emitUpdate(call.sessionId, { sessionUpdate: "tool_call", toolCallId: "one", name: "read", title: "Search project" });
+				transport.emitUpdate(call.sessionId, { sessionUpdate: "tool_call", toolCallId: "two", title: "Reading files" });
+				transport.emitUpdate(call.sessionId, { sessionUpdate: "tool_call_update", toolCallId: "two", name: "mcp_omp_grep" });
 				const [r1, r2] = await Promise.all([
 					transport.callTool("read", { path: "a.ts" }, call.sessionId),
 					transport.callTool("grep", { pattern: "foo" }, call.sessionId),
@@ -671,13 +677,13 @@ describe("AgyAcpHost integration suite (8 failure modes)", () => {
 		];
 		try {
 			const m0 = userMsg("read and grep", 1);
-			const turn1 = await runStep(host, { systemPrompt: "sys", messages: [m0], tools });
+			const turn1 = await runStep(host, { systemPrompt: ["sys"], messages: [m0], tools });
 			const calls = turn1.content.filter(b => b.type === "toolCall");
 			expect(calls.map(c => c.name)).toEqual(["read", "grep"]);
 			expect(settled).toHaveLength(0);
 			const tr1 = toolResultMsg(calls[0]!.id, "read", [{ type: "text", text: "CONTENT_A" }]);
 			const tr2 = toolResultMsg(calls[1]!.id, "grep", [{ type: "text", text: "MATCH_FOO" }]);
-			expect((await runStep(host, { systemPrompt: "sys", messages: [m0, turn1, tr2, tr1], tools })).stopReason).toBe("stop");
+			expect((await runStep(host, { systemPrompt: ["sys"], messages: [m0, turn1, tr2, tr1], tools })).stopReason).toBe("stop");
 			expect(transports).toHaveLength(1);
 			expect(transports[0]!.prompts).toHaveLength(1);
 			expect(probes).toBe(1);
@@ -689,6 +695,26 @@ describe("AgyAcpHost integration suite (8 failure modes)", () => {
 			await host.dispose();
 			monitor.dispose();
 		}
+	});
+
+	test("late name resolves an awaiting MCP call; repeated updates cannot authorize a second one", async () => {
+		const calls: Promise<McpToolOutput>[] = [];
+		const { startTransport } = createMockTransportFactory({ onPrompt(t, p) {
+			const update = { sessionUpdate: "tool_call_update", toolCallId: "same", name: "read" };
+			t.emitUpdate(p.sessionId, { sessionUpdate: "tool_call", toolCallId: "same", title: "Reading code" });
+			calls.push(t.callTool("read", { path: "first" }, p.sessionId));
+			t.emitUpdate(p.sessionId, update);
+			t.emitUpdate(p.sessionId, update);
+			calls.push(t.callTool("read", { path: "second" }, p.sessionId));
+		} });
+		const host = new AgyAcpHost({ startTransport, disableAccountWatch: true });
+		try {
+			const result = await runStep(host, { messages: [userMsg("go")], tools: [{ name: "read", description: "read", parameters: { type: "object" } as never }] });
+			expect(result.content).toHaveLength(1);
+			expect(result.content[0]).toMatchObject({ name: "read", arguments: { path: "first" } });
+			host.abandonPendingTools();
+			expect((await Promise.all(calls)).every(c => c.isError)).toBe(true);
+		} finally { await host.dispose(); }
 	});
 
 	test("a batch that reaches its tool deadline detaches once and delivers both results without executing either again", async () => {
@@ -754,17 +780,16 @@ describe("AgyAcpHost integration suite (8 failure modes)", () => {
 		});
 		try {
 			const m0 = userMsg("Turn 1 prompt", 1);
-			const a1 = await runStep(host, { systemPrompt: "sys", messages: [m0] });
+			const a1 = await runStep(host, { systemPrompt: ["sys"], messages: [m0] });
 			expect(a1.stopReason).toBe("stop");
-			const payload1 = (a1 as AssistantMessage & { providerPayload?: Record<string, unknown> })
-				.providerPayload;
-			expect(payload1?.type).toBe(PROVIDER_PAYLOAD_TYPE);
-			expect(typeof payload1?.conversationId).toBe("string");
+			const payload1 = (a1 as unknown as { providerPayload: { type: string; conversationId: string } }).providerPayload;
+			expect(payload1.type).toBe(PROVIDER_PAYLOAD_TYPE);
+			expect(typeof payload1.conversationId).toBe("string");
 
 			// 5a. Restarted host resumes persisted conversationId directly via session/resume
 			const m1Restart = userMsg("Resumed Turn 2 prompt", 2);
 			const a2Restart = await runStep(restartedHost, {
-				systemPrompt: "sys",
+				systemPrompt: ["sys"],
 				messages: [m0, a1, m1Restart],
 			});
 			expect(a2Restart.stopReason).toBe("stop");
@@ -773,14 +798,14 @@ describe("AgyAcpHost integration suite (8 failure modes)", () => {
 			expect(JSON.stringify(transports[1]?.prompts[0]?.prompt)).toContain("Resumed Turn 2 prompt");
 
 			const m1 = userMsg("Turn 2 prompt", 3);
-			const a2 = await runStep(host, { systemPrompt: "sys", messages: [m0, a1, m1] });
+			const a2 = await runStep(host, { systemPrompt: ["sys"], messages: [m0, a1, m1] });
 			expect(a2.stopReason).toBe("stop");
 			expect(transports[0]?.loadSessionCalls.length).toBe(0);
 
 			// 5b. In-session rewind back to [m0, a1] must NOT dirty-resume the session that already ran Turn 2;
 			// instead it starts a clean session with Turn 1 replayed in USER_INPUT (never in systemPrompt).
 			const m1Branch = userMsg("Branched Turn 2 prompt", 5);
-			const a2Branch = await runStep(host, { systemPrompt: "sys", messages: [m0, a1, m1Branch] });
+			const a2Branch = await runStep(host, { systemPrompt: ["sys"], messages: [m0, a1, m1Branch] });
 			expect(a2Branch.stopReason).toBe("stop");
 			expect(transports[0]?.loadSessionCalls.length).toBe(0);
 			expect(transports[0]?.newSessionCalls.length).toBe(2);
@@ -839,20 +864,20 @@ describe("AgyAcpHost integration suite (8 failure modes)", () => {
 			await monitor.probe();
 			// Turn 1 succeeds under acct A and emits acct A providerPayload
 			const m0 = userMsg("hello acct A", 1);
-			const a1 = await runStep(host, { systemPrompt: "sys", messages: [m0] });
+			const a1 = await runStep(host, { systemPrompt: ["sys"], messages: [m0] });
 			expect(a1.stopReason).toBe("stop");
 			expect(transports.length).toBe(1);
 			expect(transports[0]?.closed).toBe(false);
 
 			// Turn 2 encounters an account switch mid-turn -> old-account process MUST be killed immediately!
 			const m1 = userMsg("hello acct B", 3);
-			const a2Failed = await runStep(host, { systemPrompt: "sys", messages: [m0, a1, m1] });
+			const a2Failed = await runStep(host, { systemPrompt: ["sys"], messages: [m0, a1, m1] });
 			expect(a2Failed.stopReason).toBe("error");
 			expect(a2Failed.errorMessage).toContain("connection reset");
 			expect(transports[0]?.closed).toBe(true);
 
 			// Retry of turn 2 restarts fresh under new account AND refuses acct A's checkpoint!
-			const a2Retry = await runStep(host, { systemPrompt: "sys", messages: [m0, a1, m1] });
+			const a2Retry = await runStep(host, { systemPrompt: ["sys"], messages: [m0, a1, m1] });
 			expect(a2Retry.stopReason).toBe("stop");
 			expect(transports.length).toBe(2);
 			expect(transports[1]?.loadSessionCalls.length).toBe(0);
@@ -889,7 +914,7 @@ describe("AgyAcpHost integration suite (8 failure modes)", () => {
 			const stream = new TestEventStream();
 			const stepP = timeoutHost.step(
 				TEST_MODEL,
-				{ systemPrompt: "sys", messages: [userMsg("hi")] },
+				{ systemPrompt: ["sys"], messages: [userMsg("hi")] },
 				undefined,
 				stream as unknown as AssistantMessageEventStream,
 			);
@@ -920,7 +945,7 @@ describe("AgyAcpHost integration suite (8 failure modes)", () => {
 			disableAccountWatch: true,
 		});
 		try {
-			const res = await runStep(crashHost, { systemPrompt: "sys", messages: [userMsg("crash me")] });
+			const res = await runStep(crashHost, { systemPrompt: ["sys"], messages: [userMsg("crash me")] });
 			expect(res.stopReason).toBe("error");
 			expect(res.errorMessage).toContain("agy segfaulted");
 		} finally {
@@ -943,7 +968,7 @@ describe("AgyAcpHost integration suite (8 failure modes)", () => {
 			const stream = new TestEventStream();
 			const stepP = abortHost.step(
 				TEST_MODEL,
-				{ systemPrompt: "sys", messages: [userMsg("abort me")] },
+				{ systemPrompt: ["sys"], messages: [userMsg("abort me")] },
 				{ signal: ac.signal },
 				stream as unknown as AssistantMessageEventStream,
 			);
@@ -957,11 +982,75 @@ describe("AgyAcpHost integration suite (8 failure modes)", () => {
 		}
 	});
 
-	test("8. overrides system prompt on toolChoice='none' handoff requests and falls back to fresh replay if session/load fails", async () => {
+	for (const mode of ["load", "fork"] as const) {
+		test(`${mode} failures never turn transient or access errors into a new prompt`, async () => {
+			const options: MockHarnessOptions = {
+				onPrompt(transport, call) {
+					transport.emitUpdate(call.sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } });
+					call.resolve({ stopReason: "end_turn" });
+				},
+			};
+			const { startTransport, transports } = createMockTransportFactory(options);
+			const shared = { startTransport, disableAccountWatch: true, conversationTailTracker: new ConversationTailTracker() };
+			const parent = new AgyAcpHost(shared);
+			const next = new AgyAcpHost(shared);
+			const sessionId = mode === "load" ? "main" : "child";
+			const field = mode === "load" ? "loadError" : "forkError";
+			try {
+				const first = userMsg("original input");
+				const reply = await runStep(parent, { messages: [first] }, { sessionId: "main" });
+				const context = { messages: [first, reply, userMsg("new input")] };
+				for (const [code, expected] of [[429, 429], [-32000, 401], [403, 403], [503, 503], [-32603, undefined]] as const) {
+					options[field] = Object.assign(new Error("temporary refusal"), { code });
+					const failure = await runStep(next, context, { sessionId });
+					expect(failure.stopReason).toBe("error");
+					expect(failure.errorStatus).toBe(expected);
+					expect(transports.flatMap(t => t.newSessionCalls)).toHaveLength(1);
+					expect(transports.flatMap(t => t.prompts)).toHaveLength(1);
+				}
+				delete options[field];
+				expect((await runStep(next, context, { sessionId })).stopReason).toBe("stop");
+				expect(transports.flatMap(t => t.newSessionCalls)).toHaveLength(1);
+				expect(transports.flatMap(t => t.prompts).at(-1)?.prompt).toEqual([{ type: "text", text: "new input" }]);
+			} finally {
+				await next.dispose();
+				await parent.dispose();
+			}
+		});
+	}
+
+	test("a model removed from a hot session cannot silently fall back or run tools", async () => {
+		const { startTransport, transports } = createMockTransportFactory({
+			onPrompt(transport, call) {
+				transport.emitUpdate(call.sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "first" } });
+				call.resolve({ stopReason: "end_turn" });
+			},
+		});
+		const host = new AgyAcpHost({ startTransport, disableAccountWatch: true });
+		try {
+			const first = userMsg("hello");
+			const answer = await runStep(host, { messages: [first] }, { reasoning: HIGH });
+			const transport = transports[0]!;
+			expect(transport.setConfigCalls).toHaveLength(0);
+			transport.emitUpdate(transport.prompts[0]!.sessionId, {
+				sessionUpdate: "config_option_update",
+				configOptions: [{ id: "thought_level", currentValue: "low", options: [{ value: "low" }] }],
+			});
+			const result = await runStep(host, { messages: [first, answer, userMsg("second")] }, { reasoning: HIGH });
+			expect(result.stopReason).toBe("error");
+			expect(result.errorMessage).toContain("gemini-4-neon");
+			expect(transport.prompts).toHaveLength(1);
+			expect(transport.setConfigCalls).toHaveLength(0);
+		} finally {
+			await host.dispose();
+		}
+	});
+
+	test("preserves OMP's handoff template and handles a missing session on the same healthy transport", async () => {
 		const clock = new VirtualClock();
 
 		const { startTransport, transports } = createMockTransportFactory({
-			failLoadSession: true,
+			loadError: Object.assign(new Error("Session unavailable"), { code: -32002 }),
 			onPrompt(transport, call) {
 				transport.emitUpdate(call.sessionId, {
 					sessionUpdate: "agent_message_chunk",
@@ -982,31 +1071,31 @@ describe("AgyAcpHost integration suite (8 failure modes)", () => {
 			disableAccountWatch: true,
 		});
 		try {
-			// Handoff with toolChoice: "none" must replace coding-agent system prompt
 			const m0 = userMsg("Work on feature", 1);
 			const m1 = userMsg("Write a handoff document\n<output>\n## Goal\n</output>", 2);
 			const handoffRes = await runStep(
 				host,
 				{
-					systemPrompt: "Follow AGENTS.md. Always use tools.",
+					systemPrompt: ["Follow AGENTS.md. Always use tools."],
 					messages: [m0, m1],
 				},
 				{ toolChoice: "none" } as Parameters<AgyAcpHost["step"]>[2],
 			);
 			expect(handoffRes.stopReason).toBe("stop");
-			expect(transports[0]?.newSessionCalls[0]?.systemPrompt).toContain("NEVER call tools");
+			expect(transports[0]?.newSessionCalls[0]?.systemPrompt).toBe("Follow AGENTS.md. Always use tools.");
+			expect(transports[0]?.params.tools).toEqual([]);
+			expect(transports[0]?.prompts[0]?.prompt).toEqual([{ type: "text", text: `${m0.content}\n${m1.content}` }]);
 
-			// Restarted host attempts session/resume on handoffRes's conversationId;
-			// when resume fails, it restarts transport and succeeds via fresh USER_INPUT replay.
+			// ACP reports that the old session no longer exists, not that the process is broken.
 			const resumeRes = await runStep(restartedHost, {
-				systemPrompt: "sys",
+				systemPrompt: ["sys"],
 				messages: [m0, m1, handoffRes, userMsg("branch", 5)],
 			});
 			expect(resumeRes.stopReason).toBe("stop");
 			expect(transports[1]?.loadSessionCalls.length).toBe(1);
-			expect(transports.length).toBe(3);
-			expect(transports[2]?.newSessionCalls[0]?.systemPrompt).toBe("sys");
-			const fallbackPrompt = JSON.stringify(transports[2]?.prompts[0]?.prompt);
+			expect(transports.length).toBe(2);
+			expect(transports[1]?.newSessionCalls[0]?.systemPrompt).toBe("sys");
+			const fallbackPrompt = JSON.stringify(transports[1]?.prompts[0]?.prompt);
 			expect(fallbackPrompt).toContain("Work on feature");
 			expect(fallbackPrompt).toContain("branch");
 		} finally {
@@ -1067,10 +1156,10 @@ describe("AgyAcpHost integration suite (8 failure modes)", () => {
 				stopReason: "toolUse",
 				timestamp: 2,
 			} as unknown as Message;
-			const tr0 = toolResultMsg("tc-9", "read", "file contents here", false, 3);
+			const tr0 = toolResultMsg("tc-9", "read", [{ type: "text", text: "file contents here" }], false, 3);
 
 			const res = await runStep(host, {
-				systemPrompt: "sys",
+				systemPrompt: ["sys"],
 				messages: [m0, a0, tr0],
 				tools: [
 					{
@@ -1100,6 +1189,65 @@ describe("AgyAcpHost integration suite (8 failure modes)", () => {
 		} finally {
 			await host.dispose();
 		}
+	});
+
+	for (const stopReason of ["refusal", "max_turn_requests"] as const) {
+		test(`${stopReason} is not a successful transcript commit, even with partial text`, async () => {
+			const { startTransport } = createMockTransportFactory({ onPrompt(transport, call) {
+				transport.emitUpdate(call.sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "partial" } });
+				call.resolve({ stopReason, usage: { inputTokens: 41, outputTokens: 7 } });
+			} });
+			const host = new AgyAcpHost({ startTransport, disableAccountWatch: true });
+			try {
+				const res = await runStep(host, { messages: [userMsg("new")] });
+				expect(res.stopReason).toBe("error");
+				expect(res.errorMessage).toContain(stopReason);
+				expect(res.providerPayload).toBeUndefined();
+				expect(res.usage.totalTokens).toBe(48);
+			} finally { await host.dispose(); }
+		});
+	}
+
+	for (const flag of ["disableReasoning", "forceReasoningOff"]) {
+		test(`${flag} wins over high; compaction and notices never become model output`, async () => {
+			const notices: string[] = [];
+			const { startTransport, transports } = createMockTransportFactory({
+				configOptions: [DEFAULT_CONFIG_OPTIONS[0]!, { id: "thought_level", currentValue: "high", options: [{ value: "off" }, { value: "high" }] }],
+				onPrompt(t, call) {
+					for (const event of [
+						{ sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "hidden" } },
+						{ sessionUpdate: "notice", title: "Advisory", severity: "error" },
+						{ sessionUpdate: "usage_update", used: 401 },
+						{ sessionUpdate: "compaction_summary_chunk", compactionId: "one", content: { type: "text", text: "internal" } },
+						{ sessionUpdate: "compaction_update", compactionId: "one", status: "completed", summary: [{ type: "text", text: "not OMP's memory" }] },
+						{ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "reply" } },
+					]) t.emitUpdate(call.sessionId, event);
+					call.resolve({ stopReason: "end_turn", usage: { outputTokens: 6, thoughtTokens: 2 } });
+				},
+			});
+			const host = new AgyAcpHost({ startTransport, disableAccountWatch: true, onNotice: text => notices.push(text) });
+			try {
+				const input = userMsg("start");
+				const res = await runStep(host, { messages: [input] }, { reasoning: HIGH, hideThinkingSummary: true, [flag]: true });
+				expect(res.content).toEqual([{ type: "text", text: "reply" }]);
+				expect(res.usage).toMatchObject({ contextTokens: 401, reasoningTokens: 2, totalTokens: 6 });
+				expect(notices).toEqual(["Advisory", "ACP context compaction: completed"]);
+				expect(transports[0]!.setConfigCalls.map(c => c.value)).toEqual(["off"]);
+				await runStep(host, { messages: [input, res, userMsg("resume")] });
+				expect(transports[0]!.setConfigCalls.map(c => c.value)).toEqual(["off", "high"]);
+				expect(transports[0]!.prompts[1]!.prompt).toEqual([{ type: "text", text: "resume" }]);
+			} finally { await host.dispose(); }
+		});
+	}
+
+	test("a live context or complete one-shot turns too large for the wire fail before prompt dispatch", async () => {
+		const { startTransport, transports } = createMockTransportFactory({});
+		const host = new AgyAcpHost({ startTransport, disableAccountWatch: true });
+		try {
+			const res = await runStep(host, { messages: [userMsg("x".repeat(200_000)), { role: "assistant", content: [{ type: "text", text: "previous" }] } as AssistantMessage, userMsg("新模板")] }, { toolChoice: "none" });
+			expect(res.errorMessage).toMatch(/context too large/i);
+			expect(transports.flatMap(t => t.prompts)).toHaveLength(0);
+		} finally { await host.dispose(); }
 	});
 
 	test("10. ephemeral and toolChoice='none' side-channel requests NEVER session/resume or mutate the main conversation", async () => {
@@ -1137,7 +1285,7 @@ describe("AgyAcpHost integration suite (8 failure modes)", () => {
 		try {
 			// Main session turn 1 establishes a conversationId in providerPayload
 			const u1 = userMsg("Implement slice 2", 1);
-			const a1 = await runStep(mainHost, { systemPrompt: "coding sys", messages: [u1] });
+			const a1 = await runStep(mainHost, { systemPrompt: ["coding sys"], messages: [u1] });
 			expect(a1.stopReason).toBe("stop");
 			expect(mainHost.conversationId).toBeDefined();
 
@@ -1146,7 +1294,7 @@ describe("AgyAcpHost integration suite (8 failure modes)", () => {
 			const handoffReq = userMsg("Write a handoff document\n<output>\n## Goal\n</output>", 2);
 			const ephRes = await runStep(
 				ephemeralHost,
-				{ systemPrompt: "coding sys", messages: [u1, a1, handoffReq] },
+				{ systemPrompt: ["coding sys"], messages: [u1, a1, handoffReq] },
 				{ toolChoice: "none" } as Parameters<AgyAcpHost["step"]>[2],
 			);
 			expect(ephRes.stopReason).toBe("stop");
@@ -1160,7 +1308,7 @@ describe("AgyAcpHost integration suite (8 failure modes)", () => {
 			const recapReq = userMsg("Recap this session", 3);
 			const recapRes = await runStep(
 				toolChoiceNoneHost,
-				{ systemPrompt: "recap sys", messages: [u1, a1, recapReq] },
+				{ systemPrompt: ["recap sys"], messages: [u1, a1, recapReq] },
 				{ toolChoice: "none" } as Parameters<AgyAcpHost["step"]>[2],
 			);
 			expect(recapRes.stopReason).toBe("stop");
@@ -1202,7 +1350,7 @@ describe("AgyAcpHost integration suite (8 failure modes)", () => {
 		];
 		const res = await runStep(
 			host,
-			{ systemPrompt: "Extract deltas", messages: [userMsg("use sqlite")], tools },
+			{ systemPrompt: ["Extract deltas"], messages: [userMsg("use sqlite")], tools },
 			{ toolChoice: "required" } as Parameters<AgyAcpHost["step"]>[2],
 		);
 		expect(res.stopReason).toBe("toolUse");
@@ -1251,7 +1399,7 @@ describe("AgyAcpHost integration suite (8 failure modes)", () => {
 		});
 		try {
 			// 11a. Leading-newline ⚠ warning from agy 1.5.25+ fails as 429 without leaking "\n" text block
-			const rlRes = await runStep(host1, { systemPrompt: "sys", messages: [userMsg("hi")] });
+			const rlRes = await runStep(host1, { systemPrompt: ["sys"], messages: [userMsg("hi")] });
 			expect(rlRes.stopReason).toBe("error");
 			expect(rlRes.errorMessage).toMatch(/rate limit|RESOURCE_EXHAUSTED|429/i);
 			expect(rlRes.content.filter(b => b.type === "text")).toEqual([]);
@@ -1265,7 +1413,7 @@ describe("AgyAcpHost integration suite (8 failure modes)", () => {
 				timestamp: 2,
 			} as unknown as Message;
 			const trOriginal = toolResultMsg("tc-sup", "read", [{ type: "text", text: "full file contents" }], false, 3);
-			const a1 = await runStep(host1, { systemPrompt: "sys-v1", messages: [u1, aCall, trOriginal] });
+			const a1 = await runStep(host1, { systemPrompt: ["sys-v1"], messages: [u1, aCall, trOriginal] });
 			expect(a1.stopReason).toBe("stop");
 			const payload = (a1 as unknown as { providerPayload?: { conversationId?: string; structureDigest?: string } })
 				.providerPayload;
@@ -1281,13 +1429,13 @@ describe("AgyAcpHost integration suite (8 failure modes)", () => {
 				3,
 			);
 			const a2 = await runStep(host2, {
-				systemPrompt: "sys-v2-updated-agents",
+				systemPrompt: ["sys-v2-updated-agents"],
 				messages: [u1, aCall, trSuperseded, a1, userMsg("after restart", 5)],
 			});
 			expect(a2.stopReason).toBe("stop");
 			const restartTransport = transports[transports.length - 1]!;
 			expect(restartTransport.loadSessionCalls.length).toBe(1);
-			expect(restartTransport.loadSessionCalls[0]?.sessionId).toBe(payload!.conversationId);
+			expect(restartTransport.loadSessionCalls[0]?.sessionId).toBe(payload!.conversationId!);
 			expect(restartTransport.loadSessionCalls[0]?.systemPrompt).toBe("sys-v2-updated-agents");
 			expect(restartTransport.newSessionCalls.length).toBe(0);
 		} finally {
@@ -1341,7 +1489,7 @@ describe("AgyAcpHost integration suite (8 failure modes)", () => {
 			const u1 = userMsg("Remember KEY=LOTUS", 1);
 			const a1 = await runStep(
 				mainHost,
-				{ systemPrompt: "main sys", messages: [u1] },
+				{ systemPrompt: ["main sys"], messages: [u1] },
 				{ sessionId: "omp-main" },
 			);
 			expect(a1.stopReason).toBe("stop");
@@ -1355,7 +1503,7 @@ describe("AgyAcpHost integration suite (8 failure modes)", () => {
 			// sends ONLY the new prompt (no replay), omits providerPayload, and closes the forked session!
 			const ephRes = await runStep(
 				ephemeralHost,
-				{ systemPrompt: "main sys", messages: [u1, a1, userMsg("Summarize progress", 2)] },
+				{ systemPrompt: ["main sys"], messages: [u1, a1, userMsg("Summarize progress", 2)] },
 				{ sessionId: "omp-main:side:123", parentSessionId: "omp-main" } as Parameters<AgyAcpHost["step"]>[2],
 			);
 			expect(ephRes.stopReason).toBe("stop");
@@ -1375,7 +1523,7 @@ describe("AgyAcpHost integration suite (8 failure modes)", () => {
 			const uFork1 = userMsg("Branch into plan B", 3);
 			const aFork1 = await runStep(
 				forkedSessionHost,
-				{ systemPrompt: "main sys", messages: [u1, a1, uFork1] },
+				{ systemPrompt: ["main sys"], messages: [u1, a1, uFork1] },
 				{ sessionId: "omp-fork-B" },
 			);
 			expect(aFork1.stopReason).toBe("stop");
@@ -1392,7 +1540,7 @@ describe("AgyAcpHost integration suite (8 failure modes)", () => {
 			// 12c. Restarted host for "omp-fork-B" resumes its OWN forked conversationId (does NOT re-fork!)
 			const aFork2 = await runStep(
 				forkedRestartedHost,
-				{ systemPrompt: "main sys", messages: [u1, a1, uFork1, aFork1, userMsg("Continue plan B", 4)] },
+				{ systemPrompt: ["main sys"], messages: [u1, a1, uFork1, aFork1, userMsg("Continue plan B", 4)] },
 				{ sessionId: "omp-fork-B" },
 			);
 			expect(aFork2.stopReason).toBe("stop");
@@ -1424,7 +1572,7 @@ describe("AgyAcpHost integration suite (8 failure modes)", () => {
 					const out = await transport.callTool("read", { path: "a.ts" }, call.sessionId);
 					transport.emitUpdate(call.sessionId, {
 						sessionUpdate: "agent_message_chunk",
-						content: { type: "text", text: `Done: ${out.content[0]?.text ?? ""}` },
+						content: { type: "text", text: `Done: ${out.content[0]?.type === "text" ? out.content[0].text : ""}` },
 					});
 					call.resolve({ stopReason: "end_turn" });
 					return;
@@ -1468,7 +1616,7 @@ describe("AgyAcpHost integration suite (8 failure modes)", () => {
 			const u1 = userMsg("Read a.ts", 1);
 			const a1Tool = await runStep(
 				mainHost,
-				{ systemPrompt: "sys", messages: [u1], tools: readTools },
+				{ systemPrompt: ["sys"], messages: [u1], tools: readTools },
 				{ sessionId: "omp-main" },
 			);
 			expect(a1Tool.stopReason).toBe("toolUse");
@@ -1478,7 +1626,7 @@ describe("AgyAcpHost integration suite (8 failure modes)", () => {
 			// Side turn arrives while mainHost is parked mid-tool -> must fall back to fresh replay, NOT fork!
 			const sideRes = await runStep(
 				sideWhileParked,
-				{ systemPrompt: "sys", messages: [u1, a1Tool, userMsg("btw?", 2)], tools: readTools },
+				{ systemPrompt: ["sys"], messages: [u1, a1Tool, userMsg("btw?", 2)], tools: readTools },
 				{ sessionId: "omp-main:side:1", parentSessionId: "omp-main" } as Parameters<AgyAcpHost["step"]>[2],
 			);
 			expect(sideRes.stopReason).toBe("stop");
@@ -1489,7 +1637,7 @@ describe("AgyAcpHost integration suite (8 failure modes)", () => {
 			const tr1 = toolResultMsg((tc as { id: string }).id, "read", [{ type: "text", text: "file-body" }], false, 3);
 			const a1Done = await runStep(
 				mainHost,
-				{ systemPrompt: "sys", messages: [u1, a1Tool, tr1], tools: readTools },
+				{ systemPrompt: ["sys"], messages: [u1, a1Tool, tr1], tools: readTools },
 				{ sessionId: "omp-main" },
 			);
 			expect(a1Done.stopReason).toBe("stop");
@@ -1497,7 +1645,7 @@ describe("AgyAcpHost integration suite (8 failure modes)", () => {
 			const u2 = userMsg("Second turn", 4);
 			const a2Done = await runStep(
 				mainHost,
-				{ systemPrompt: "sys", messages: [u1, a1Tool, tr1, a1Done, u2], tools: readTools },
+				{ systemPrompt: ["sys"], messages: [u1, a1Tool, tr1, a1Done, u2], tools: readTools },
 				{ sessionId: "omp-main" },
 			);
 			expect(a2Done.stopReason).toBe("stop");
@@ -1506,7 +1654,7 @@ describe("AgyAcpHost integration suite (8 failure modes)", () => {
 			// tracker sees digest mismatch -> MUST NOT fork (would leak Turn 2), uses fresh replay instead!
 			const staleRes = await runStep(
 				staleForkHost,
-				{ systemPrompt: "sys", messages: [u1, a1Tool, tr1, a1Done, userMsg("Rewind fork", 5)], tools: readTools },
+				{ systemPrompt: ["sys"], messages: [u1, a1Tool, tr1, a1Done, userMsg("Rewind fork", 5)], tools: readTools },
 				{ sessionId: "omp-fork-old" },
 			);
 			expect(staleRes.stopReason).toBe("stop");
@@ -1523,7 +1671,7 @@ describe("AgyAcpHost integration suite (8 failure modes)", () => {
 		// 13c. When session/fork fails with -32601 (older agy) or returns the same sessionId,
 		// host falls back cleanly to newSession + fresh replay on the SAME healthy transport!
 		for (const harnessOpts of [
-			{ failForkSession: true },
+			{ forkError: Object.assign(new Error("Method not found"), { code: -32601 }) },
 			{ forkReturnsSameId: true },
 			{ omitForkSession: true },
 		]) {
@@ -1553,10 +1701,10 @@ describe("AgyAcpHost integration suite (8 failure modes)", () => {
 			});
 			try {
 				const u1 = userMsg("Parent turn", 1);
-				const a1 = await runStep(parentHost, { systemPrompt: "sys", messages: [u1] }, { sessionId: "p1" });
+				const a1 = await runStep(parentHost, { systemPrompt: ["sys"], messages: [u1] }, { sessionId: "p1" });
 				const res = await runStep(
 					childHost,
-					{ systemPrompt: "sys", messages: [u1, a1, userMsg("Side question", 2)] },
+					{ systemPrompt: ["sys"], messages: [u1, a1, userMsg("Side question", 2)] },
 					{ sessionId: "p1:side:99", parentSessionId: "p1" } as Parameters<AgyAcpHost["step"]>[2],
 				);
 				expect(res.stopReason).toBe("stop");
@@ -1636,7 +1784,7 @@ describe("AgyAcpHost integration suite (8 failure modes)", () => {
 
 		try {
 			const u1 = userMsg("run workflow", 1);
-			const a1 = await runStep(host, { systemPrompt: "sys", messages: [u1], tools: sendTools });
+			const a1 = await runStep(host, { systemPrompt: ["sys"], messages: [u1], tools: sendTools });
 			expect(a1.stopReason).toBe("toolUse");
 			const tc1 = a1.content.find(b => b.type === "toolCall");
 			const tc1Id = tc1 && tc1.type === "toolCall" ? tc1.id : undefined;
@@ -1645,7 +1793,7 @@ describe("AgyAcpHost integration suite (8 failure modes)", () => {
 			expect(cid1).toBeDefined();
 
 			const tr1 = toolResultMsg(tc1Id!, "vibe_send", [{ type: "text", text: "first output\na\nb\nc" }], false, 3);
-			const a2 = await runStep(host, { systemPrompt: "sys", messages: [u1, a1, tr1], tools: sendTools });
+			const a2 = await runStep(host, { systemPrompt: ["sys"], messages: [u1, a1, tr1], tools: sendTools });
 			expect(a2.stopReason).toBe("toolUse");
 			const tc2 = a2.content.find(b => b.type === "toolCall");
 			const tc2Id = tc2 && tc2.type === "toolCall" ? tc2.id : undefined;
@@ -1675,7 +1823,7 @@ describe("AgyAcpHost integration suite (8 failure modes)", () => {
 			const tr2 = toolResultMsg(tc2Id!, "vibe_send", [{ type: "text", text: "second ok" }], false, 5);
 
 			const a3 = await runStep(host, {
-				systemPrompt: "sys",
+				systemPrompt: ["sys"],
 				messages: [u1, a1Shaken, tr1Compacted, a2, tr2],
 				tools: sendTools,
 			});
@@ -1693,7 +1841,7 @@ describe("AgyAcpHost integration suite (8 failure modes)", () => {
 				],
 			} as unknown as Message;
 			const a4 = await runStep(host, {
-				systemPrompt: "sys",
+				systemPrompt: ["sys"],
 				messages: [u1, a1Shaken, tr1Compacted, a2, tr2, a3Compacted, userMsg("next turn", 7)],
 				tools: sendTools,
 			});

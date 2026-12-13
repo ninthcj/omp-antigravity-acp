@@ -13,11 +13,20 @@ for await (const line of createInterface({ input: process.stdin })) {
 	const { id, method, params } = JSON.parse(line);
 	if (id === undefined) continue;
 	let result = {};
-	if (method === "initialize") result = { protocolVersion: 1, agentCapabilities: {} };
+	if (method === "initialize") result = {
+		protocolVersion: 1,
+		agentInfo: { name: "Antigravity ACP Server" },
+		agentCapabilities: {
+			loadSession: true,
+			sessionCapabilities: { resume: {}, fork: {}, close: {}, additionalDirectories: {} },
+			promptCapabilities: { image: true },
+			_meta: { antigravity: { systemPrompt: { append: true } } },
+		},
+	};
 	if (method === "session/new") {
 		const sessionId = crypto.randomUUID();
 		sessions.set(sessionId, params.mcpServers[0]);
-		result = { sessionId, configOptions: [] };
+		result = { sessionId, configOptions: [{ id: "model", currentValue: "chat-high", options: [{ value: "chat-high" }] }] };
 	}
 	if (method === "initialize" && existsSync(`${process.env.HOME}/recorded`)) {
 		const history = readFileSync(`${process.env.HOME}/acp-events`, "utf8").trim().split("\n").map(line => JSON.parse(line));
@@ -41,6 +50,34 @@ for await (const line of createInterface({ input: process.stdin })) {
 	if (method === "session/prompt") {
 		const { sessionId, prompt } = params;
 		const update = (update: object) => send({ method: "session/update", params: { sessionId, update } });
+		if (process.env.OMP_TEST_WORKFLOW) {
+			const server = sessions.get(sessionId);
+			const rpc = async (method: string, params = {}) => {
+				if (!server) return;
+				const response = await fetch(server.url, {
+					method: "POST", headers: { "content-type": "application/json", ...Object.fromEntries(server.headers.map(h => [h.name, h.value])) },
+					body: JSON.stringify({ jsonrpc: "2.0", id: method, method, params }),
+				});
+				return (await response.json()).result;
+			};
+			const tools = (await rpc("tools/list"))?.tools.map((t: { name: string }) => t.name) ?? [];
+			const text = prompt.map((block: { text: string }) => block.text).join("\n");
+			const isHandoff = text.includes("HANDOFF_SENTINEL");
+			appendFileSync(`${process.env.HOME}/workflow`, JSON.stringify({ sessionId, tools, isHandoff,
+				hasTask: text.includes("TASK_SENTINEL"), hasSummary: text.includes("SUMMARY_SENTINEL"),
+			}) + "\n");
+			if (tools.includes("record_deltas")) {
+				const name = "record_deltas";
+				update({ sessionUpdate: "tool_call", toolCallId: "memory", name, title: "Extract decisions" });
+				const deltas = text.includes("TASK_SENTINEL") ? [{ kind: "constraint", source: "explicit_user",
+					statement: "Preserve the public API", evidence: "TASK_SENTINEL", friction: { corrective: true, regression: true, subtle: false } }] : [];
+				await rpc("tools/call", { name, arguments: { deltas }, _meta: { "antigravity.google/conversation_id": sessionId } });
+			} else {
+				update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: isHandoff ? "## Goal\nSUMMARY_SENTINEL\n\n## Next Steps\nKeep the public API." : "OFFLINE_ACP_OK" } });
+			}
+			send({ id, result: { stopReason: "end_turn" } });
+			continue;
+		}
 		if (JSON.stringify(prompt).includes("test-safe-step") && !(await Bun.file(`${process.env.HOME}/recorded`).exists())) {
 			const server = sessions.get(sessionId)!;
 			update({ sessionUpdate: "tool_call", title: "mcp_omp_local_probe" });
@@ -48,6 +85,16 @@ for await (const line of createInterface({ input: process.stdin })) {
 				method: "POST", headers: { "content-type": "application/json", accept: "text/event-stream", ...Object.fromEntries(server.headers.map(h => [h.name, h.value])) },
 				body: JSON.stringify({ jsonrpc: "2.0", id: "work", method: "tools/call", params: { name: "local_probe", arguments: { i: "Completing current step" }, _meta: { "antigravity.google/conversation_id": sessionId } } }),
 			}).then(response => response.text());
+		}
+		if (JSON.stringify(prompt).includes("test-orphan-tool")) {
+			const server = sessions.get(sessionId)!;
+			update({ sessionUpdate: "tool_call", toolCallId: "orphan", name: "read", title: "Read source" });
+			const response = await fetch(server.url, {
+				method: "POST", headers: { "content-type": "application/json", ...Object.fromEntries(server.headers.map(h => [h.name, h.value])) },
+				body: JSON.stringify({ jsonrpc: "2.0", id: "orphan", method: "tools/call", params: { name: "read", arguments: {}, _meta: { "antigravity.google/conversation_id": sessionId } } }),
+			});
+			const { result } = await response.json();
+			await Bun.write(`${process.env.HOME}/orphan-ended`, String(result.isError));
 		}
 		if (JSON.stringify(prompt).includes("test-concurrent-mcp")) {
 			const server = sessions.get(sessionId)!;

@@ -1,11 +1,15 @@
 import type { AgyAccountMonitor } from "./account-switch.ts";
-import type { SearchParams, SearchResponse, SearchSource } from "@oh-my-pi/pi-coding-agent";
+import type { ExtensionAPI, SearchResponse } from "@oh-my-pi/pi-coding-agent";
 import {
 	type IsolatedAgentSpec,
 	IsolatedAgyAgentPool,
 	type IsolatedTurnRunner,
 } from "./isolated-agent.ts";
 import { API_ERROR_RE, type AccountAvailability, toAgyProviderError } from "./utils.ts";
+
+type Provider = Parameters<ExtensionAPI["registerProvider"]>[1];
+export type SearchParams = Parameters<NonNullable<Provider["webSearch"]>>[0];
+type SearchSource = SearchResponse["sources"][number];
 
 export const SEARCH_AGENT_NAME = "omp-antigravity-acp-search";
 

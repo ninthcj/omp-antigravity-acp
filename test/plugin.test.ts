@@ -117,7 +117,7 @@ describe("parseAgyModelsOutput", () => {
 			neonThinking && typeof neonThinking === "object" && "efforts" in neonThinking
 				? neonThinking.efforts
 				: undefined;
-		expect(neonEfforts).toEqual([
+		expect(neonEfforts?.map(String)).toEqual([
 			"low",
 			"medium",
 			"high",
@@ -617,17 +617,11 @@ describe("reconcileConversation read-supersede & cross-restart structural digest
 			2,
 		);
 		const tr0 = toolResultMsg("tc-1", "read", [{ type: "text", text: "huge file body" }], false, 3);
-		const baseA1 = assistantMsg(
-			[
-				{ type: "thinking", thinking: "more thought" },
-				{ type: "text", text: "Analysis complete." },
-			],
-			undefined,
-			4,
-		);
+		const body = [{ type: "thinking", thinking: "more thought" }, { type: "text", text: "Analysis complete." }];
+		const baseA1 = assistantMsg(body, undefined, 4);
 		const originalPrefix = [m0, a0, tr0, baseA1];
 		const a1 = assistantMsg(
-			baseA1.content as Array<Record<string, unknown>>,
+			body,
 			{
 				type: PROVIDER_PAYLOAD_TYPE,
 				conversationId: "22222222-2222-4222-8222-222222222222",
@@ -732,30 +726,12 @@ describe("applyAcpUsageToOutput & resolveEffectiveSystemPrompt", () => {
 		expect(usage.cost.total).toBe(0.044);
 	});
 
-	test("replaces coding-agent system prompt on toolChoice='none' handoff requests while preserving dedicated summary prompts", () => {
-		const agentPrompt = "Follow AGENTS.md strictly. Always call read before editing.";
-		const handoffMsgs = [
-			userMsg("Inspect Lattice docs", 1),
-			assistantMsg([{ type: "text", text: "Inspected." }], undefined, 2),
-			userMsg(
-				"<critical>\nWrite a handoff document for another instance of yourself.\n</critical>\n<output>\n## Goal\n</output>",
-				3,
-			),
-		];
-
-		const resolvedHandoff = resolveEffectiveSystemPrompt(agentPrompt, "none", handoffMsgs);
-		expect(resolvedHandoff).not.toBe(agentPrompt);
-		expect(resolvedHandoff).toContain("NEVER call tools");
-		expect(resolvedHandoff).toContain("## Goal");
-
-		expect(resolveEffectiveSystemPrompt(agentPrompt, undefined, handoffMsgs)).toBe(agentPrompt);
-
-		const summaryPrompt = "Summarize conversations. NEVER continue the conversation.";
-		expect(resolveEffectiveSystemPrompt(summaryPrompt, "none", handoffMsgs)).toBe(summaryPrompt);
-
-		const stockOmpPrompt = "You are omp's trusted coding assistant.\n\n# Engineering\n- Correctness.";
-		const normalizedStock = resolveEffectiveSystemPrompt(stockOmpPrompt, undefined, [userMsg("hi", 1)]);
-		expect(normalizedStock).toBe("You are a trusted coding assistant.\n\n# Engineering\n- Correctness.");
+	test("system instructions survive independent of OMP identity, language or task wording", () => {
+		for (const prompt of ["You are omp's trusted coding assistant.\n\n# Engineering\n- Correctness.",
+			"Summarize conversations. NEVER continue the conversation.", "按新模板提供下一轮的决策。", ""]) {
+			expect(resolveEffectiveSystemPrompt(prompt, "none")).toBe(prompt);
+			expect(resolveEffectiveSystemPrompt(prompt, undefined)).toBe(prompt);
+		}
 	});
 });
 
@@ -876,6 +852,9 @@ describe("AcpClient JSON-RPC protocol & EOF rejection", () => {
 							replyWaiter = undefined;
 							done();
 						}
+						if (req.method === "initialize") {
+							pushStdout({ jsonrpc: "2.0", id: req.id, result: { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { close: {} } } } });
+						}
 						if (req.method === "session/close") {
 							pushStdout({
 								jsonrpc: "2.0",
@@ -915,8 +894,11 @@ describe("AcpClient JSON-RPC protocol & EOF rejection", () => {
 			},
 		);
 
-		// session/close with -32601 must resolve cleanly (unsupported on older agy builds)
+		await client.initialize();
+		// A stale capability declaration must not cause further probes.
 		await expect(client.closeSession({ sessionId: "s-1" })).resolves.toBeUndefined();
+		await client.closeSession({ sessionId: "s-2" });
+		expect(sent.filter(r => r.method === "session/close")).toHaveLength(1);
 
 		// Incoming notification routes to onSessionUpdate
 		pushStdout({
@@ -1009,6 +991,8 @@ describe("OMP feature compatibility fixes", () => {
 		expect(resolveAgyModelValue(carbonModel, "max", suffixed)).toBe("gemini-4-carbon-high");
 		expect(resolveAgyModelValue(carbonModel, "xhigh", suffixed)).toBe("gemini-4-carbon-high");
 		expect(resolveAgyModelValue(carbonModel, "minimal", suffixed)).toBe("gemini-4-carbon-low");
+		expect(() => resolveAgyModelValue(carbonModel, "high", ["gemini-4-carbon-preview"])).toThrow("did not advertise");
+		expect(() => resolveAgyModelValue(carbonModel, "low", [])).toThrow("did not advertise");
 		expect(resolveAgyModelValue(carbonModel, "high", ["gemini-4-carbon", "gemini-4-carbon-high"])).toBe(
 			"gemini-4-carbon",
 		);
@@ -1035,14 +1019,15 @@ describe("OMP feature compatibility fixes", () => {
 		expect(extractForcedToolName({ type: "function", name: "submit_judgment" })).toBe("submit_judgment");
 		expect(extractForcedToolName({ type: "function", function: { name: "yield" } })).toBe("yield");
 
+		expect(() => normalizeTools(context, { type: "tool", name: "unavailable" })).toThrow("unavailable");
 		const narrowed = normalizeTools(context, { type: "tool", name: "respond" });
 		expect(narrowed.map(t => t.name)).toEqual(["respond"]);
 		expect("$schema" in narrowed[0]!.inputSchema).toBe(false);
 
-		const sys = resolveEffectiveSystemPrompt("Base prompt", { type: "tool", name: "respond" }, context.messages, narrowed);
+		const sys = resolveEffectiveSystemPrompt("Base prompt", { type: "tool", name: "respond" }, narrowed);
 		expect(sys).toContain("MUST respond by calling the `respond` tool");
 
-		const reqSys = resolveEffectiveSystemPrompt("Base prompt", "required", context.messages, narrowed);
+		const reqSys = resolveEffectiveSystemPrompt("Base prompt", "required", narrowed);
 		expect(reqSys).toContain("MUST call at least one available tool");
 	});
 
@@ -1078,7 +1063,9 @@ describe("OMP feature compatibility fixes", () => {
 		expect(isEphemeralRequest(withTool, { sessionId: "sub-1" })).toBe(false);
 
 		// Main agent session with providerSessionState stays stateful even with forced toolChoice
-		const stateMap = new Map<string, unknown>();
+		const stateMap = new Map<string, never>();
+		expect(isEphemeralRequest(withTool, { sessionId: "main:side:once", providerSessionState: stateMap })).toBe(true);
+		expect(isEphemeralRequest(withTool, { sessionId: "main:side:conversation:thread", providerSessionState: stateMap })).toBe(false);
 		expect(
 			isEphemeralRequest(withTool, {
 				sessionId: "sess-1",

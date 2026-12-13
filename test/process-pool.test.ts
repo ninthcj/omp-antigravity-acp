@@ -6,6 +6,7 @@ import type {
 	Context,
 	Message,
 	Model,
+	SimpleStreamOptions,
 } from "@oh-my-pi/pi-ai";
 import { AgyAccountMonitor, type AgyAccountFingerprint } from "../src/account-switch.ts";
 import type { AcpPromptResponse, AcpSessionInfo, AcpSessionUpdate } from "../src/acp-client.ts";
@@ -295,7 +296,7 @@ describe("AgyProcessPool multiplexing and isolation", () => {
 			const sMain1 = new FakeStream();
 			const rMain1 = mainHost.step(
 				TEST_MODEL,
-				{ systemPrompt: "S", messages: [u1], tools },
+				{ systemPrompt: ["S"], messages: [u1], tools },
 				{ cwd: "/tmp", sessionId: "omp-main" } as never,
 				sMain1 as unknown as AssistantMessageEventStream,
 			);
@@ -314,7 +315,7 @@ describe("AgyProcessPool multiplexing and isolation", () => {
 			const sSide = new FakeStream();
 			const rSide = sideHost.step(
 				TEST_MODEL,
-				{ systemPrompt: "S", messages: [u1, sMain1.finalMessage!, userMessage("What is secret?")], tools },
+				{ systemPrompt: ["S"], messages: [u1, sMain1.finalMessage!, userMessage("What is secret?")], tools },
 				{ cwd: "/tmp", sessionId: "omp-main:side:42", parentSessionId: "omp-main" } as never,
 				sSide as unknown as AssistantMessageEventStream,
 			);
@@ -348,7 +349,7 @@ describe("AgyProcessPool multiplexing and isolation", () => {
 			const sMain2 = new FakeStream();
 			const rMain2 = mainHost.step(
 				TEST_MODEL,
-				{ systemPrompt: "S", messages: [u1, sMain1.finalMessage!, userMessage("Turn 2")], tools },
+				{ systemPrompt: ["S"], messages: [u1, sMain1.finalMessage!, userMessage("Turn 2")], tools },
 				{ cwd: "/tmp", sessionId: "omp-main" } as never,
 				sMain2 as unknown as AssistantMessageEventStream,
 			);
@@ -394,8 +395,8 @@ describe("AgyProcessPool multiplexing and isolation", () => {
 				parameters: { type: "object", properties: { tag: { type: "string" } } } as never,
 			},
 		];
-		const ctxA: Context = { systemPrompt: "Agent A", messages: [userMessage("call A")], tools: sharedTools };
-		const ctxB: Context = { systemPrompt: "Agent B", messages: [userMessage("call B")], tools: sharedTools };
+		const ctxA: Context = { systemPrompt: ["Agent A"], messages: [userMessage("call A")], tools: sharedTools };
+		const ctxB: Context = { systemPrompt: ["Agent B"], messages: [userMessage("call B")], tools: sharedTools };
 
 		const streamA = new FakeStream();
 		const streamB = new FakeStream();
@@ -444,12 +445,12 @@ describe("AgyProcessPool multiplexing and isolation", () => {
 		const writeHost = new AgyAcpHost({ startTransport: starter, disableAccountWatch: true });
 
 		const readCtx: Context = {
-			systemPrompt: "Scout",
+			systemPrompt: ["Scout"],
 			messages: [userMessage("hi")],
 			tools: [{ name: "read", description: "Read", parameters: { type: "object", properties: {} } as never }],
 		};
 		const writeCtx: Context = {
-			systemPrompt: "Main",
+			systemPrompt: ["Main"],
 			messages: [userMessage("hi")],
 			tools: [
 				{ name: "read", description: "Read", parameters: { type: "object", properties: {} } as never },
@@ -499,7 +500,7 @@ describe("AgyProcessPool multiplexing and isolation", () => {
 		});
 		const msg1 = userMessage("first subagent task");
 		const s1 = new FakeStream();
-		const run1 = subHost1.step(TEST_MODEL, { systemPrompt: "Sub", messages: [msg1] }, { cwd: "/tmp" } as never, s1 as unknown as AssistantMessageEventStream);
+		const run1 = subHost1.step(TEST_MODEL, { systemPrompt: ["Sub"], messages: [msg1] }, { cwd: "/tmp" } as never, s1 as unknown as AssistantMessageEventStream);
 		while (records.length === 0 || records[0]!.prompts.length === 0) await Bun.sleep(5);
 		const sid1 = records[0]!.prompts[0]!.sessionId;
 		records[0]!.emitUpdate({
@@ -523,7 +524,7 @@ describe("AgyProcessPool multiplexing and isolation", () => {
 		const s2 = new FakeStream();
 		const run2 = subHost2.step(
 			TEST_MODEL,
-			{ systemPrompt: "Sub", messages: [msg1, s1.finalMessage!, userMessage("follow up")] },
+			{ systemPrompt: ["Sub"], messages: [msg1, s1.finalMessage!, userMessage("follow up")] },
 			{ cwd: "/tmp" } as never,
 			s2 as unknown as AssistantMessageEventStream,
 		);
@@ -546,9 +547,9 @@ describe("AgyProcessPool multiplexing and isolation", () => {
 	});
 });
 
-describe("429 / auth recovery, poisoned session invalidation, and graceful shared retirement", () => {
-	test("host hitting 429 retires shared process without killing active sibling, poisons failed conversationId, and retries on fresh process", async () => {
-		let currentFp: AgyAccountFingerprint = { id: "acct-1", email: "one@example.com" };
+describe("request-local refusals and shared process retirement", () => {
+	test("a 429 leaves both the committed session prefix and streaming sibling on their original process", async () => {
+		const currentFp: AgyAccountFingerprint = { id: "acct-1", email: "one@example.com" };
 		let probeCalls = 0;
 		const monitor = new AgyAccountMonitor({
 			disableFsWatch: true,
@@ -559,7 +560,6 @@ describe("429 / auth recovery, poisoned session invalidation, and graceful share
 			},
 		});
 		await monitor.probe();
-		const baselineProbes = probeCalls;
 
 		const { records, spawnProcess } = createMockProcessFactory();
 		const pool = new AgyProcessPool({
@@ -574,7 +574,7 @@ describe("429 / auth recovery, poisoned session invalidation, and graceful share
 		// Turn 1 on hostA succeeds so hostA has a resumable providerPayload conversationId
 		const u1 = userMessage("hello A");
 		const sA1 = new FakeStream();
-		const rA1 = hostA.step(TEST_MODEL, { systemPrompt: "S", messages: [u1] }, { cwd: "/tmp" } as never, sA1 as unknown as AssistantMessageEventStream);
+		const rA1 = hostA.step(TEST_MODEL, { systemPrompt: ["S"], messages: [u1] }, { cwd: "/tmp" } as never, sA1 as unknown as AssistantMessageEventStream);
 		while (records.length === 0 || records[0]!.prompts.length < 1) await Bun.sleep(5);
 		const sidA = records[0]!.prompts[0]!.sessionId;
 		records[0]!.emitUpdate({
@@ -590,13 +590,13 @@ describe("429 / auth recovery, poisoned session invalidation, and graceful share
 		const sB1 = new FakeStream();
 		const rA2 = hostA.step(
 			TEST_MODEL,
-			{ systemPrompt: "S", messages: [u1, sA1.finalMessage!, uA2] },
+			{ systemPrompt: ["S"], messages: [u1, sA1.finalMessage!, uA2] },
 			{ cwd: "/tmp" } as never,
 			sA2 as unknown as AssistantMessageEventStream,
 		);
 		const rB1 = hostB.step(
 			TEST_MODEL,
-			{ systemPrompt: "S", messages: [userMessage("hello B")] },
+			{ systemPrompt: ["S"], messages: [userMessage("hello B")] },
 			{ cwd: "/tmp" } as never,
 			sB1 as unknown as AssistantMessageEventStream,
 		);
@@ -606,6 +606,7 @@ describe("429 / auth recovery, poisoned session invalidation, and graceful share
 		const promptB1 = records[0]!.prompts[2]!;
 
 		// hostA hits live 429 API error while hostB is still streaming!
+		const baselineProbes = probeCalls;
 		records[0]!.emitUpdate({
 			sessionId: promptA2.sessionId,
 			update: {
@@ -618,27 +619,28 @@ describe("429 / auth recovery, poisoned session invalidation, and graceful share
 
 		expect(sA2.finalMessage?.stopReason).toBe("error");
 		expect(sA2.finalMessage?.errorMessage).toContain("429");
-		// Immediate account probe was triggered (did not wait for 5s keyring timer)
-		expect(probeCalls).toBeGreaterThan(baselineProbes);
-		// Process #1 was retired from pool, NOT killed yet because hostB is still active!
+		expect(probeCalls).toBe(baselineProbes);
 		expect(records[0]!.closed).toBe(false);
-		expect(pool.activeProcessCount).toBe(0);
-		expect(pool.retiringProcessCount).toBe(1);
+		expect(records[0]!.prompts).toHaveLength(3);
+		expect(pool.activeProcessCount).toBe(1);
+		expect(pool.retiringProcessCount).toBe(0);
 
-		// hostA retries IMMEDIATELY -> spawns Process #2 and uses fresh replay (does NOT resume poisoned sidA!)
+		// Only OMP may decide when to retry. The bridge sends just the outstanding input.
 		const sA3 = new FakeStream();
 		const rA3 = hostA.step(
 			TEST_MODEL,
-			{ systemPrompt: "S", messages: [u1, sA1.finalMessage!, uA2] },
+			{ systemPrompt: ["S"], messages: [u1, sA1.finalMessage!, uA2] },
 			{ cwd: "/tmp" } as never,
 			sA3 as unknown as AssistantMessageEventStream,
 		);
-		while (records.length < 2 || records[1]!.prompts.length < 1) await Bun.sleep(5);
-		expect(records).toHaveLength(2);
-		expect(records[1]!.resumeSessions).toHaveLength(0);
-		expect(records[1]!.newSessions).toHaveLength(1);
+		while (records[0]!.prompts.length < 4 && records.length === 1) await Bun.sleep(5);
+		expect(records).toHaveLength(1);
+		expect(records[0]!.resumeSessions).toHaveLength(0);
+		expect(records[0]!.newSessions).toHaveLength(2);
+		const promptA3 = records[0]!.prompts[3]!;
+		expect(promptA3.sessionId).toBe(sidA);
+		expect(promptA3.prompt).toEqual([{ type: "text", text: "next A" }]);
 
-		// Complete hostB on Process #1 -> Process #1 self-terminates immediately upon hostB's turn end!
 		records[0]!.emitUpdate({
 			sessionId: promptB1.sessionId,
 			update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "B finished cleanly" } },
@@ -646,22 +648,97 @@ describe("429 / auth recovery, poisoned session invalidation, and graceful share
 		promptB1.resolve({ stopReason: "end_turn" });
 		await rB1;
 		expect(sB1.finalMessage?.stopReason).toBe("stop");
-		expect(records[0]!.closed).toBe(true);
+		expect(records[0]!.closed).toBe(false);
 		expect(pool.retiringProcessCount).toBe(0);
 
-		// Complete hostA's retry on Process #2
-		const pA3 = records[1]!.prompts[0]!;
-		records[1]!.emitUpdate({
-			sessionId: pA3.sessionId,
+		records[0]!.emitUpdate({
+			sessionId: promptA3.sessionId,
 			update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "recovered A" } },
 		});
-		pA3.resolve({ stopReason: "end_turn" });
+		promptA3.resolve({ stopReason: "end_turn" });
 		await rA3;
 		expect(sA3.finalMessage?.stopReason).toBe("stop");
 
 		await Promise.all([hostA.dispose(), hostB.dispose()]);
 		pool.dispose();
 		monitor.dispose();
+	});
+
+	test("refused reattachments do not drop the existing session's update and MCP routes", async () => {
+		const { records, spawnProcess } = createMockProcessFactory();
+		const pool = new AgyProcessPool({
+			disableAccountWatch: true,
+			async spawnProcess(params) {
+				const backing = await spawnProcess(params);
+				const refused = async () => { throw new Error("429: retry later"); };
+				backing.client.resumeSession = refused;
+				backing.client.loadSession = refused;
+				return backing;
+			},
+		});
+		try {
+			const calls: string[] = [];
+			const transport = await pool.acquire({
+				geminiDir: "/tmp/fake", binary: "agy", cwd: "/project", tools: [], signal: new AbortController().signal,
+				onUpdate: event => calls.push(event.sessionId), onDisconnect: () => {},
+				onCall: async name => { calls.push(name); return { content: [] }; },
+			});
+			const { sessionId } = await transport.client.newSession({ cwd: "/project" });
+			for (const method of ["resumeSession", "loadSession"] as const) {
+				await expect(transport.client[method]!({ cwd: "/project", sessionId, systemPrompt: "changed" })).rejects.toThrow("429");
+				records[0]!.emitUpdate({ sessionId, update: { sessionUpdate: "agent_message_chunk" } });
+				await records[0]!.invokeTool("read", {}, sessionId);
+			}
+			expect(calls).toEqual([sessionId, "read", sessionId, "read"]);
+			transport.close();
+		} finally {
+			pool.dispose();
+		}
+	});
+
+	test("an unrelated 429 never detaches a tool waiting for OMP or replays its result", async () => {
+		const { records, spawnProcess } = createMockProcessFactory();
+		const pool = new AgyProcessPool({ spawnProcess, disableAccountWatch: true });
+		const options = { startTransport: pool.createTransportStarter(), disableAccountWatch: true, requireToolAnnouncement: false };
+		const working = new AgyAcpHost(options);
+		const limited = new AgyAcpHost(options);
+		const tools = [{ name: "read", description: "read", parameters: { type: "object" } as never }];
+		const ask = userMessage("read a file");
+		const step = (host: AgyAcpHost, messages: Message[], out: FakeStream) => host.step(
+			TEST_MODEL, { messages, tools }, undefined, out as unknown as AssistantMessageEventStream,
+		);
+		try {
+			const output = new FakeStream();
+			const pending = step(working, [ask], output);
+			while (!records[0]?.prompts.length) await Bun.sleep(5);
+			const process = records[0]!;
+			const first = process.prompts[0]!;
+			const mcp = process.invokeTool("read", {}, first.sessionId);
+			await pending;
+			const tool = output.finalMessage!.content.find(block => block.type === "toolCall")!;
+			const err = new FakeStream();
+			const other = step(limited, [userMessage("other")], err);
+			while (process.prompts.length < 2) await Bun.sleep(5);
+			process.prompts[1]!.reject(Object.assign(new Error("rejected"), { data: { status: 429 } }));
+			await other;
+			expect(err.finalMessage?.stopReason).toBe("error");
+			expect(working.pendingToolIds).toEqual([tool.id]);
+			const done = new FakeStream();
+			const continuation = step(working, [ask, output.finalMessage!, {
+				role: "toolResult", toolName: "read", toolCallId: tool.id, timestamp: 2,
+				content: [{ type: "text", text: "result" }], isError: false,
+			}], done);
+			expect((await mcp).content).toEqual([{ type: "text", text: "result" }]);
+			process.emitUpdate({ sessionId: first.sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } } });
+			first.resolve({ stopReason: "end_turn" });
+			await continuation;
+			expect(done.finalMessage?.stopReason).toBe("stop");
+			expect(process.prompts).toHaveLength(2);
+			expect(records).toHaveLength(1);
+		} finally {
+			await Promise.all([working.dispose(), limited.dispose()]);
+			pool.dispose();
+		}
 	});
 
 	test("idle sibling host releases its lease immediately when backing process retires", async () => {
@@ -676,7 +753,7 @@ describe("429 / auth recovery, poisoned session invalidation, and graceful share
 		const s1 = new FakeStream();
 		const r1 = idleSibling.step(
 			TEST_MODEL,
-			{ systemPrompt: "S", messages: [userMessage("hi")] },
+			{ systemPrompt: ["S"], messages: [userMessage("hi")] },
 			{ cwd: "/tmp" } as never,
 			s1 as unknown as AssistantMessageEventStream,
 		);
@@ -738,7 +815,7 @@ describe("429 / auth recovery, poisoned session invalidation, and graceful share
 		const sParked = new FakeStream();
 		const pParked = parkedHost.step(
 			TEST_MODEL,
-			{ systemPrompt: "P", messages: [userMessage("run tool")], tools },
+			{ systemPrompt: ["P"], messages: [userMessage("run tool")], tools },
 			{ cwd: "/tmp" } as never,
 			sParked as unknown as AssistantMessageEventStream,
 		);
@@ -752,7 +829,7 @@ describe("429 / auth recovery, poisoned session invalidation, and graceful share
 		const sBusy = new FakeStream();
 		const pBusy = busyHost.step(
 			TEST_MODEL,
-			{ systemPrompt: "B", messages: [userMessage("stream")], tools },
+			{ systemPrompt: ["B"], messages: [userMessage("stream")], tools },
 			{ cwd: "/tmp" } as never,
 			sBusy as unknown as AssistantMessageEventStream,
 		);
@@ -780,7 +857,7 @@ describe("429 / auth recovery, poisoned session invalidation, and graceful share
 		const pParkedNext = parkedHost.step(
 			TEST_MODEL,
 			{
-				systemPrompt: "P",
+				systemPrompt: ["P"],
 				messages: [
 					userMessage("run tool"),
 					sParked.finalMessage!,
@@ -824,7 +901,10 @@ describe("IsolatedAgyAgentPool account-switch and 429/quota hardening", () => {
 			promptText: string,
 			transportIndex: number,
 		) => Promise<AcpPromptResponse>,
+		configOptions: AcpSessionInfo["configOptions"] = [],
+		setConfigOption: IsolatedLiveTransport["client"]["setConfigOption"] = async () => ({}),
 	) {
+		const closedSessions: string[] = [];
 		const transports: Array<{ index: number; killed: boolean; closed: boolean; cancelled: string[] }> = [];
 		const spawnTransport = async (): Promise<IsolatedLiveTransport> => {
 			const index = transports.length + 1;
@@ -839,9 +919,9 @@ describe("IsolatedAgyAgentPool account-switch and 429/quota hardening", () => {
 					get closed() {
 						return state.closed;
 					},
-					initialize: async () => ({}),
-					newSession: async () => ({ sessionId: `iso-t${index}-s${++sidCounter}`, configOptions: [] }),
-					setConfigOption: async () => ({}),
+					initialize: async () => ({ protocolVersion: 1, agentCapabilities: {} }),
+					newSession: async () => ({ sessionId: `iso-t${index}-s${++sidCounter}`, configOptions }),
+					setConfigOption,
 					prompt: async p => {
 						const text = String((p.prompt[0] as { text?: string })?.text ?? "");
 						return onPrompt(p.sessionId, ev => handler?.(ev), text, index);
@@ -849,7 +929,9 @@ describe("IsolatedAgyAgentPool account-switch and 429/quota hardening", () => {
 					cancel: async p => {
 						state.cancelled.push(p.sessionId);
 					},
-					closeSession: async () => {},
+					closeSession: async p => {
+						closedSessions.push(p.sessionId);
+					},
 					close: () => {
 						state.closed = true;
 						closeDeferred.resolve(new Error("closed"));
@@ -865,7 +947,7 @@ describe("IsolatedAgyAgentPool account-switch and 429/quota hardening", () => {
 				onClosePromise: closeDeferred.promise,
 			};
 		};
-		return { transports, spawnTransport };
+		return { transports, spawnTransport, closedSessions };
 	}
 
 	test("isolated inference and quota polling share the same local account observation", async () => {
@@ -951,19 +1033,19 @@ describe("IsolatedAgyAgentPool account-switch and 429/quota hardening", () => {
 		monitor.dispose();
 	});
 
-	test("intercepts live 429 API error and trailing quota warning, throws RateLimitError, destroys warm transport, and probes account monitor", async () => {
+	test("quota bursts close sessions without extra probes or respawns; account switches still retire the transport", async () => {
 		let probeCalls = 0;
+		let account = "acct-1";
 		const monitor = new AgyAccountMonitor({
 			disableFsWatch: true,
 			keyringPollMs: 0,
 			readFingerprint: async () => {
 				probeCalls++;
-				return { id: "acct-1" };
+				return { id: account };
 			},
 		});
-		await monitor.probe();
 
-		const { transports, spawnTransport } = createFakeIsolatedTransportFactory(
+		const { transports, spawnTransport, closedSessions } = createFakeIsolatedTransportFactory(
 			async (sid, emit, promptText) => {
 				if (promptText === "stream-429") {
 					emit({
@@ -998,22 +1080,140 @@ describe("IsolatedAgyAgentPool account-switch and 429/quota hardening", () => {
 			{ accountMonitor: monitor, spawnTransport, idleStopMs: 60_000 },
 		);
 
-		const probesBefore = probeCalls;
-		await expect(pool.runTurn({ promptText: "stream-429" })).rejects.toBeInstanceOf(RateLimitError);
-		expect(transports[0]!.killed).toBe(true);
-		expect(transports[0]!.cancelled.length).toBeGreaterThan(0);
-		expect(probeCalls).toBeGreaterThan(probesBefore);
+		try {
+			await monitor.probe();
+			const probesBefore = probeCalls;
+			await expect(pool.runTurn({ promptText: "stream-429" })).rejects.toBeInstanceOf(RateLimitError);
+			await expect(pool.runTurn({ promptText: "trailing-quota" })).rejects.toBeInstanceOf(RateLimitError);
+			expect(probeCalls - probesBefore).toBe(2); // One account check per acquire, none on refusal.
+			expect(transports[0]!.cancelled).toEqual(["iso-t1-s1"]);
+			expect(closedSessions).toEqual(["iso-t1-s1", "iso-t1-s2"]);
+			expect((await pool.runTurn({ promptText: "good" })).text).toBe("ok");
+			expect(transports).toHaveLength(1);
+			expect(transports[0]!.killed).toBe(false);
 
-		await expect(pool.runTurn({ promptText: "trailing-quota" })).rejects.toBeInstanceOf(RateLimitError);
-		expect(transports[1]!.killed).toBe(true);
+			account = "acct-2";
+			expect((await pool.runTurn({ promptText: "next" })).sessionId).toBe("iso-t2-s1");
+			expect(transports[0]!.killed).toBe(true);
+		} finally {
+			pool.dispose();
+			monitor.dispose();
+		}
+	});
 
-		// Next turn spawns fresh transport #3 and succeeds
-		const ok = await pool.runTurn({ promptText: "good" });
-		expect(ok.text).toBe("ok");
-		expect(transports).toHaveLength(3);
+	for (const stopReason of ["refusal", "max_turn_requests", "cancelled"] as const) {
+		test(`isolated ${stopReason} must not be reported as a completed result`, async () => {
+			const { spawnTransport } = createFakeIsolatedTransportFactory(async () => ({ stopReason }));
+			const pool = new IsolatedAgyAgentPool({ name: "isolated", description: "test", tools: [] }, { disableAccountWatch: true, spawnTransport });
+			try { await expect(pool.runTurn({ promptText: "test" })).rejects.toThrow(stopReason); }
+			finally { pool.dispose(); }
+		});
+	}
 
-		pool.dispose();
-		monitor.dispose();
+	test("cancelling an isolated tool before configuration completes prevents its model prompt", async () => {
+		const controller = new AbortController();
+		const started = Promise.withResolvers<void>();
+		const pending = Promise.withResolvers<{}>();
+		const prompts: string[] = [];
+		const { spawnTransport, transports } = createFakeIsolatedTransportFactory(
+			async sid => { prompts.push(sid); return { stopReason: "end_turn" }; },
+			[{ id: "model", options: [{ value: "other" }] }],
+			async () => { started.resolve(); return pending.promise; },
+		);
+		const pool = new IsolatedAgyAgentPool(
+			{ name: "test-cancel", description: "test", tools: [] }, { disableAccountWatch: true, spawnTransport },
+		);
+		try {
+			const run = pool.runTurn({ promptText: "cancelled", preferredModel: "other", signal: controller.signal });
+			await started.promise;
+			controller.abort();
+			await expect(run).rejects.toMatchObject({ name: "AbortError" });
+			expect(prompts).toEqual([]);
+			expect(transports[0]?.killed).toBe(true);
+		} finally {
+			pending.resolve({});
+			pool.dispose();
+		}
+	});
+
+	test("model and effort refusals stop before prompt and use the model's replacement options", async () => {
+		const calls: string[] = [];
+		const prompts: string[] = [];
+		const { spawnTransport, transports, closedSessions } = createFakeIsolatedTransportFactory(
+			async sid => {
+				prompts.push(sid);
+				return { stopReason: "end_turn" };
+			},
+			[
+				{ id: "model", currentValue: "default", options: [{ value: "default" }, { value: "carrier" }] },
+				{ id: "thought_level", currentValue: "low", options: [{ value: "low" }] },
+			],
+			async ({ sessionId, configId, value }) => {
+				calls.push(`${configId}:${value}`);
+				if (sessionId === "iso-t1-s1") throw new Error("HTTP 403: model access denied");
+				if (sessionId === "iso-t1-s4") return { configOptions: [{ id: "model", currentValue: "default" }] };
+				if (configId === "model") {
+					return {
+						configOptions: [
+							{ id: "model", currentValue: "carrier" },
+							{ id: "thought_level", currentValue: "high", options: [{ value: "minimal" }, { value: "high" }] },
+						],
+					};
+				}
+				if (sessionId === "iso-t1-s2") throw new RateLimitError("429: effort refused");
+				return {};
+			},
+		);
+		const pool = new IsolatedAgyAgentPool(
+			{ name: "test-carrier", description: "test", tools: [] },
+			{ disableAccountWatch: true, spawnTransport },
+		);
+		const req = { promptText: "test", preferredModel: "carrier", preferredEffort: "low" };
+		try {
+			await expect(pool.runTurn(req)).rejects.toThrow("model access denied");
+			await expect(pool.runTurn(req)).rejects.toThrow("effort refused");
+			expect(closedSessions).toEqual(["iso-t1-s1", "iso-t1-s2"]);
+			expect(prompts).toEqual([]);
+			expect((await pool.runTurn(req)).selectedModel).toBe("carrier");
+			await expect(pool.runTurn(req)).rejects.toThrow("default instead of carrier");
+			expect(prompts).toEqual(["iso-t1-s3"]);
+			expect(transports).toHaveLength(1);
+			expect(calls).toEqual([
+				"model:carrier",
+				"model:carrier", "thought_level:minimal",
+				"model:carrier", "thought_level:minimal",
+				"model:carrier",
+			]);
+		} finally {
+			pool.dispose();
+		}
+	});
+
+	test("keeps the default or matching current model without guessing an unadvertised model", async () => {
+		const calls: string[] = [];
+		const { spawnTransport } = createFakeIsolatedTransportFactory(
+			async (_sid, _emit, text) => {
+				calls.push(text);
+				return { stopReason: "end_turn" };
+			},
+			[{ id: "model", currentValue: "default" }],
+			async ({ value }) => {
+				calls.push(`set:${value}`);
+				return {};
+			},
+		);
+		const pool = new IsolatedAgyAgentPool(
+			{ name: "test-default", description: "test", tools: [] },
+			{ disableAccountWatch: true, spawnTransport },
+		);
+		try {
+			expect((await pool.runTurn({ promptText: "implicit" })).selectedModel).toBe("default");
+			await pool.runTurn({ promptText: "explicit", preferredModel: "default" });
+			await expect(pool.runTurn({ promptText: "wrong", preferredModel: "missing" })).rejects.toThrow();
+			expect(calls).toEqual(["implicit", "explicit"]);
+		} finally {
+			pool.dispose();
+		}
 	});
 
 	test("force-kills warm isolated transport on monitor switch even when initial baseline probe returned undefined", async () => {
@@ -1033,7 +1233,7 @@ describe("IsolatedAgyAgentPool account-switch and 429/quota hardening", () => {
 			},
 		);
 		const pool = new IsolatedAgyAgentPool(
-			{ name: "test-isolated-first-switch", description: "test", prompt: "test", tools: [] },
+			{ name: "test-isolated-first-switch", description: "test", tools: [] },
 			{
 				accountMonitor: monitor,
 				spawnTransport,
@@ -1093,7 +1293,7 @@ describe("AgyProcessPool warm-reuse verification & stale external agy diagnostic
 			const s1 = new FakeStream();
 			const r1 = hostA.step(
 				TEST_MODEL,
-				{ systemPrompt: "S", messages: [userMessage("hi")] },
+				{ systemPrompt: ["S"], messages: [userMessage("hi")] },
 				{ cwd: "/tmp", sessionId: "s-1" },
 				s1 as unknown as AssistantMessageEventStream,
 			);
@@ -1115,7 +1315,7 @@ describe("AgyProcessPool warm-reuse verification & stale external agy diagnostic
 			const s2 = new FakeStream();
 			const r2 = hostB.step(
 				TEST_MODEL,
-				{ systemPrompt: "S", messages: [userMessage("hi2")] },
+				{ systemPrompt: ["S"], messages: [userMessage("hi2")] },
 				{ cwd: "/tmp", sessionId: "s-2" },
 				s2 as unknown as AssistantMessageEventStream,
 			);
@@ -1136,7 +1336,7 @@ describe("AgyProcessPool warm-reuse verification & stale external agy diagnostic
 		}
 	});
 
-	test("appends stale external agy acp diagnostic hint on AI credits/quota errors only", async () => {
+	test("credits exhaustion does not cause credential scans, retries or shared retirement", async () => {
 		const { records, spawnProcess } = createMockProcessFactory();
 		const pool = new AgyProcessPool({
 			spawnProcess,
@@ -1170,7 +1370,7 @@ describe("AgyProcessPool warm-reuse verification & stale external agy diagnostic
 			const sQuota = new FakeStream();
 			const rQuota = host.step(
 				TEST_MODEL,
-				{ systemPrompt: "S", messages: [userMessage("hello")] },
+				{ systemPrompt: ["S"], messages: [userMessage("hello")] },
 				{ cwd: "/tmp", sessionId: "s-quota" },
 				sQuota as unknown as AssistantMessageEventStream,
 			);
@@ -1179,23 +1379,24 @@ describe("AgyProcessPool warm-reuse verification & stale external agy diagnostic
 			await rQuota;
 			expect(sQuota.finalMessage?.stopReason).toBe("error");
 			expect(sQuota.finalMessage?.errorMessage).toContain("Your AI credits balance is too low to continue.");
-			expect(sQuota.finalMessage?.errorMessage).toContain("PID 2650168");
-			expect(sQuota.finalMessage?.errorMessage).not.toContain("PID 777777");
-			expect(scanCalls).toBe(1);
+			expect(sQuota.finalMessage?.errorMessage).not.toContain("PID");
+			expect(scanCalls).toBe(0);
+			expect(records[0]!.prompts).toHaveLength(1);
 
 			// Non-quota errors must NOT scan or append the stale-process hint
 			const sOther = new FakeStream();
 			const rOther = host.step(
 				TEST_MODEL,
-				{ systemPrompt: "S", messages: [userMessage("hello2")] },
+				{ systemPrompt: ["S"], messages: [userMessage("hello2")] },
 				{ cwd: "/tmp", sessionId: "s-other" },
 				sOther as unknown as AssistantMessageEventStream,
 			);
-			while (records.length < 2 || records[1]!.prompts.length < 1) await Bun.sleep(5);
-			records[1]!.prompts[0]!.reject(new Error("Synthetic internal parser failure"));
+			while (records[0]!.prompts.length < 2 && records.length === 1) await Bun.sleep(5);
+			expect(records).toHaveLength(1);
+			records[0]!.prompts[1]!.reject(new Error("Synthetic internal parser failure"));
 			await rOther;
 			expect(sOther.finalMessage?.errorMessage).toBe("Synthetic internal parser failure");
-			expect(scanCalls).toBe(1);
+			expect(scanCalls).toBe(0);
 		} finally {
 			await host.dispose();
 			pool.dispose();
@@ -1240,11 +1441,12 @@ describe("AgyProcessPool warm-reuse verification & stale external agy diagnostic
 		const hostB = new AgyAcpHost({ startTransport: starter, disableAccountWatch: true });
 
 		try {
+			const reasoning = "high" as SimpleStreamOptions["reasoning"];
 			const s1 = new FakeStream();
 			const r1 = hostA.step(
 				TEST_MODEL,
-				{ systemPrompt: "S", messages: [userMessage("hi-a")] },
-				{ cwd: "/repo-a", sessionId: "s-cwd-a", reasoning: "high" },
+				{ systemPrompt: ["S"], messages: [userMessage("hi-a")] },
+				{ cwd: "/repo-a", sessionId: "s-cwd-a", reasoning },
 				s1 as unknown as AssistantMessageEventStream,
 			);
 			while (records.length === 0 || records[0]!.prompts.length < 1) await Bun.sleep(5);
@@ -1259,8 +1461,8 @@ describe("AgyProcessPool warm-reuse verification & stale external agy diagnostic
 			const s2 = new FakeStream();
 			const r2 = hostB.step(
 				TEST_MODEL,
-				{ systemPrompt: "S", messages: [userMessage("hi-b")] },
-				{ cwd: "/repo-a/.worktrees/wt-1", sessionId: "s-cwd-b", reasoning: "high" },
+				{ systemPrompt: ["S"], messages: [userMessage("hi-b")] },
+				{ cwd: "/repo-a/.worktrees/wt-1", sessionId: "s-cwd-b", reasoning },
 				s2 as unknown as AssistantMessageEventStream,
 			);
 			while (records[0]!.prompts.length < 2) await Bun.sleep(5);
@@ -1302,7 +1504,7 @@ describe("AgyProcessPool warm-reuse verification & stale external agy diagnostic
 			const stream = new FakeStream();
 			const run = host.step(
 				TEST_MODEL,
-				{ systemPrompt: "S", messages: [userMessage("continue")] },
+				{ systemPrompt: ["S"], messages: [userMessage("continue")] },
 				{ cwd: "/tmp", sessionId: "s-tos-ban" },
 				stream as unknown as AssistantMessageEventStream,
 			);
@@ -1365,7 +1567,7 @@ describe("AgyProcessPool warm-reuse verification & stale external agy diagnostic
 			const s1 = new FakeStream();
 			const r1 = hostMain.step(
 				TEST_MODEL,
-				{ systemPrompt: "S", messages: [userMessage("working")] },
+				{ systemPrompt: ["S"], messages: [userMessage("working")] },
 				{ cwd: "/tmp", sessionId: "s-main-live" },
 				s1 as unknown as AssistantMessageEventStream,
 			);
@@ -1392,7 +1594,7 @@ describe("AgyProcessPool warm-reuse verification & stale external agy diagnostic
 			const s2 = new FakeStream();
 			const r2 = hostAfter.step(
 				TEST_MODEL,
-				{ systemPrompt: "S", messages: [userMessage("after-shutdown")] },
+				{ systemPrompt: ["S"], messages: [userMessage("after-shutdown")] },
 				{ cwd: "/tmp", sessionId: "s-after-drain" },
 				s2 as unknown as AssistantMessageEventStream,
 			);

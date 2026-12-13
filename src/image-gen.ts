@@ -20,7 +20,7 @@ import {
 	type IsolatedTurnRunner,
 } from "./isolated-agent.ts";
 import { IMAGE_MODEL_ID } from "./models.ts";
-import { API_ERROR_RE, type AccountAvailability, isAbortError, isQuotaOrAuthError, RateLimitError, toAgyProviderError } from "./utils.ts";
+import { API_ERROR_RE, type AccountAvailability, extractErrorHttpStatus, isAbortError, toAgyProviderError } from "./utils.ts";
 
 type ProviderHttpErrorCtor = new (
 	message: string,
@@ -55,14 +55,8 @@ async function wrapAsImageProviderError(error: unknown, signal?: AbortSignal): P
 	if (Ctor && error instanceof Ctor) return error;
 	const baseErr = error instanceof Error ? error : new Error(String(error));
 	if (!Ctor) return baseErr;
-	const status =
-		baseErr instanceof RateLimitError || /\b429\b|RESOURCE_EXHAUSTED|quota/i.test(baseErr.message)
-			? 429
-			: isQuotaOrAuthError(baseErr)
-				? 401
-				: /timed out|timeout|connection reset|terminated/i.test(baseErr.message)
-					? 503
-					: 502;
+	const status = extractErrorHttpStatus(baseErr) ??
+		(/timed out|timeout|connection reset|terminated/i.test(baseErr.message) ? 503 : 502);
 	return new Ctor(baseErr.message, status, {
 		code: status === 429 ? "RESOURCE_EXHAUSTED" : undefined,
 		cause: baseErr,

@@ -12,7 +12,7 @@ test("registers only chat capabilities unless full mode is explicitly enabled", 
 		const run = Bun.spawnSync([process.execPath, "--no-install", "-e", `
 			import assert from "node:assert/strict";
 			import { mock } from "bun:test";
-			mock.module("@oh-my-pi/pi-ai", () => ({ AssistantMessageEventStream: class {
+			mock.module("@oh-my-pi/pi-ai", () => ({ createAssistantMessageEventStream: () => new class {
 				deferred = Promise.withResolvers(); push() {} end(msg) { this.deferred.resolve(msg); } result() { return this.deferred.promise; }
 			} }));
 			// OMP provides the SDK at runtime; install its test double before loading the extension.
@@ -21,8 +21,10 @@ test("registers only chat capabilities unless full mode is explicitly enabled", 
 			for (const mode of [undefined, "full", "unknown"]) {
 				if (mode === undefined) delete process.env.PI_AGY_MODE;
 				else process.env.PI_AGY_MODE = mode;
-				let provider, shutdown;
-				register({ registerCommand: (name) => assert.equal(name, "agy-recheck"), registerProvider: (_, config) => provider = config, on: (_, fn) => shutdown = fn });
+				let provider;
+				const hooks = new Map();
+				register({ registerCommand: (name) => assert.equal(name, "agy-recheck"), registerProvider: (_, config) => provider = config, on: (event, fn) => hooks.set(event, fn) });
+				const shutdown = hooks.get("session_shutdown");
 				const full = mode === "full";
 				assert.equal(typeof provider.streamSimple, "function");
 				for (const hook of ["usage", "webSearch", "generateImage"]) assert.equal(hook in provider, full);
@@ -30,6 +32,10 @@ test("registers only chat capabilities unless full mode is explicitly enabled", 
 				assert.equal(provider.rules["preserves-max-output-tokens"], false);
 				assert.deepEqual(provider.models.map(m => m.id), full ? ["agy-image"] : []);
 				assert.deepEqual((await provider.fetchDynamicModels()).map(m => m.id), ["chat"]);
+				const binary = process.env.PI_AGY_PATH;
+				process.env.PI_AGY_PATH = "/bin/false";
+				await assert.rejects(provider.fetchDynamicModels(), /agy models exited/);
+				process.env.PI_AGY_PATH = binary;
 				if (mode === undefined) {
 					const messages = [{role:"user", content:"hello"}];
 					const tools = [{name:"read", description:"Read", parameters:{type:"object",properties:{}}}];
@@ -45,9 +51,31 @@ test("registers only chat capabilities unless full mode is explicitly enabled", 
 					assert.equal(parent.providerPayload.conversationId, again.providerPayload.conversationId);
 					const events=(await Bun.file(process.env.HOME+"/acp-events").text()).trim().split("\\n").map(s=>JSON.parse(s));
 					assert.equal(new Set(events.map(e=>e.pid)).size, 1);
+					assert.equal(events.filter(e=>e.method==="initialize").length, 1);
 					assert.equal(events.filter(e=>e.method==="session/new").length, 2);
 					assert.ok(events.some(e=>e.method==="session/close" && e.sessionId===child.providerPayload.conversationId));
 					assert.ok(!events.some(e=>["session/resume","session/load"].includes(e.method)));
+					const state = new Map();
+					const named = (sessionId, messages) => provider.streamSimple(model, {messages, tools}, {sessionId, providerSessionState: state}).result();
+					const main = await named("main", messages);
+					const sideId = "main:side:conversation:alpha";
+					const side = await named(sideId, messages);
+					for (const entry of state.values()) entry.releaseSession(sideId);
+					const next = await named("main", [...messages,main,{role:"user",content:"continue"}]);
+					assert.equal(next.providerPayload.conversationId, main.providerPayload.conversationId);
+					const receipts = (await Bun.file(process.env.HOME+"/acp-events").text()).trim().split("\\n").map(s=>JSON.parse(s));
+					assert.ok(receipts.some(e=>e.method==="session/close" && e.sessionId===side.providerPayload.conversationId));
+					assert.ok(!receipts.some(e=>e.method==="session/close" && e.sessionId===main.providerPayload.conversationId));
+					const ctx = { sessionManager: { getSessionId: () => "orphan" } };
+					await hooks.get("session_start")({}, ctx);
+					const parked = await named(undefined, [{role:"user",content:"test-orphan-tool"}]);
+					assert.equal(parked.stopReason, "toolUse", parked.errorMessage);
+					assert.equal(parked.providerPayload.ownerSessionId, "orphan");
+					hooks.get("agent_end")({}, ctx);
+					const end = await named("main", [...messages,main,{role:"user",content:"continue"},next,{role:"user",content:"done"}]);
+					assert.equal(end.providerPayload.conversationId, main.providerPayload.conversationId);
+					assert.equal(await Bun.file(process.env.HOME+"/orphan-ended").text(), "true");
+					for (const entry of state.values()) entry.close();
 				}
 				shutdown({});
 			}

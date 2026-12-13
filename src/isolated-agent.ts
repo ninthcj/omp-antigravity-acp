@@ -4,14 +4,12 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import {
 	AcpClient,
-	type AcpConfigOption,
 	type AcpPromptResponse,
 	type AcpSessionInfo,
 	type AcpSessionUpdate,
-	extractConfigOptionValues,
 } from "./acp-client.ts";
 import { type AgyAccountMonitor, getSharedAccountMonitor } from "./account-switch.ts";
-import { resolveAgyBinary } from "./models.ts";
+import { AgySessionConfig, resolveAgyBinary } from "./models.ts";
 import {
 	API_ERROR_RE,
 	type AccountAvailability,
@@ -135,30 +133,6 @@ export interface IsolatedLiveTransport {
 
 export type IsolatedTransportSpawner = (cwd: string, signal?: AbortSignal) => Promise<IsolatedLiveTransport>;
 
-function selectPreferredModel(
-	preferred: string | undefined,
-	available: readonly string[] | undefined,
-): string | undefined {
-	if (!available || available.length === 0) return preferred;
-	if (preferred && available.includes(preferred)) return preferred;
-	const fallbacks = ["gemini-4-hydrogen", "gemini-4-neon", "gemini-4-carbon"];
-	for (const candidate of fallbacks) {
-		if (available.includes(candidate)) return candidate;
-	}
-	return available[0];
-}
-
-function selectPreferredEffort(
-	preferred: string | undefined,
-	available: readonly string[] | undefined,
-): string | undefined {
-	if (!available || available.length === 0) return undefined;
-	if (preferred && available.includes(preferred)) return preferred;
-	if (available.includes("low")) return "low";
-	if (available.includes("minimal")) return "minimal";
-	return undefined;
-}
-
 /**
  * Isolated `agy acp` capability runner with single-transport warm reuse and idle
  * reclamation. Every request runs in its own fresh ACP session (`session/new` ->
@@ -264,7 +238,7 @@ export class IsolatedAgyAgentPool {
 
 	async runTurn(req: IsolatedTurnRequest): Promise<IsolatedTurnResult> {
 		if (req.signal?.aborted) {
-			throw createAbortError("Antigravity isolated agent request aborted");
+			throw createAbortError(req.signal);
 		}
 		if (this.#disposed) {
 			throw new Error(`Isolated Antigravity agent pool (${this.#spec.name}) is disposed`);
@@ -278,13 +252,9 @@ export class IsolatedAgyAgentPool {
 			return await this.#executeTurnOnTransport(transport, req);
 		} catch (error) {
 			if (!req.signal?.aborted) this.#accountAvailability?.observe(accountId, error);
-			if (isQuotaOrAuthError(error)) {
-				void this.#accountMonitor?.probe().catch(() => undefined);
-			}
-			if (!ephemeral && this.#warm === transport) {
-				this.#destroyTransport(transport);
-				this.#warm = undefined;
-				this.#warmStale = false;
+			// A provider refusal ends this session, not the ACP connection.
+			if (this.#warm === transport && (req.signal?.aborted || !isQuotaOrAuthError(error))) {
+				this.#warmStale = true;
 			}
 			throw error;
 		} finally {
@@ -518,7 +488,7 @@ export class IsolatedAgyAgentPool {
 		this.#activeTransports.add(transport);
 
 		try {
-			await withTimeout(client.initialize(), this.#startupTimeoutMs, `agy acp (${this.#spec.name}) initialize`, signal);
+			await withTimeout(client.initialize(), this.#startupTimeoutMs, `agy acp (${this.#spec.name}) initialize timed out`, { signal });
 			return transport;
 		} catch (error) {
 			this.#destroyTransport(transport);
@@ -543,12 +513,12 @@ export class IsolatedAgyAgentPool {
 				...(req.additionalDirectories?.length ? { additionalDirectories: req.additionalDirectories } : {}),
 			}),
 			this.#startupTimeoutMs,
-			`agy acp (${this.#spec.name}) session/new`,
-			req.signal,
+			`agy acp (${this.#spec.name}) session/new timed out`,
+			{ signal: req.signal },
 		);
 
 		const sessionId = session.sessionId;
-		let configOptions: AcpConfigOption[] | undefined = session.configOptions;
+		const config = new AgySessionConfig(session.configOptions);
 		let text = "";
 		let thoughtText = "";
 		const toolCallById = new Map<string, IsolatedPromptToolCall>();
@@ -560,7 +530,7 @@ export class IsolatedAgyAgentPool {
 			const update = event.update;
 			const kind = typeof update.sessionUpdate === "string" ? update.sessionUpdate : "";
 			if (kind === "config_option_update" && Array.isArray(update.configOptions)) {
-				configOptions = update.configOptions as AcpConfigOption[];
+				config.update(update.configOptions);
 				return;
 			}
 			if (kind === "agent_message_chunk") {
@@ -626,36 +596,13 @@ export class IsolatedAgyAgentPool {
 		req.signal?.addEventListener("abort", abortHandler, { once: true });
 
 		try {
-			const availableModels = extractConfigOptionValues(configOptions, "model");
-			const chosenModel = selectPreferredModel(req.preferredModel, availableModels);
-			if (chosenModel) {
-				try {
-					const modelRes = await withTimeout(
-						client.setConfigOption({ sessionId, configId: "model", value: chosenModel }),
-						15_000,
-						"set model",
-						req.signal,
-					);
-					if (modelRes.configOptions) configOptions = modelRes.configOptions;
-				} catch {
-					// Keep server default model if selection fails.
-				}
-			}
-
-			const availableEfforts = extractConfigOptionValues(configOptions, "thought_level");
-			const chosenEffort = selectPreferredEffort(req.preferredEffort, availableEfforts);
-			if (chosenEffort) {
-				try {
-					await withTimeout(
-						client.setConfigOption({ sessionId, configId: "thought_level", value: chosenEffort }),
-						15_000,
-						"set thought_level",
-						req.signal,
-					);
-				} catch {
-					// Keep server default effort if selection fails.
-				}
-			}
+			const selectedModel = await config.select(
+				req.preferredModel ? { id: req.preferredModel } : undefined,
+				req.preferredEffort,
+				(configId, value) => withTimeout(
+					client.setConfigOption({ sessionId, configId, value }), this.#startupTimeoutMs, `set ${configId} timed out`, { signal: req.signal },
+				),
+			);
 
 			const promptRes = await withTimeout(
 				client.prompt({
@@ -663,8 +610,8 @@ export class IsolatedAgyAgentPool {
 					prompt: [{ type: "text", text: req.promptText }],
 				}),
 				timeoutMs,
-				`agy acp (${this.#spec.name}) session/prompt`,
-				req.signal,
+				`agy acp (${this.#spec.name}) session/prompt timed out`,
+				{ signal: req.signal },
 			);
 
 			if (streamApiError) {
@@ -674,6 +621,9 @@ export class IsolatedAgyAgentPool {
 			if (trailingWarning) {
 				throw toAgyProviderError(trailingWarning);
 			}
+			if (promptRes.stopReason !== "end_turn" && promptRes.stopReason !== "max_tokens") {
+				throw new Error(`Antigravity CLI did not complete the request (${promptRes.stopReason})`);
+			}
 
 			return {
 				sessionId,
@@ -682,7 +632,7 @@ export class IsolatedAgyAgentPool {
 				toolCalls: [...toolCallById.values(), ...unkeyedToolCalls],
 				stopReason: promptRes.stopReason,
 				usage: promptRes.usage,
-				selectedModel: chosenModel,
+				selectedModel,
 			};
 		} finally {
 			req.signal?.removeEventListener("abort", abortHandler);

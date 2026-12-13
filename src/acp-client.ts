@@ -31,7 +31,8 @@ export interface AcpMcpHttpServer {
 }
 
 export interface AcpPromptResponse {
-	stopReason?: string;
+	// ACP refusal discards the prompt and subsequent events from the agent's history.
+	stopReason?: "end_turn" | "max_tokens" | "max_turn_requests" | "refusal" | "cancelled";
 	usage?: {
 		inputTokens?: number;
 		outputTokens?: number;
@@ -76,10 +77,19 @@ export function extractConfigOptionCurrentValue(
 		: undefined;
 }
 
-function buildSystemPromptMeta(systemPrompt?: string): Record<string, unknown> | undefined {
-	if (!systemPrompt) return undefined;
-	return { antigravity: { systemPrompt: { append: systemPrompt } } };
+export interface AcpSessionParams {
+	cwd: string;
+	systemPrompt?: string;
+	mcpServers?: AcpMcpHttpServer[];
+	additionalDirectories?: string[];
 }
+
+export type ExistingSessionParams = AcpSessionParams & { sessionId: string };
+
+// Only unavailable sessions/methods justify replacing a conversation with a replay.
+export class SessionUnavailableError extends Error {}
+
+type SessionMethod = "resume" | "load" | "fork" | "close";
 
 /**
  * Zero-dependency stdio NDJSON JSON-RPC 2.0 client for `agy acp`.
@@ -96,6 +106,13 @@ export class AcpClient {
 	readonly #onUpdate: (event: AcpSessionUpdate) => void;
 	readonly #onClose: (reason: Error) => void;
 	readonly #detached: boolean;
+	#initialization?: Promise<Record<string, unknown>>;
+	readonly #methods = new Set<SessionMethod>();
+	readonly #sessionUpdates?: { compaction?: boolean; notices?: boolean };
+	#appendSystemPrompt?: "standard" | "antigravity";
+	#additionalDirectories = false;
+	#imageInput = false;
+	#httpMcp = false;
 	#nextId = 1;
 	#closed = false;
 	#writeChain: Promise<void> = Promise.resolve();
@@ -104,12 +121,13 @@ export class AcpClient {
 		proc: Subprocess<"pipe", "pipe", "ignore" | "pipe">,
 		onUpdate: (event: AcpSessionUpdate) => void,
 		onClose: (reason: Error) => void,
-		options?: { detached?: boolean },
+		options?: { detached?: boolean; sessionUpdates?: { compaction?: boolean; notices?: boolean } },
 	) {
 		this.#proc = proc;
 		this.#onUpdate = onUpdate;
 		this.#onClose = onClose;
 		this.#detached = options?.detached ?? false;
+		this.#sessionUpdates = options?.sessionUpdates;
 		void this.#readLoop();
 		void this.#watchExit();
 	}
@@ -122,139 +140,103 @@ export class AcpClient {
 		return this.#proc.exited;
 	}
 
-	async initialize(): Promise<Record<string, unknown>> {
+	initialize(): Promise<Record<string, unknown>> {
+		return this.#initialization ??= this.#negotiate();
+	}
+
+	async #negotiate(): Promise<Record<string, unknown>> {
+		const session = {
+			...(this.#sessionUpdates?.compaction ? { compaction: {} } : {}),
+			...(this.#sessionUpdates?.notices ? { notices: {} } : {}),
+		};
 		const res = await this.request("initialize", {
 			protocolVersion: 1,
 			clientCapabilities: {
 				fs: { readTextFile: false, writeTextFile: false },
 				terminal: false,
+				...(Object.keys(session).length ? { session } : {}),
 			},
 			clientInfo: { name: "omp-antigravity-acp", version: "0.2.0" },
 		});
 		if (!isPlainObject(res) || res.protocolVersion !== 1) throw new Error("Antigravity CLI did not negotiate ACP protocol version 1");
+		const caps = isPlainObject(res.agentCapabilities) ? res.agentCapabilities : {};
+		const sessions = isPlainObject(caps.sessionCapabilities) ? caps.sessionCapabilities : {};
+		if (caps.loadSession === true) this.#methods.add("load");
+		for (const method of ["resume", "fork", "close"] as const) {
+			if (isPlainObject(sessions[method])) this.#methods.add(method);
+		}
+		const agy = isPlainObject(caps._meta) ? caps._meta.antigravity : undefined;
+		if (isPlainObject(sessions.systemPrompt)) this.#appendSystemPrompt = "standard";
+		else if (isPlainObject(agy) && isPlainObject(agy.systemPrompt) && agy.systemPrompt.append === true) {
+			this.#appendSystemPrompt = "antigravity";
+		}
+		this.#additionalDirectories = isPlainObject(sessions.additionalDirectories);
+		this.#imageInput = isPlainObject(caps.promptCapabilities) && caps.promptCapabilities.image === true;
+		// agy ships a workspace MCP bridge but omits mcpCapabilities. Never override an explicit denial.
+		this.#httpMcp = isPlainObject(caps.mcpCapabilities)
+			? caps.mcpCapabilities.http === true
+			: isPlainObject(res.agentInfo) && res.agentInfo.name === "Antigravity ACP Server" && this.#additionalDirectories;
 		return res;
 	}
 
-	async newSession(params: {
-		cwd: string;
-		systemPrompt?: string;
-		mcpServers?: AcpMcpHttpServer[];
-		additionalDirectories?: string[];
-	}): Promise<AcpSessionInfo> {
-		const meta = buildSystemPromptMeta(params.systemPrompt);
-		const res = await this.request("session/new", {
-			cwd: params.cwd,
-			mcpServers: params.mcpServers ?? [],
-			...(params.additionalDirectories?.length
-				? { additionalDirectories: params.additionalDirectories }
-				: {}),
-			...(meta ? { _meta: meta } : {}),
-		});
-		if (!isPlainObject(res) || typeof res.sessionId !== "string") {
-			throw new Error("ACP session/new did not return a sessionId");
+	async #openSession(method: "new" | "resume" | "load" | "fork", params: AcpSessionParams & { sessionId?: string }): Promise<AcpSessionInfo> {
+		if (method !== "new" && !this.#methods.has(method)) {
+			throw new SessionUnavailableError(`ACP session/${method} is not supported by this agent`);
 		}
-		return {
-			sessionId: res.sessionId,
-			configOptions: Array.isArray(res.configOptions) ? (res.configOptions as AcpConfigOption[]) : undefined,
-		};
-	}
-
-	async resumeSession(params: {
-		sessionId: string;
-		cwd: string;
-		systemPrompt?: string;
-		mcpServers?: AcpMcpHttpServer[];
-		additionalDirectories?: string[];
-	}): Promise<AcpSessionInfo> {
-		const meta = buildSystemPromptMeta(params.systemPrompt);
+		const { sessionId, cwd, systemPrompt, mcpServers = [], additionalDirectories } = params;
+		if (systemPrompt && !this.#appendSystemPrompt) {
+			if (method === "fork") throw new SessionUnavailableError("ACP session/fork cannot apply OMP instructions");
+			throw new Error("ACP agent does not support systemPrompt.append; cannot apply OMP instructions");
+		}
+		if (additionalDirectories?.length && !this.#additionalDirectories) throw new Error("ACP agent does not support additionalDirectories");
+		if (mcpServers.length && !this.#httpMcp) throw new Error("ACP agent does not support OMP's HTTP MCP tools");
+		let res: unknown;
 		try {
-			const res = await this.request("session/resume", {
-				sessionId: params.sessionId,
-				cwd: params.cwd,
-				mcpServers: params.mcpServers ?? [],
-				...(params.additionalDirectories?.length
-					? { additionalDirectories: params.additionalDirectories }
-					: {}),
-				...(meta ? { _meta: meta } : {}),
+			res = await this.request(`session/${method}`, {
+				cwd, mcpServers,
+				...(sessionId !== undefined ? { sessionId } : {}),
+				...(additionalDirectories?.length ? { additionalDirectories } : {}),
+				...(!systemPrompt ? {} : this.#appendSystemPrompt === "standard"
+					? { systemPrompt: { mode: "append", content: [{ type: "text", text: systemPrompt }] } }
+					: { _meta: { antigravity: { systemPrompt: { append: systemPrompt } } } }),
 			});
-			if (!isPlainObject(res)) {
-				throw new Error("ACP session/resume returned an invalid response");
-			}
-			const resolvedId =
-				typeof res.sessionId === "string" && res.sessionId.length > 0 ? res.sessionId : params.sessionId;
-			return {
-				sessionId: resolvedId,
-				configOptions: Array.isArray(res.configOptions) ? (res.configOptions as AcpConfigOption[]) : undefined,
-			};
 		} catch (error) {
-			if (error && typeof error === "object" && "code" in error && error.code === -32601) {
-				return this.loadSession(params);
+			if (method !== "new" && isPlainObject(error) && error.code === -32601) {
+				this.#methods.delete(method);
+				if (method === "resume" && this.#methods.has("load")) return this.#openSession("load", params);
 			}
 			throw error;
 		}
+		if (!isPlainObject(res)) throw new Error(`ACP session/${method} returned an invalid response`);
+		const id = res.sessionId ?? (method === "resume" || method === "load" ? sessionId : undefined);
+		if (typeof id !== "string" || !id) throw new Error(`ACP session/${method} did not return a sessionId`);
+		if (method === "fork" && id === sessionId) throw new SessionUnavailableError("ACP session/fork did not return a distinct sessionId");
+		return { sessionId: id, configOptions: Array.isArray(res.configOptions) ? res.configOptions : undefined };
 	}
 
-	async loadSession(params: {
-		sessionId: string;
-		cwd: string;
-		systemPrompt?: string;
-		mcpServers?: AcpMcpHttpServer[];
-		additionalDirectories?: string[];
-	}): Promise<AcpSessionInfo> {
-		const meta = buildSystemPromptMeta(params.systemPrompt);
-		const res = await this.request("session/load", {
-			sessionId: params.sessionId,
-			cwd: params.cwd,
-			mcpServers: params.mcpServers ?? [],
-			...(params.additionalDirectories?.length
-				? { additionalDirectories: params.additionalDirectories }
-				: {}),
-			...(meta ? { _meta: meta } : {}),
-		});
-		if (!isPlainObject(res)) {
-			throw new Error("ACP session/load returned an invalid response");
-		}
-		const resolvedId = typeof res.sessionId === "string" && res.sessionId.length > 0 ? res.sessionId : params.sessionId;
-		return {
-			sessionId: resolvedId,
-			configOptions: Array.isArray(res.configOptions) ? (res.configOptions as AcpConfigOption[]) : undefined,
-		};
+	newSession(params: AcpSessionParams): Promise<AcpSessionInfo> {
+		return this.#openSession("new", params);
 	}
 
-	async forkSession(params: {
-		sessionId: string;
-		cwd: string;
-		systemPrompt?: string;
-		mcpServers?: AcpMcpHttpServer[];
-		additionalDirectories?: string[];
-	}): Promise<AcpSessionInfo> {
-		const meta = buildSystemPromptMeta(params.systemPrompt);
-		const res = await this.request("session/fork", {
-			sessionId: params.sessionId,
-			cwd: params.cwd,
-			mcpServers: params.mcpServers ?? [],
-			...(params.additionalDirectories?.length
-				? { additionalDirectories: params.additionalDirectories }
-				: {}),
-			...(meta ? { _meta: meta } : {}),
-		});
-		if (!isPlainObject(res) || typeof res.sessionId !== "string") {
-			throw new Error("ACP session/fork did not return a sessionId");
-		}
-		return {
-			sessionId: res.sessionId,
-			configOptions: Array.isArray(res.configOptions) ? (res.configOptions as AcpConfigOption[]) : undefined,
-		};
+	resumeSession(params: ExistingSessionParams): Promise<AcpSessionInfo> {
+		return this.#openSession(this.#methods.has("resume") ? "resume" : "load", params);
+	}
+
+	loadSession(params: ExistingSessionParams): Promise<AcpSessionInfo> {
+		return this.#openSession("load", params);
+	}
+
+	forkSession(params: ExistingSessionParams): Promise<AcpSessionInfo> {
+		return this.#openSession("fork", params);
 	}
 
 	async closeSession(params: { sessionId: string }): Promise<void> {
+		if (!this.#methods.has("close")) return;
 		try {
 			await this.request("session/close", { sessionId: params.sessionId });
 		} catch (error) {
-			if (error && typeof error === "object" && "code" in error && error.code === -32601) {
-				return;
-			}
-			throw error;
+			if (!isPlainObject(error) || error.code !== -32601) throw error;
+			this.#methods.delete("close");
 		}
 	}
 
@@ -276,6 +258,9 @@ export class AcpClient {
 		sessionId: string;
 		prompt: Array<Record<string, unknown>>;
 	}): Promise<AcpPromptResponse> {
+		if (!this.#imageInput && params.prompt.some(block => block.type === "image")) {
+			throw new Error("ACP agent does not support image input");
+		}
 		const res = await this.request("session/prompt", params);
 		return isPlainObject(res) ? (res as AcpPromptResponse) : {};
 	}

@@ -5,7 +5,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { getSharedAccountMonitor } from "../../src/account-switch.ts";
 
-mock.module("@oh-my-pi/pi-ai", () => ({ AssistantMessageEventStream: class {
+mock.module("@oh-my-pi/pi-ai", () => ({ createAssistantMessageEventStream: () => new class {
 	deferred = Promise.withResolvers(); push() {} end(msg: unknown) { this.deferred.resolve(msg); } result() { return this.deferred.promise; }
 } }));
 mock.module("@oh-my-pi/pi-catalog", () => ({}));

@@ -1,7 +1,7 @@
 import path from "node:path";
 import * as piAi from "@oh-my-pi/pi-ai";
 import {
-	AssistantMessageEventStream,
+	createAssistantMessageEventStream,
 	type Api,
 	type AssistantMessage,
 	type Context,
@@ -17,7 +17,6 @@ import { AgyProcessPool } from "./src/process-pool.ts";
 import {
 	API_ID,
 	discoverAgyModels,
-	FALLBACK_MODELS,
 	FULL_PROVIDER_RULES,
 	type ModelMetadataReference,
 	PROVIDER_ID,
@@ -35,7 +34,6 @@ const BUNDLED_CATALOG_PROVIDERS = [
 	"openrouter",
 ] as const;
 
-const SESSION_STATE_KEY_PREFIX = `${API_ID}:host:`;
 const MAX_FALLBACK_IDLE_HOSTS = 6;
 // Matches OMP SubagentWorker idle lifetime so worker-thread subagents without
 // `providerSessionState` reclaim their ~340MB agy process promptly (resuming via
@@ -205,21 +203,27 @@ function lookupOmpBundledMetadata(
 	return undefined;
 }
 
-function hasHashlineEditTool(context: Context): boolean {
-	for (const tool of context.tools ?? []) {
-		if (tool.name !== "edit") continue;
-		const desc = tool.description ?? "";
-		if (/\bhashline\b|PUT\s+N\.=M:/i.test(desc)) return true;
+/** One OMP provider state can own multiple independent conversations (e.g. /btw threads). */
+class SessionHosts extends Map<string, AgyAcpHost> {
+	constructor(readonly retire: (session: string, host: AgyAcpHost) => void) { super(); }
+
+	releaseSession(session: string): void {
+		const host = this.get(session);
+		if (!host) return;
+		this.delete(session);
+		this.retire(session, host);
 	}
-	return false;
+
+	close(): void {
+		for (const id of this.keys()) this.releaseSession(id);
+	}
 }
 
 // OMP may bind the extension separately for child sessions in the same runtime.
 const accountAvailability = new AccountAvailability();
 
 export default function (pi: ExtensionAPI) {
-	const fallbackHosts = new Map<string, AgyAcpHost>();
-	const pendingDispose = new WeakSet<AgyAcpHost>();
+	const toolOwners = new Map<string, AgyAcpHost>();
 	const monitor = getSharedAccountMonitor();
 	const processPool = new AgyProcessPool({ disableAccountWatch: true });
 	const sharedTransportStarter = processPool.createTransportStarter();
@@ -278,13 +282,26 @@ export default function (pi: ExtensionAPI) {
 		if (ctx.agent.kind === "main" && event.patterns.some(model => model.startsWith(`${PROVIDER_ID}/`))) await rotation.connect();
 	});
 	pi.on("turn_end", (event, ctx) => rotation.recorded(ctx.sessionManager.getSessionId(), event.toolResults));
-	pi.on("agent_end", (_event, ctx) => rotation.settled(ctx.sessionManager.getSessionId()));
-	let warnedHashline = false;
+	pi.on("agent_end", (_event, ctx) => {
+		const session = ctx.sessionManager.getSessionId();
+		toolOwners.get(session)?.abandonPendingTools();
+		toolOwners.delete(session);
+		rotation.settled(session);
+	});
 	let activeCalculateCost: CostCalculator = fallbackCalculateCost;
 	void loadCatalogHelpers().then(helpers => {
 		activeCalculateCost = helpers.calculateCost;
 	});
 	const calculateCostProxy: CostCalculator = (model, usage) => activeCalculateCost(model, usage);
+
+	const retire = (session: string, host: AgyAcpHost) => {
+		if (toolOwners.get(session) === host) {
+			toolOwners.delete(session);
+			rotation.settled(session);
+		}
+		void host.dispose();
+	};
+	const fallbackHosts = new SessionHosts(retire);
 
 	const evictFallbackIdleHosts = (preserveKey: string): void => {
 		const idle: Array<[string, AgyAcpHost]> = [];
@@ -293,80 +310,57 @@ export default function (pi: ExtensionAPI) {
 			if (!h.hasPendingTurn && h.isAlive) {
 				idle.push([k, h]);
 			} else if (!h.hasPendingTurn && !h.isAlive) {
-				fallbackHosts.delete(k);
+				fallbackHosts.releaseSession(k);
 			}
 		}
 		if (idle.length <= MAX_FALLBACK_IDLE_HOSTS) return;
 		idle.sort((a, b) => a[1].lastUsedAt - b[1].lastUsedAt);
 		const excess = idle.length - MAX_FALLBACK_IDLE_HOSTS;
 		for (let i = 0; i < excess; i++) {
-			const [k, h] = idle[i]!;
-			void h.dispose();
-			fallbackHosts.delete(k);
+			fallbackHosts.releaseSession(idle[i]![0]);
 		}
 	};
 
-	const hostOptions = { calculateCost: calculateCostProxy, startTransport: sharedTransportStarter, conversationTailTracker, accountAvailability, accountMonitor, readAccountFingerprint: async () => rotation.fingerprint };
+	const hostOptions = {
+		calculateCost: calculateCostProxy, startTransport: sharedTransportStarter, conversationTailTracker,
+		accountAvailability, accountMonitor, readAccountFingerprint: async () => rotation.fingerprint,
+		onNotice(message: string, level: "info" | "warning" | "error") {
+			owner?.ui.notify(message, level);
+		},
+	};
 
 	const acquireHost = (
 		context: Context,
 		options: ExtendedStreamOptions | undefined,
+		key: string,
 	): { host: AgyAcpHost; ephemeral: boolean } => {
-		const sessionId = options?.sessionId;
-		const hasTools = options?.toolChoice !== "none" && (context.tools?.length ?? 0) > 0;
-
 		if (isEphemeralRequest(context, options)) {
-			evictFallbackIdleHosts("");
-			return {
-				host: new AgyAcpHost({ ...hostOptions, ephemeral: true }),
-				ephemeral: true,
-			};
+			return { host: new AgyAcpHost({ ...hostOptions, ephemeral: true }), ephemeral: true };
 		}
-
-		// Primary path: bind host lifecycle to OMP's per-session/per-subagent `providerSessionState`.
-		// OMP automatically closes/disposes entries when the owning session or subagent terminates.
-		const sessionState = options?.providerSessionState;
-		if (sessionState instanceof Map) {
-			const key = `${SESSION_STATE_KEY_PREFIX}${sessionId ?? "default"}`;
-			const existing = sessionState.get(key);
-			if (existing instanceof AgyAcpHost) {
-				if (!hasTools && (existing.isBusy || existing.hasTools)) {
-					return {
-						host: new AgyAcpHost({ ...hostOptions, ephemeral: true }),
-						ephemeral: true,
-					};
-				}
-				return { host: existing, ephemeral: false };
-			}
-			const host = new AgyAcpHost(hostOptions);
-			sessionState.set(key, host);
-			return { host, ephemeral: false };
+		const state = options?.providerSessionState;
+		let hosts = fallbackHosts;
+		if (state instanceof Map) {
+			const retained = state.get(API_ID);
+			hosts = retained instanceof SessionHosts ? retained : new SessionHosts(retire);
+			if (hosts !== retained) state.set(API_ID, hosts);
+		} else {
+			evictFallbackIdleHosts(key);
 		}
-
-		// Fallback path when `providerSessionState` is not supplied (e.g. worker-thread subagents).
-		const key = sessionId!;
-		evictFallbackIdleHosts(key);
-		const existing = fallbackHosts.get(key);
+		const existing = hosts.get(key);
 		if (existing) {
-			if (!hasTools && (existing.isBusy || existing.hasTools)) {
-				return {
-					host: new AgyAcpHost({ ...hostOptions, ephemeral: true }),
-					ephemeral: true,
-				};
+			if (!context.tools?.length && (existing.isBusy || existing.hasTools)) {
+				return { host: new AgyAcpHost({ ...hostOptions, ephemeral: true }), ephemeral: true };
 			}
 			return { host: existing, ephemeral: false };
 		}
-		const host: AgyAcpHost = new AgyAcpHost({
+		const host = new AgyAcpHost(hosts === fallbackHosts ? {
 			...hostOptions,
 			idleStopMs: FALLBACK_HOST_IDLE_MS,
 			onIdleStop: () => {
-				if (fallbackHosts.get(key) === host && !host.hasPendingTurn) {
-					fallbackHosts.delete(key);
-					void host.dispose();
-				}
+				if (hosts.get(key) === host && !host.hasPendingTurn) hosts.releaseSession(key);
 			},
-		});
-		fallbackHosts.set(key, host);
+		} : hostOptions);
+		hosts.set(key, host);
 		return { host, ephemeral: false };
 	};
 
@@ -399,26 +393,16 @@ export default function (pi: ExtensionAPI) {
 		fetchDynamicModels: async () => {
 			const helpers = await loadCatalogHelpers();
 			activeCalculateCost = helpers.calculateCost;
-			const discovered = await discoverAgyModels(undefined, id =>
-				lookupOmpBundledMetadata(id, helpers.getBundledModel),
-			);
-			const chatModels = discovered.length > 0 ? discovered : FALLBACK_MODELS;
-			return chatModels.filter(m => m.id !== IMAGE_GENERATION_MODEL.id);
+			return discoverAgyModels(undefined, id => lookupOmpBundledMetadata(id, helpers.getBundledModel));
 		},
 		streamSimple: (model: Model<Api>, context: Context, options?: SimpleStreamOptions) => {
-			if (!warnedHashline && hasHashlineEditTool(context)) {
-				warnedHashline = true;
-				console.warn(
-					"[antigravity-acp] Detected OMP hashline edit mode, which Google Antigravity may reject with false 429 RESOURCE_EXHAUSTED. Set edit.modelVariants to sloppy (or apply_patch) for Antigravity models in ~/.omp/agent/config.yml.",
-				);
-			}
-			const stream = new AssistantMessageEventStream();
+			const stream = createAssistantMessageEventStream();
 			const extOptions = options as ExtendedStreamOptions | undefined;
-			const { host, ephemeral } = acquireHost(context, extOptions);
+			const session = extOptions?.sessionId ?? owner?.sessionManager.getSessionId() ?? "default";
+			const { host, ephemeral } = acquireHost(context, extOptions, session);
 			const run = (async () => {
 				let acquired = false;
 				let admitted = false;
-				const session = extOptions?.sessionId ?? owner?.sessionManager.getSessionId();
 				try {
 					if (concurrencyGate) {
 						await concurrencyGate.acquire(extOptions?.signal);
@@ -435,7 +419,8 @@ export default function (pi: ExtensionAPI) {
 						local.text(PAUSE_NOTICE); local.finish("stop");
 						return;
 					}
-					await host.step(model, context, extOptions, stream);
+					if (session && !ephemeral && !host.isBusy) toolOwners.set(session, host);
+					await host.step(model, context, extOptions?.sessionId ? extOptions : { ...extOptions, sessionId: session }, stream);
 				} catch (error) {
 					const aborted =
 						extOptions?.signal?.aborted ||
@@ -470,7 +455,8 @@ export default function (pi: ExtensionAPI) {
 					stream.end(failed);
 				} finally {
 					if (acquired) concurrencyGate?.release();
-					try { if (ephemeral || pendingDispose.delete(host)) await host.dispose(); }
+					if (session && toolOwners.get(session) === host && !host.pendingToolIds && !host.isBusy) toolOwners.delete(session);
+					try { if (ephemeral) await host.dispose(); }
 					finally { if (admitted) rotation.leave(session, ephemeral ? undefined : host.pendingToolIds); }
 				}
 			})();
@@ -479,22 +465,11 @@ export default function (pi: ExtensionAPI) {
 		},
 	});
 
-	const retireFallbackHost = (host: AgyAcpHost): void => {
-		if (host.isBusy) {
-			pendingDispose.add(host);
-			return;
-		}
-		void host.dispose();
-	};
-
-
 	const disposeAllResources = (): void => {
 		rotation.dispose();
 		accountMonitor.dispose();
-		for (const host of fallbackHosts.values()) {
-			retireFallbackHost(host);
-		}
-		fallbackHosts.clear();
+		fallbackHosts.close();
+		toolOwners.clear();
 		conversationTailTracker.clear();
 		processPool.dispose();
 		extras?.web.dispose();
@@ -513,11 +488,7 @@ export default function (pi: ExtensionAPI) {
 				process.off("exit", disposeAllResources);
 				disposeAllResources(); owner = undefined;
 			}
-			const host = fallbackHosts.get(session);
-			if (host) {
-				fallbackHosts.delete(session);
-				retireFallbackHost(host);
-			}
+			fallbackHosts.releaseSession(session);
 		},
 	);
 }
