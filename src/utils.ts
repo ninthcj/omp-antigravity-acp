@@ -186,8 +186,7 @@ export function extractAgyWarningBanner(text: string): string | undefined {
  *   and continues on the new account.
  * (`isUsageLimit: false`, `isAuth: false`, `isAccountPolicy: false`).
  */
-export const ACCOUNT_SWITCH_RESET_MESSAGE =
-	"Antigravity account switched; connection reset to reload credentials (stream stall)";
+export const ACCOUNT_SWITCH_RESET_MESSAGE = "ACP connection reset; current turn interrupted (stream stall)";
 
 export function isAccountBlockedError(error: unknown): boolean {
 	if (error instanceof AccountBlockedError) return true;
