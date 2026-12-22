@@ -16,7 +16,11 @@ test("registers only chat capabilities unless full mode is explicitly enabled", 
 				deferred = Promise.withResolvers(); push() {} end(msg) { this.deferred.resolve(msg); } result() { return this.deferred.promise; }
 			} }));
 			// OMP provides the SDK at runtime; install its test double before loading the extension.
-			mock.module("@oh-my-pi/pi-catalog", () => ({}));
+			mock.module("@oh-my-pi/pi-ai/providers/vision-guard", () => ({ flattenFallbackMediaBlocks: v => v, NON_VISION_IMAGE_PLACEHOLDER: "[image omitted]" }));
+			mock.module("@oh-my-pi/pi-ai/providers/assistant-stream", () => ({ createInitialAssistantMessage: () => undefined,
+				finishStream: (s,m) => s.end(m), failStream: (s,m) => s.end(m) }));
+			mock.module("@oh-my-pi/pi-ai/error", () => ({ finalize: async error => ({ id: 1, message: error.message, status: error.status, stopReason: "error" }) }));
+			mock.module("@oh-my-pi/pi-utils/shake-text", () => ({ matchesShakenText: (a,b) => a === b }));
 			const { default: register } = await import("./index.ts");
 			for (const mode of [undefined, "full", "unknown"]) {
 				if (mode === undefined) delete process.env.PI_AGY_MODE;

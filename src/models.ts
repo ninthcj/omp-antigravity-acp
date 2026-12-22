@@ -1,3 +1,5 @@
+import type { STANDARD_EFFORTS } from "@oh-my-pi/pi-catalog";
+import type { CollapsedVariant, collapseVariantId as collapseCatalogVariant } from "@oh-my-pi/pi-catalog/compat/taxonomy";
 import type { ProviderModelConfig } from "@oh-my-pi/pi-coding-agent";
 import { type AcpConfigOption, extractConfigOptionCurrentValue, extractConfigOptionValues } from "./acp-client.ts";
 import { detachedSpawnOption, isPlainObject, killProcessTree, withTimeout } from "./utils.ts";
@@ -17,21 +19,35 @@ export const FULL_PROVIDER_RULES = {
 	"image-model": `${PROVIDER_ID}/${IMAGE_MODEL_ID}`,
 } as const;
 
-const EFFORT_ORDER = ["minimal", "low", "medium", "high", "xhigh"] as const;
-type EffortLevel = (typeof EFFORT_ORDER)[number];
+let effortOrder: typeof STANDARD_EFFORTS;
+let collapseVariantId: typeof collapseCatalogVariant;
 
-const EFFORT_SUFFIX_RE = /^(.+)-(off|minimal|low|medium|high|xhigh)$/i;
-const DISPLAY_SUFFIX_RE = /\s*\((?:off|minimal|low|medium|high|xhigh)\)\s*$/i;
+export function setModelCatalog(efforts: typeof STANDARD_EFFORTS, collapse: typeof collapseCatalogVariant) {
+	effortOrder = efforts;
+	collapseVariantId = collapse;
+}
 
-function closestEffort(requested: string | null, available: readonly string[]): string | undefined {
-	if (requested === null) return ["off", ...EFFORT_ORDER].find(level => available.includes(level));
-	const level = requested.toLowerCase().trim();
-	const normalized = level === "max" ? "xhigh" : level;
-	if (available.includes(normalized)) return normalized;
-	const index = EFFORT_ORDER.findIndex(candidate => candidate === normalized);
-	if (index < 0) return available.includes("medium") ? "medium" : available[0];
-	return EFFORT_ORDER.slice(0, index).reverse().find(candidate => available.includes(candidate))
-		?? EFFORT_ORDER.slice(index + 1).find(candidate => available.includes(candidate));
+function modelVariant(id: string) {
+	const { logicalId, effort } = collapseVariantId("antigravity-cli", id);
+	if (logicalId && effort) return { baseId: logicalId, effort };
+	// ACP also spells the catalog's -none variant -off. Keep non-effort SKUs intact.
+	if (id.length > 4 && /-off$/i.test(id)) return { baseId: id.slice(0, -4), effort: "off" as const };
+	return { baseId: id };
+}
+
+function closestEffort(requested: string | null, choices: ReadonlyMap<string, string>): string | undefined {
+	const level = requested?.trim().toLowerCase() ?? "off";
+	const disabled = choices.get("off") ?? choices.get("none");
+	if (choices.has(level)) return choices.get(level);
+	if (level === "none" || level === "off") {
+		const lowest = effortOrder.find(candidate => choices.has(candidate));
+		return disabled ?? (lowest && choices.get(lowest));
+	}
+	const index = effortOrder.findIndex(candidate => candidate === level);
+	if (index < 0) return choices.get("medium") ?? choices.values().next().value;
+	const nearest = effortOrder.slice(0, index).reverse().find(candidate => choices.has(candidate))
+		?? effortOrder.slice(index + 1).find(candidate => choices.has(candidate));
+	return nearest ? choices.get(nearest) : disabled;
 }
 
 interface ModelSelection {
@@ -44,13 +60,12 @@ export function resolveAgyModelValue(model: ModelSelection, requestedEffort: str
 	if (available.includes(modelId)) return modelId;
 	const variants = new Map<string, string>();
 	for (const id of available) {
-		const match = id.match(EFFORT_SUFFIX_RE);
-		if (match?.[1] === modelId) variants.set(match[2]!.toLowerCase(), id);
+		const { baseId, effort } = modelVariant(id);
+		if (baseId === modelId && effort) variants.set(effort, id);
 	}
 	const defaultLevel = isPlainObject(thinking) && typeof thinking.defaultLevel === "string" ? thinking.defaultLevel : "medium";
-	const level = closestEffort(requestedEffort === undefined ? defaultLevel : requestedEffort, [...variants.keys()]);
-	if (!level && variants.has("off")) return variants.get("off")!;
-	if (level) return variants.get(level)!;
+	const target = closestEffort(requestedEffort === undefined ? defaultLevel : requestedEffort, variants);
+	if (target) return target;
 	throw new Error(`Antigravity did not advertise model ${modelId} for this session`);
 }
 
@@ -101,7 +116,7 @@ export class AgySessionConfig {
 		// undefined restores the session default; null explicitly disables reasoning.
 		const desired = effort === undefined ? this.#defaultEffort : effort;
 		if (desired === undefined) return target;
-		const level = closestEffort(desired, available);
+		const level = closestEffort(desired, new Map(available.map(raw => [raw.toLowerCase(), raw])));
 		if (level && level !== this.#effort) {
 			const before = this.#options;
 			const result = await set("thought_level", level);
@@ -118,7 +133,7 @@ export interface ParsedAgyModelEntry {
 	id: string;
 	name: string;
 	baseId: string;
-	effort?: EffortLevel | "off";
+	effort?: CollapsedVariant["effort"];
 }
 
 export interface ModelMetadataReference {
@@ -126,7 +141,7 @@ export interface ModelMetadataReference {
 	maxContextWindow?: number;
 	maxTokens?: number;
 	cost?: { input: number; output: number; cacheRead: number; cacheWrite: number };
-	input?: ("text" | "image")[];
+	input?: ("text" | "image" | "audio")[];
 	reasoning?: boolean;
 	thinking?: ProviderModelConfig["thinking"];
 	snapcompactShape?: ProviderModelConfig["snapcompactShape"];
@@ -151,34 +166,30 @@ export function parseAgyModelsOutput(
 		if (!match) throw new Error("agy models returned an invalid roster row");
 		const [, id, name] = match;
 
-		const suffixMatch = id.match(EFFORT_SUFFIX_RE);
-		if (suffixMatch) {
-			entries.push({
-				id,
-				name: name.replace(DISPLAY_SUFFIX_RE, "").trim() || suffixMatch[1],
-				baseId: suffixMatch[1],
-				effort: suffixMatch[2].toLowerCase() as ParsedAgyModelEntry["effort"],
-			});
-		} else {
-			entries.push({ id, name: name || id, baseId: id });
-		}
+		const { baseId, effort } = modelVariant(id);
+		const label = effort ? name.replace(/\s*\(([^()]+)\)$/, (suffix, text: string) => {
+			const level = text.toLowerCase();
+			return level === effort || `-${level}` === id.slice(baseId.length).toLowerCase() ? "" : suffix;
+		}) : name;
+		entries.push({ id, name: label || baseId, baseId, effort });
 	}
 
-	const grouped = new Map<string, { name: string; efforts: Set<EffortLevel> }>();
+	const grouped = new Map<string, { name: string; efforts: Set<string>; bare: boolean }>();
 	for (const entry of entries) {
-		const group = grouped.get(entry.baseId) ?? { name: entry.name, efforts: new Set<EffortLevel>() };
-		if (entry.effort && entry.effort !== "off") group.efforts.add(entry.effort);
+		const group = grouped.get(entry.baseId) ?? { name: entry.name, efforts: new Set<string>(), bare: false };
+		if (entry.effort) group.efforts.add(entry.effort);
+		else group.bare = true;
 		grouped.set(entry.baseId, group);
 	}
 
 	const models: ProviderModelConfig[] = [];
 	for (const [baseId, info] of grouped) {
-		const sortedEfforts = EFFORT_ORDER.filter(level => info.efforts.has(level));
+		const sortedEfforts = effortOrder.filter(level => info.efforts.has(level));
 		const hasEffort = sortedEfforts.length > 0;
-		const ref = lookupMetadata?.(baseId);
+		const { thinking: bundledThinking, reasoning, ...ref } = lookupMetadata?.(baseId) ?? {};
 		const isClaude = baseId.toLowerCase().includes("claude");
-		const contextWindow = ref?.contextWindow ?? (isClaude ? 200_000 : 1_000_000);
-		const maxTokens = ref?.maxTokens ?? 65_536;
+		const contextWindow = ref.contextWindow ?? (isClaude ? 200_000 : 1_000_000);
+		const maxTokens = ref.maxTokens ?? 65_536;
 		const thinking = hasEffort
 			? ({
 					mode: "effort",
@@ -186,17 +197,19 @@ export function parseAgyModelsOutput(
 					maxLevel: sortedEfforts[sortedEfforts.length - 1],
 					efforts: sortedEfforts,
 				} as ProviderModelConfig["thinking"])
-			: ref?.thinking;
+			: info.bare ? bundledThinking : undefined;
 
+		const compactionModel = process.env.PI_AGY_COMPACTION_MODEL?.trim();
 		models.push({
-			...(ref ?? {}),
+			...ref,
 			id: baseId,
 			name: info.name,
 			api: API_ID as ProviderModelConfig["api"],
-			reasoning: hasEffort || (ref?.reasoning ?? baseId.includes("orchestrator")),
+			reasoning: hasEffort || (info.bare && (reasoning ?? baseId.includes("orchestrator"))),
 			...(thinking ? { thinking } : {}),
-			input: ref?.input ?? ["text", "image"],
-			cost: ref?.cost ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			...(compactionModel ? { compactionModel } : {}),
+			input: ref.input ?? ["text", "image"],
+			cost: ref.cost ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 			contextWindow,
 			maxTokens,
 		});

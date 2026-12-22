@@ -43,9 +43,17 @@ export interface AcpPromptResponse {
 	};
 }
 
-interface PendingRequest {
-	resolve: (result: unknown) => void;
-	reject: (error: Error) => void;
+type AcpRuntime = Pick<typeof import("@oh-my-pi/pi-utils/acp"), "RpcConnection" | "ndJsonStream" | "RequestError">;
+let runtime: AcpRuntime | undefined;
+
+/** Use the running OMP build; standalone Bun tests supply the same package locally. */
+export function setAcpRuntime(acp: AcpRuntime): void {
+	runtime = acp;
+}
+
+/** Tool permissions stay with OMP. Native requests are cancelled by the ACP handler. */
+export function acpCommand(binary: string, agent: string, geminiDir: string): string[] {
+	return [binary, "acp", "--agent", agent, "--gemini-dir", geminiDir, "--include-default-customizations=false", "--disable-telemetry"];
 }
 
 export function extractConfigOptionValues(
@@ -92,18 +100,11 @@ export class SessionUnavailableError extends Error {}
 type SessionMethod = "resume" | "load" | "fork" | "close";
 
 /**
- * Zero-dependency stdio NDJSON JSON-RPC 2.0 client for `agy acp`.
- *
- * Hard invariants:
- * - Serialized async write queue with explicit `stdin.flush()` to prevent dropped/interleaved frames.
- * - Both stdout EOF and process exit trigger `#handleClose`, ensuring no pending RPC hangs forever.
- * - Unknown server-to-client requests with an `id` receive JSON-RPC `-32601` instead of being silently dropped.
- * - `session/request_permission` replies `cancelled` so native `agy` tools never run outside OMP's MCP bridge.
+ * agy capability negotiation and process ownership. OMP owns JSON-RPC and framing.
  */
 export class AcpClient {
 	readonly #proc: Subprocess<"pipe", "pipe", "ignore" | "pipe">;
-	readonly #pending = new Map<number, PendingRequest>();
-	readonly #onUpdate: (event: AcpSessionUpdate) => void;
+	readonly #rpc: InstanceType<AcpRuntime["RpcConnection"]>;
 	readonly #onClose: (reason: Error) => void;
 	readonly #detached: boolean;
 	#initialization?: Promise<Record<string, unknown>>;
@@ -111,11 +112,9 @@ export class AcpClient {
 	readonly #sessionUpdates?: { compaction?: boolean; notices?: boolean };
 	#appendSystemPrompt?: "standard" | "antigravity";
 	#additionalDirectories = false;
-	#imageInput = false;
+	readonly promptCapabilities = { image: false, audio: false };
 	#httpMcp = false;
-	#nextId = 1;
 	#closed = false;
-	#writeChain: Promise<void> = Promise.resolve();
 
 	constructor(
 		proc: Subprocess<"pipe", "pipe", "ignore" | "pipe">,
@@ -124,11 +123,31 @@ export class AcpClient {
 		options?: { detached?: boolean; sessionUpdates?: { compaction?: boolean; notices?: boolean } },
 	) {
 		this.#proc = proc;
-		this.#onUpdate = onUpdate;
 		this.#onClose = onClose;
 		this.#detached = options?.detached ?? false;
 		this.#sessionUpdates = options?.sessionUpdates;
-		void this.#readLoop();
+		if (!runtime) throw new Error("OMP ACP runtime was not registered");
+		const { RpcConnection, ndJsonStream, RequestError } = runtime;
+		const stdin = new WritableStream<Uint8Array>({
+			async write(chunk) {
+				proc.stdin.write(chunk);
+				await proc.stdin.flush();
+			},
+		});
+		this.#rpc = new RpcConnection(ndJsonStream(stdin, proc.stdout), async (method, params, notification) => {
+			if (notification) {
+				if (!this.#closed && method === "session/update" && isPlainObject(params) &&
+					typeof params.sessionId === "string" && params.sessionId && isPlainObject(params.update)) {
+					onUpdate({ sessionId: params.sessionId, update: params.update });
+				}
+				return;
+			}
+			if (method === "session/request_permission") return { outcome: { outcome: "cancelled" } };
+			throw RequestError.methodNotFound(method);
+		});
+		this.#rpc.signal.addEventListener("abort", () => this.#handleClose(
+			new Error("Antigravity ACP connection reset: stdout closed unexpectedly (stream stall)"),
+		), { once: true });
 		void this.#watchExit();
 	}
 
@@ -171,7 +190,10 @@ export class AcpClient {
 			this.#appendSystemPrompt = "antigravity";
 		}
 		this.#additionalDirectories = isPlainObject(sessions.additionalDirectories);
-		this.#imageInput = isPlainObject(caps.promptCapabilities) && caps.promptCapabilities.image === true;
+		if (isPlainObject(caps.promptCapabilities)) {
+			this.promptCapabilities.image = caps.promptCapabilities.image === true;
+			this.promptCapabilities.audio = caps.promptCapabilities.audio === true;
+		}
 		// agy ships a workspace MCP bridge but omits mcpCapabilities. Never override an explicit denial.
 		this.#httpMcp = isPlainObject(caps.mcpCapabilities)
 			? caps.mcpCapabilities.http === true
@@ -192,13 +214,21 @@ export class AcpClient {
 		if (mcpServers.length && !this.#httpMcp) throw new Error("ACP agent does not support OMP's HTTP MCP tools");
 		let res: unknown;
 		try {
+			const antigravityMeta: Record<string, unknown> = {};
+			if (systemPrompt && this.#appendSystemPrompt === "antigravity") {
+				antigravityMeta.systemPrompt = { append: systemPrompt };
+			}
+			if (mcpServers.length) {
+				antigravityMeta.eagerMcpServers = mcpServers.map(s => s.name);
+			}
 			res = await this.request(`session/${method}`, {
 				cwd, mcpServers,
 				...(sessionId !== undefined ? { sessionId } : {}),
 				...(additionalDirectories?.length ? { additionalDirectories } : {}),
-				...(!systemPrompt ? {} : this.#appendSystemPrompt === "standard"
-					? { systemPrompt: { mode: "append", content: [{ type: "text", text: systemPrompt }] } }
-					: { _meta: { antigravity: { systemPrompt: { append: systemPrompt } } } }),
+				...(!systemPrompt || this.#appendSystemPrompt !== "standard"
+					? {}
+					: { systemPrompt: { mode: "append", content: [{ type: "text", text: systemPrompt }] } }),
+				...(Object.keys(antigravityMeta).length ? { _meta: { antigravity: antigravityMeta } } : {}),
 			});
 		} catch (error) {
 			if (method !== "new" && isPlainObject(error) && error.code === -32601) {
@@ -258,87 +288,29 @@ export class AcpClient {
 		sessionId: string;
 		prompt: Array<Record<string, unknown>>;
 	}): Promise<AcpPromptResponse> {
-		if (!this.#imageInput && params.prompt.some(block => block.type === "image")) {
-			throw new Error("ACP agent does not support image input");
+		for (const { type } of params.prompt) {
+			if ((type === "image" || type === "audio") && !this.promptCapabilities[type]) {
+				throw new Error(`ACP agent does not support ${type} input`);
+			}
 		}
 		const res = await this.request("session/prompt", params);
 		return isPlainObject(res) ? (res as AcpPromptResponse) : {};
 	}
 
 	async cancel(params: { sessionId: string }): Promise<void> {
-		await this.notify("session/cancel", { sessionId: params.sessionId });
+		await this.#rpc.notify("session/cancel", { sessionId: params.sessionId });
 	}
 
 	request(method: string, params: Record<string, unknown>): Promise<unknown> {
 		if (this.#closed) return Promise.reject(new Error("ACP process is closed"));
-		const id = this.#nextId++;
-		return new Promise((resolve, reject) => {
-			this.#pending.set(id, { resolve, reject });
-			void this.#writeJson({ jsonrpc: "2.0", id, method, params }).catch(error => {
-				const pending = this.#pending.get(id);
-				if (pending) {
-					this.#pending.delete(id);
-					pending.reject(error instanceof Error ? error : new Error(String(error)));
-				}
-			});
-		});
-	}
-
-	notify(method: string, params: Record<string, unknown>): Promise<void> {
-		if (this.#closed) return Promise.resolve();
-		return this.#writeJson({ jsonrpc: "2.0", method, params });
+		return this.#rpc.request(method, params);
 	}
 
 	close(): void {
 		if (this.#closed) return;
 		this.#closed = true;
-		const err = new Error("ACP client closed");
-		for (const pending of this.#pending.values()) pending.reject(err);
-		this.#pending.clear();
+		this.#rpc.close(new Error("ACP client closed"));
 		killProcessTree(this.#proc, this.#detached);
-	}
-
-	#writeJson(payload: Record<string, unknown>): Promise<void> {
-		const line = `${JSON.stringify(payload)}\n`;
-		const task = this.#writeChain.then(async () => {
-			if (this.#closed) throw new Error("ACP process is closed");
-			try {
-				this.#proc.stdin.write(line);
-				await this.#proc.stdin.flush();
-			} catch (error) {
-				const err = error instanceof Error ? error : new Error(String(error));
-				this.#handleClose(err);
-				throw err;
-			}
-		});
-		// Keep writeChain alive for subsequent callers even if one write fails
-		this.#writeChain = task.catch(() => undefined);
-		return task;
-	}
-
-	async #readLoop(): Promise<void> {
-		const reader = this.#proc.stdout.getReader();
-		const decoder = new TextDecoder();
-		let buffer = "";
-		try {
-			while (!this.#closed) {
-				const { value, done } = await reader.read();
-				if (done) {
-					this.#handleClose(new Error("Antigravity ACP connection reset: stdout closed unexpectedly (stream stall)"));
-					break;
-				}
-				buffer += decoder.decode(value, { stream: true });
-				for (let nl = buffer.indexOf("\n"); nl >= 0; nl = buffer.indexOf("\n")) {
-					const line = buffer.slice(0, nl).trim();
-					buffer = buffer.slice(nl + 1);
-					if (line) this.#handleLine(line);
-				}
-			}
-		} catch (error) {
-			this.#handleClose(error instanceof Error ? error : new Error(String(error)));
-		} finally {
-			reader.releaseLock();
-		}
 	}
 
 	async #watchExit(): Promise<void> {
@@ -350,72 +322,10 @@ export class AcpClient {
 		}
 	}
 
-	#handleLine(line: string): void {
-		let parsed: unknown;
-		try {
-			parsed = JSON.parse(line);
-		} catch {
-			return;
-		}
-		if (!isPlainObject(parsed)) return;
-
-		// JSON-RPC response to one of our pending requests
-		if (typeof parsed.id === "number" && !("method" in parsed)) {
-			const pending = this.#pending.get(parsed.id);
-			if (!pending) return;
-			this.#pending.delete(parsed.id);
-			if (isPlainObject(parsed.error)) {
-				const msg =
-					typeof parsed.error.message === "string"
-						? parsed.error.message
-						: JSON.stringify(parsed.error);
-				const err = new Error(msg) as Error & { code?: unknown; data?: unknown };
-				if ("code" in parsed.error) err.code = parsed.error.code;
-				if ("data" in parsed.error) err.data = parsed.error.data;
-				pending.reject(err);
-			} else {
-				pending.resolve(parsed.result);
-			}
-			return;
-		}
-
-		const method = typeof parsed.method === "string" ? parsed.method : undefined;
-		if (!method) return;
-
-		if (method === "session/update" && isPlainObject(parsed.params)) {
-			const sessionId = typeof parsed.params.sessionId === "string" ? parsed.params.sessionId : "";
-			const update = isPlainObject(parsed.params.update) ? parsed.params.update : undefined;
-			if (sessionId && update) {
-				this.#onUpdate({ sessionId, update });
-			}
-			return;
-		}
-
-		const hasId = typeof parsed.id === "number" || typeof parsed.id === "string";
-		if (!hasId) return;
-
-		if (method === "session/request_permission") {
-			void this.#writeJson({
-				jsonrpc: "2.0",
-				id: parsed.id,
-				result: { outcome: { outcome: "cancelled" } },
-			}).catch(() => undefined);
-			return;
-		}
-
-		// Explicitly reject unknown server-to-client requests so agy never hangs waiting for a reply.
-		void this.#writeJson({
-			jsonrpc: "2.0",
-			id: parsed.id,
-			error: { code: -32601, message: `Method not found: ${method}` },
-		}).catch(() => undefined);
-	}
-
 	#handleClose(reason: Error): void {
 		if (this.#closed) return;
 		this.#closed = true;
-		for (const pending of this.#pending.values()) pending.reject(reason);
-		this.#pending.clear();
+		this.#rpc.close(reason);
 		// Losing the stdio channel need not mean the child has exited.
 		if (this.#proc.exitCode === null && !this.#proc.signalCode) killProcessTree(this.#proc, this.#detached);
 		this.#onClose(reason);

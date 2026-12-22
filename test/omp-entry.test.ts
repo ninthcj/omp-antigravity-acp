@@ -10,9 +10,15 @@ test.skipIf(!process.env.OMP_TEST_BINARY)("OMP starts both queued tools before e
 		const extension = path.join(home, "probe.ts");
 		await writeFile(extension, `
 			import { appendFileSync, existsSync, watch } from "node:fs";
+			import { isTextElisionMatch, setShakeMatcher } from ${JSON.stringify(path.resolve(import.meta.dir, "../src/reconcile.ts"))};
+			import { matchesShakenText } from "@oh-my-pi/pi-utils/shake-text";
 			const both = Promise.withResolvers();
 			const started = new Set();
 			export default function (pi) {
+				setShakeMatcher(matchesShakenText);
+				const marker = "before\\n[shaken ~10 tokens]\\nafter";
+				if (isTextElisionMatch("before\\nordinary\\nafter", marker) ||
+					!isTextElisionMatch("before\\n~~~ts\\ncode\\n~~~\\nafter", marker)) throw Error("OMP shake matcher not active");
 				pi.registerTool({name:"local_probe", label:"Local probe", description:"Synthetic independent tool", parameters:{type:"object",properties:{name:{type:"string"},i:{type:"string"}},required:["name"]},
 					async execute(_id, { name }) {
 						const home = process.env.HOME;

@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { realpath } from "node:fs/promises";
-import { AcpClient } from "../src/acp-client.ts";
+import { AcpClient, acpCommand } from "../src/acp-client.ts";
 import { withTimeout } from "../src/utils.ts";
 
 // Only point AGY_TEST_BINARY at a trusted original executable. No unsandboxed fallback.
@@ -11,7 +11,8 @@ test.skipIf(!binary)("original agy still advertises the provider's ACP capabilit
 		"--ro-bind", await realpath(binary!), "/agy",
 		...["/lib", "/lib64", "/usr/lib"].flatMap(dir => ["--ro-bind-try", dir, dir]),
 		"--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--dir", "/home/agy",
-		"--chdir", "/home/agy", "--clearenv", "--setenv", "HOME", "/home/agy", "/agy", "acp",
+		"--chdir", "/home/agy", "--clearenv", "--setenv", "HOME", "/home/agy",
+		...acpCommand("/agy", "omp-antigravity-acp", "/home/agy/.gemini"),
 	], { env: { HOME: "/home/agy" }, stdin: "pipe", stdout: "pipe", stderr: "ignore" });
 	const client = new AcpClient(proc, () => {}, () => {});
 	try {

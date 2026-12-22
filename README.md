@@ -80,7 +80,7 @@ Start OMP normally for model-only mode. Run `PI_AGY_MODE=full omp` to enable the
 
 - `index.ts` — registers the `antigravity-acp` provider (`streamSimple`, `usage`, `rules`, `webSearch`, `generateImage`, dynamic discovery) via OMP's public `pi.registerProvider` API.
 - `src/models.ts` — parses `agy models` output, groups effort-suffixed entries, and declares `PROVIDER_RULES`.
-- `src/acp-client.ts` — zero-dependency stdio NDJSON JSON-RPC 2.0 client for `agy acp`.
+- `src/acp-client.ts` — negotiates `agy acp` capabilities over OMP's ACP transport. Startup excludes default customizations and does not auto-approve native tools.
 - `src/mcp-bridge.ts` — loopback Streamable HTTP MCP server (with token auth and SSE progress keepalives) that parks tool calls across OMP turns.
 - `src/reconcile.ts` — conversation reconciliation, pruning/read-supersede-resilient `session/resume` matching, and bounded `USER_INPUT` `<conversation-checkpoint>` cold replay (keeping untrusted history out of `systemPrompt`).
 - `src/host.ts` — warm ACP session lifecycle (`AGY_CLI_MODEL_API_MAX_RETRIES=0` so OMP owns retries without silent stalls), tool-call parking/resuming, usage/thinking/text streaming.
@@ -90,9 +90,12 @@ Start OMP normally for model-only mode. Run `PI_AGY_MODE=full omp` to enable the
 - `src/image-gen.ts` — OMP `generateImage` hook and `antigravity-acp/agy-image` catalog entry using isolated `generate_image` agent with brain-directory artifact discovery and cleanup.
 - `src/account-switch.ts` — event-driven watcher for external account switches.
 
+OMP controls inference concurrency through `providers.maxInFlightRequests.antigravity-acp`. If you previously set `PI_AGY_MAX_CONCURRENCY`, migrate its value to OMP; the plugin no longer reads it.
+
 ## Tests
 
 ```bash
+bun install --frozen-lockfile
 bun test
 # Linux: real OMP with mock ACP, and an isolated initialize-only handshake with a trusted agy binary.
 OMP_TEST_BINARY="$(command -v omp)" AGY_TEST_BINARY=/usr/bin/agy bun test

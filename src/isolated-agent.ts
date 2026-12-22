@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import {
 	AcpClient,
+	acpCommand,
 	type AcpPromptResponse,
 	type AcpSessionInfo,
 	type AcpSessionUpdate,
@@ -417,15 +418,7 @@ export class IsolatedAgyAgentPool {
 
 		const spawnOpts = detachedSpawnOption();
 		const proc = Bun.spawn(
-			[
-				binary,
-				"acp",
-				"--agent",
-				this.#spec.name,
-				"--gemini-dir",
-				geminiDir,
-				"--dangerously-skip-permissions",
-			],
+			acpCommand(binary, this.#spec.name, geminiDir),
 			{
 				cwd,
 				stdin: "pipe",
@@ -435,7 +428,6 @@ export class IsolatedAgyAgentPool {
 				env: {
 					...process.env,
 					AGY_CLI_DISABLE_AUTO_UPDATE: "1",
-					AGY_CLI_MODEL_API_MAX_RETRIES: process.env.AGY_CLI_MODEL_API_MAX_RETRIES ?? "0",
 				},
 			},
 		);

@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { compactShakeText, shakeCompactFooter } from "@oh-my-pi/pi-utils/shake-text";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -215,10 +216,11 @@ describe("reconcileConversation, elision tolerance & replay/steering", () => {
 	test("matches OMP [shaken ~N tokens] elided text and image omission without false divergence", () => {
 		const original =
 			"Header section.\n" +
-			"Alpha beta gamma delta epsilon zeta eta theta.\n" +
+			"~~~text\nAlpha beta gamma delta epsilon zeta eta theta.\n~~~\n" +
 			"Footer section.";
 		const elided =
-			"Header section.\n[shaken ~42 tokens — recover: read src/a.ts (region 1)]\nFooter section.";
+			"Header section.\n[shaken ~42 tokens — recover: local://42.log (region 1)]\nFooter section.";
+		expect(isTextElisionMatch(original, elided.replace("local://42.log", "read src/a.ts"))).toBe(false);
 		expect(isTextElisionMatch(original, elided)).toBe(true);
 		expect(isTextElisionMatch(original, "Completely different content.")).toBe(false);
 
@@ -248,33 +250,15 @@ describe("reconcileConversation, elision tolerance & replay/steering", () => {
 	});
 
 	test("matches OMP line-compacted prose, shaken/compacted toolCall args, and unpruned compacted toolResults without resetting session", () => {
-		const longLine = `prefix ${"x".repeat(260)} tail`;
-		const origLines = [
-			"## Section 1",
-			"detail line 1",
-			"detail line 2",
-			"detail line 3",
-			"## Section 2",
-			longLine,
-			"middle 1",
-			"middle 2",
-			"Conclusion line.",
-		];
-		const originalProse = origLines.join("\n");
-		const compactedProse = [
-			"## Section 1",
-			"… [3 lines omitted]",
-			"## Section 2",
-			`${longLine.slice(0, 239)}…`,
-			"… [2 lines omitted]",
-			"Conclusion line.",
-			"[… 5 lines compacted (~312 tokens) — recover: local://473.log (region 2)]",
-		].join("\n");
-
+		const body = ["~~~", ...Array.from({length: 80}, (_, i) => `row ${i}: ${"data".repeat(12)}`), "~~~"].join("\n");
+		const originalProse = `intro\n${body}`;
+		const compacted = compactShakeText(body, { footer: n => shakeCompactFooter(n, 900, 1, undefined) });
+		expect(compacted).toBeDefined();
+		const compactedProse = `intro\n${compacted}`;
 		expect(isTextElisionMatch(originalProse, compactedProse)).toBe(true);
-		// Wrong omitted line count must not match.
+		// Edits outside the compacted block must not match.
 		expect(
-			isTextElisionMatch(originalProse, compactedProse.replace("… [3 lines omitted]", "… [2 lines omitted]")),
+			isTextElisionMatch(originalProse, compactedProse.replace("intro", "edited")),
 		).toBe(false);
 		// Modified prose with a fabricated footer must not match.
 		expect(
@@ -285,7 +269,7 @@ describe("reconcileConversation, elision tolerance & replay/steering", () => {
 		).toBe(false);
 
 		// Mixed whole-line [shaken ~...] and compacted block in the same message.
-		const mixedOriginal = ["intro", "old block 1", "old block 2", ...origLines].join("\n");
+		const mixedOriginal = ["intro", "~~~", "old block 1", "old block 2", "~~~", originalProse].join("\n");
 		const mixedCandidate = [
 			"intro",
 			"[shaken ~120 tokens — recover: local://580.log (region 1)]",
@@ -293,14 +277,9 @@ describe("reconcileConversation, elision tolerance & replay/steering", () => {
 		].join("\n");
 		expect(isTextElisionMatch(mixedOriginal, mixedCandidate)).toBe(true);
 
-		const originalArg = "Line A\nLine B\nLine C\nLine D\nLine E";
+		const originalArg = "~~~\nLine A\nLine B\nLine C\nLine D\nLine E\n~~~";
 		const shakenArg = "[shaken ~423 tokens — recover: local://459.log (region 15)]";
-		const compactedArg = [
-			"Line A",
-			"… [3 lines omitted]",
-			"Line E",
-			"[… 3 lines compacted (~90 tokens) — recover: local://570.log (region 4)]",
-		].join("\n");
+		const compactedArg = "[shaken ~20 tokens]";
 
 		const u0 = userMsg("start task", 1);
 		const a0 = assistantMsg(
@@ -667,6 +646,14 @@ describe("reconcileConversation read-supersede & cross-restart structural digest
 
 		const editedCall = assistantMsg([{ type: "toolCall", id: "tc-1", name: "read", arguments: { path: "b.ts" } }], undefined, 2);
 		expect(reconcileConversation([restoredM0, editedCall, restoredTr0, restoredA1, userMsg("follow up", 5)], undefined).kind).toBe("fresh");
+
+		const editedResult = toolResultMsg("tc-1", "read", [{ type: "text", text: "edited contents" }], false, 3);
+		const editedImage = userMsg([{ type: "text", text: "inspect file" }, { type: "image", data: "BBBB", mimeType: "image/png" }], 1);
+		for (const prefix of [[m0, a0, editedResult, a1], [editedImage, a0, tr0, a1]]) {
+			for (const synced of [undefined, snapshotSyncedHistory(originalPrefix)]) {
+				expect(reconcileConversation([...prefix, userMsg("next", 5)], synced).kind).toBe("fresh");
+			}
+		}
 
 		// Real divergence (edited user prompt) MUST NOT match structureDigest
 		const editedM0 = userMsg([{ type: "text", text: "inspect DIFFERENT file" }], 1);

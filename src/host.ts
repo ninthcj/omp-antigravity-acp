@@ -14,6 +14,7 @@ import type {
 } from "@oh-my-pi/pi-ai";
 import {
 	AcpClient,
+	acpCommand,
 	type AcpConfigOption,
 	type AcpSessionParams,
 	type ExistingSessionParams,
@@ -97,7 +98,7 @@ const DEFAULT_CANCEL_TIMEOUT_MS = 5_000;
 const DEFAULT_IDLE_STOP_MS = 10 * 60_000;
 const AGY_MCP_HARD_DEADLINE_MS = 180_000;
 
-const MCP_TOOL_TITLE_RE = /\bmcp_(?:omp(?:_[a-f0-9]+)?|ide-tools)_(\S+)/;
+const MCP_TOOL_TITLE_RE = /\bmcp_(?:omp(?:_[a-f0-9]+)*|ide-tools)_(\S+)/;
 
 const PARTIAL_WARNING_TAIL_RE = /(?:^|\n)[^\S\n]*\u26A0[^\n]*\s*$/;
 const LEADING_WARNING_BANNER_RE = /^\s*\u26A0/;
@@ -110,6 +111,7 @@ const API_ERROR_SUFFIX_RE = /^\d*$|^\d+\)(?::.*)?$/;
 export type CostCalculator = (model: Model<Api>, usage: AssistantMessage["usage"]) => unknown;
 
 export interface AcpClientLike {
+	readonly promptCapabilities?: { image: boolean; audio: boolean };
 	initialize(): Promise<Record<string, unknown>>;
 	newSession(params: AcpSessionParams): Promise<AcpSessionInfo>;
 	resumeSession?(params: ExistingSessionParams): Promise<AcpSessionInfo>;
@@ -192,11 +194,12 @@ export interface AgyAcpHostOptions {
 }
 
 const MAX_TRACKED_CONVERSATION_TAILS = 512;
+const MAX_TRACKED_SYNCED_SNAPSHOTS = 16;
 
 type ConversationTailState =
 	| { state: "inflight" }
 	| { state: "dirty" }
-	| { state: "committed"; digest: string };
+	| { state: "committed"; digest: string; synced?: SyncedHistoryState };
 
 /**
  * Tracks the latest committed transcript digest (or in-flight/dirty status) of active
@@ -205,19 +208,34 @@ type ConversationTailState =
  */
 export class ConversationTailTracker {
 	readonly #entries = new Map<string, ConversationTailState>();
+	readonly #syncedOrder: string[] = [];
 
 	markInFlight(conversationId: string): void {
 		if (!conversationId) return;
+		this.#dropSyncedRef(conversationId);
 		this.#set(conversationId, { state: "inflight" });
 	}
 
-	markCommitted(conversationId: string, digest: string): void {
+	markCommitted(conversationId: string, digest: string, synced?: SyncedHistoryState): void {
 		if (!conversationId || !digest) return;
-		this.#set(conversationId, { state: "committed", digest });
+		this.#dropSyncedRef(conversationId);
+		this.#set(conversationId, { state: "committed", digest, ...(synced ? { synced } : {}) });
+		if (synced) {
+			this.#syncedOrder.push(conversationId);
+			while (this.#syncedOrder.length > MAX_TRACKED_SYNCED_SNAPSHOTS) {
+				const oldestId = this.#syncedOrder.shift();
+				if (!oldestId) break;
+				const entry = this.#entries.get(oldestId);
+				if (entry?.state === "committed" && entry.synced) {
+					entry.synced = undefined;
+				}
+			}
+		}
 	}
 
 	markDirty(conversationId: string): void {
 		if (!conversationId) return;
+		this.#dropSyncedRef(conversationId);
 		this.#set(conversationId, { state: "dirty" });
 	}
 
@@ -233,8 +251,20 @@ export class ConversationTailTracker {
 		return entry.state === "committed" && entry.digest === digest;
 	}
 
+	getCommittedSynced(conversationId: string, digest: string): SyncedHistoryState | undefined {
+		const entry = this.#entries.get(conversationId);
+		if (entry?.state === "committed" && entry.digest === digest) return entry.synced;
+		return undefined;
+	}
+
 	clear(): void {
 		this.#entries.clear();
+		this.#syncedOrder.length = 0;
+	}
+
+	#dropSyncedRef(conversationId: string): void {
+		const idx = this.#syncedOrder.indexOf(conversationId);
+		if (idx >= 0) this.#syncedOrder.splice(idx, 1);
 	}
 
 	#set(conversationId: string, value: ConversationTailState): void {
@@ -244,6 +274,7 @@ export class ConversationTailTracker {
 			const oldest = this.#entries.keys().next().value;
 			if (!oldest) break;
 			this.#entries.delete(oldest);
+			this.#dropSyncedRef(oldest);
 		}
 	}
 }
@@ -383,11 +414,9 @@ type ValidateJsonSchemaValueFn = (
 let toolWireSchemaFn: ToolWireSchemaFn | undefined;
 let normalizeSchemaForMcpFn: NormalizeSchemaForMcpFn | undefined;
 let validateJsonSchemaValueFn: ValidateJsonSchemaValueFn | undefined;
-let piAiSchemaHelpersLoaded = false;
+let hostHelpers: Promise<void> | undefined;
 
-async function ensurePiAiSchemaHelpers(): Promise<void> {
-	if (piAiSchemaHelpersLoaded) return;
-	piAiSchemaHelpersLoaded = true;
+async function loadSchemaHelpers(): Promise<void> {
 	try {
 		const mod = (await import("@oh-my-pi/pi-ai")) as Record<string, unknown>;
 		if (typeof mod.toolWireSchema === "function") toolWireSchemaFn = mod.toolWireSchema as ToolWireSchemaFn;
@@ -555,6 +584,9 @@ export function applyAcpUsageToOutput(
 }
 
 export class StepWriter {
+	static lifecycle?: typeof import("@oh-my-pi/pi-ai/providers/assistant-stream");
+	readonly #started = performance.now();
+	#firstToken?: number;
 	readonly output: AssistantMessage;
 	readonly #stream: AssistantMessageEventStream;
 	readonly #model: Model<Api>;
@@ -574,7 +606,7 @@ export class StepWriter {
 		this.#stream = stream;
 		this.#model = model;
 		this.#calculateCost = calculateCostFn;
-		this.output = {
+		this.output = StepWriter.lifecycle?.createInitialAssistantMessage(model.api, model.provider, model.id) ?? {
 			role: "assistant",
 			content: [],
 			api: model.api,
@@ -604,6 +636,7 @@ export class StepWriter {
 
 	thinking(delta: string): void {
 		if (this.#hideThinking || !delta || this.#ended) return;
+		this.#firstToken ??= performance.now();
 		this.#closeText();
 		if (this.#thinkingIndex === undefined) {
 			this.output.content.push({ type: "thinking", thinking: "" });
@@ -627,6 +660,7 @@ export class StepWriter {
 
 	text(delta: string): void {
 		if (!delta || this.#ended) return;
+		this.#firstToken ??= performance.now();
 		this.#closeThinking();
 		if (this.#textIndex === undefined) {
 			this.output.content.push({ type: "text", text: "" });
@@ -650,6 +684,7 @@ export class StepWriter {
 
 	toolCall(call: ToolCall): void {
 		if (this.#ended) return;
+		this.#firstToken ??= performance.now();
 		this.#closeThinking();
 		this.#closeText();
 		this.output.content.push(call);
@@ -686,8 +721,34 @@ export class StepWriter {
 			// OMP serializes external provider state but its static union lists only bundled providers.
 			Object.assign(this.output, { providerPayload });
 		}
+		if (StepWriter.lifecycle) {
+			StepWriter.lifecycle.finishStream(this.#stream, this.output, reason, this.#started, this.#firstToken);
+			return;
+		}
 		this.#stream.push({ type: "done", reason, message: this.output });
 		this.#stream.end(this.output);
+	}
+
+	static finalize?: typeof import("@oh-my-pi/pi-ai/error").finalize;
+
+	async failFrom(error: unknown, signal?: AbortSignal, aborted = false, hint?: string): Promise<void> {
+		if (this.done) return;
+		const cause = !aborted && isAccountBlockedError(error)
+			? toAgyProviderError(error instanceof Error ? error.message : String(error)) : error;
+		const status = aborted ? undefined : extractErrorHttpStatus(cause);
+		const fallback = cause instanceof Error ? cause.message : String(cause);
+		const { api, provider, id: model } = this.#model;
+		// Map ACP status data before OMP decides auth, retry and quota flags.
+		const normalized = status === undefined ? cause : Object.assign(new Error(fallback, { cause }), { status });
+		const result = await StepWriter.finalize?.(normalized, { api, provider, model, signal }).catch(() => undefined);
+		if (this.done) return;
+		if (result) {
+			this.output.errorId = result.id;
+			if (result.modelScoped) this.output.errorModelScoped = true;
+		}
+		const reason = aborted || signal?.aborted ? "aborted" : result?.stopReason ?? "error";
+		const message = result?.message ?? fallback;
+		this.fail(reason, hint ? `${message} ${hint}` : message, reason === "aborted" ? undefined : result?.status ?? status);
 	}
 
 	fail(reason: "error" | "aborted", errorMessage: string, errorStatus?: number): void {
@@ -699,6 +760,13 @@ export class StepWriter {
 		this.output.errorMessage = errorMessage;
 		if (errorStatus !== undefined) {
 			this.output.errorStatus = errorStatus;
+		}
+		if (StepWriter.lifecycle && this.output.errorId !== undefined) {
+			StepWriter.lifecycle.failStream(this.#stream, this.output, {
+				id: this.output.errorId, status: errorStatus, stopReason: reason, message: errorMessage,
+				modelScoped: this.output.errorModelScoped === true,
+			}, this.#started, this.#firstToken);
+			return;
 		}
 		this.#stream.push({ type: "error", reason, error: this.output });
 		this.#stream.end(this.output);
@@ -791,15 +859,7 @@ async function defaultStartTransport(params: StartTransportParams): Promise<AgyT
 	try {
 		const spawnOpts = detachedSpawnOption();
 		const proc = Bun.spawn(
-			[
-				params.binary,
-				"acp",
-				"--agent",
-				AGENT_NAME,
-				"--gemini-dir",
-				params.geminiDir,
-				"--dangerously-skip-permissions",
-			],
+			acpCommand(params.binary, AGENT_NAME, params.geminiDir),
 			{
 				cwd: params.cwd,
 				stdin: "pipe",
@@ -809,12 +869,6 @@ async function defaultStartTransport(params: StartTransportParams): Promise<AgyT
 				env: {
 					...process.env,
 					AGY_CLI_DISABLE_AUTO_UPDATE: "1",
-					// Defer agy's internal ~100K checkpoint compaction so OMP owns context compaction
-					// and agy never injects its own internal compaction summary harness mid-session.
-					AGY_CLI_AUTO_COMPACT_OVERRIDE: process.env.AGY_CLI_AUTO_COMPACT_OVERRIDE ?? "95%",
-					// Let OMP own API retries/backoff/UI status; agy 1.5.25+ retries silently up to
-					// 8 times (~170s with zero ACP output), making 429/transient errors look hung.
-					AGY_CLI_MODEL_API_MAX_RETRIES: process.env.AGY_CLI_MODEL_API_MAX_RETRIES ?? "0",
 				},
 			},
 		);
@@ -1056,11 +1110,11 @@ export class AgyAcpHost {
 	): Promise<void> {
 		const writer = new StepWriter(model, stream, this.#calculateCost, options?.hideThinkingSummary);
 		if (this.#disposed) {
-			writer.fail("error", "Antigravity CLI host has been disposed");
+			await writer.failFrom(new Error("Antigravity CLI host has been disposed"), options?.signal);
 			return;
 		}
 		if (this.#activeRequest) {
-			writer.fail("error", "Antigravity CLI is already running a request for this session");
+			await writer.failFrom(new Error("Antigravity CLI is already running a request for this session"), options?.signal);
 			return;
 		}
 
@@ -1091,7 +1145,7 @@ export class AgyAcpHost {
 		try {
 			if (signal?.aborted) onAbort();
 			req.controller.signal.throwIfAborted();
-			await ensurePiAiSchemaHelpers();
+			await (hostHelpers ??= loadSchemaHelpers());
 
 			const opts = options as
 				| (SimpleStreamOptions & { cwd?: string; toolChoice?: unknown; parentSessionId?: string })
@@ -1109,7 +1163,9 @@ export class AgyAcpHost {
 			const systemPrompt = resolveEffectiveSystemPrompt(rawSystemPrompt, toolChoice, tools);
 			const systemKey = systemPrompt;
 
-			let plan = reconcileConversation(context.messages, this.#synced);
+			const lookupCommittedSynced = (convId: string, digest: string) =>
+				this.#conversationTailTracker.getCommittedSynced(convId, digest);
+			let plan = reconcileConversation(context.messages, this.#synced, lookupCommittedSynced);
 			// A watched live session stays bound until its account-change event retires the transport.
 			const watchedAccount = this.#unsubscribeAccount && plan.kind === "resume" &&
 				this.#session?.loaded && this.#session.systemKey === systemKey && this.#session.model === model.id &&
@@ -1148,16 +1204,16 @@ export class AgyAcpHost {
 			if (
 				plan.kind === "resume" &&
 				(!this.#session ||
+					toolChoice === "none" ||
 					credentialChanged ||
 					parkedIncompatible ||
 					(plan.toolResults.length > 0 && !this.#parked))
 			) {
-				plan = reconcileConversation(context.messages, undefined);
+				plan = reconcileConversation(context.messages, undefined, lookupCommittedSynced);
 			}
 			let shouldForkSession = false;
 			if (plan.kind === "resume_session") {
 				const hardDisqualified =
-					toolChoice === "none" ||
 					credentialChanged ||
 					this.#poisonedSessionIds.has(plan.conversationId) ||
 					(this.#synced !== undefined && this.#session?.id === plan.conversationId) ||
@@ -1175,7 +1231,8 @@ export class AgyAcpHost {
 						plan.ownerSessionId === undefined &&
 						(parentSessionId !== undefined ||
 							(typeof requestSessionId === "string" && requestSessionId.includes(":side:")));
-					shouldForkSession = this.#ephemeral || differentOwner || legacySideOrParent;
+					shouldForkSession =
+						this.#ephemeral || toolChoice === "none" || differentOwner || legacySideOrParent;
 					if (
 						shouldForkSession &&
 						!this.#conversationTailTracker.canForkAt(plan.conversationId, plan.digest)
@@ -1209,7 +1266,11 @@ export class AgyAcpHost {
 				}
 			} else if (plan.kind === "resume_session") {
 				if (shouldForkSession) {
-					sessionIdToFork = plan.conversationId;
+					if (!this.#conversationTailTracker.canForkAt(plan.conversationId, plan.digest)) {
+						plan = { kind: "fresh", replay: [...context.messages] };
+					} else {
+						sessionIdToFork = plan.conversationId;
+					}
 				} else {
 					sessionIdToLoad = plan.conversationId;
 				}
@@ -1225,12 +1286,18 @@ export class AgyAcpHost {
 				}
 			}
 
+			const capabilities = this.#requireTransport().transport.client.promptCapabilities;
+			const media = {
+				image: (model.input?.includes("image") ?? true) && capabilities?.image !== false,
+				audio: !!model.input?.includes("audio") && capabilities?.audio === true,
+			};
 			let freshPromptBlocks: AcpPromptBlock[] | undefined;
 
 			if (plan.kind === "fresh") {
 				// A replay is conversation history, never a system instruction.
 				const replay = buildReplayPromptBlocks(plan.replay, this.#maxReplayBytes, {
 					requireFullHistory: this.#ephemeral || toolChoice === "none",
+					media,
 				});
 				if (replay.omittedBytes > 0) console.warn(`[antigravity-acp] Cold replay omitted ${replay.omittedBytes} bytes to fit the ACP input budget. The local transcript is unchanged.`);
 				freshPromptBlocks = replay.blocks;
@@ -1256,10 +1323,10 @@ export class AgyAcpHost {
 
 				if (parked?.state === "detached") {
 					this.#takeParked();
-					this.#sendPrompt(buildToolContinuation(plan.toolResults, plan.input, true).prompt);
+					this.#sendPrompt(buildToolContinuation(plan.toolResults, plan.input, true, media).prompt);
 				} else {
 					for (const item of parked?.calls ?? []) item.expiry.cancel();
-					const { replies, prompt: steeringBlocks } = buildToolContinuation(plan.toolResults, plan.input);
+					const { replies, prompt: steeringBlocks } = buildToolContinuation(plan.toolResults, plan.input, false, media);
 					if (steeringBlocks.length > 0) {
 						const priorPrompt = this.#activePrompt;
 						this.#sendPrompt(steeringBlocks);
@@ -1290,7 +1357,7 @@ export class AgyAcpHost {
 					}
 				}
 			} else if (plan.kind === "resume_session") {
-				const inputBlocks = plan.input.flatMap(m => contentToPromptBlocks(m.content));
+				const inputBlocks = plan.input.flatMap(m => contentToPromptBlocks(m.content, media));
 				if (inputBlocks.length === 0) {
 					throw new Error("Antigravity CLI has nothing new to send for this request");
 				}
@@ -1311,21 +1378,15 @@ export class AgyAcpHost {
 				: error instanceof Error
 					? error
 					: new Error(String(error));
-			const err =
-				!req.aborted && !isAbortError(rawErr) && isAccountBlockedError(rawErr)
-					? toAgyProviderError(rawErr.message)
-					: rawErr;
 			if (!writer.done) {
-				const aborted = req.aborted || isAbortError(err);
-				const errorStatus = aborted ? undefined : extractErrorHttpStatus(err);
-				let message = err.message;
+				const aborted = req.aborted || isAbortError(rawErr);
+				let hint: string | undefined;
 				const cutoff = this.#accountMonitor?.lastPreviousAccountObservedAt;
-				if (errorStatus === 401 && cutoff && this.#findExternalStaleAcp) {
+				if (!aborted && cutoff && this.#findExternalStaleAcp && extractErrorHttpStatus(rawErr) === 401) {
 					const stale = await this.#findExternalStaleAcp(cutoff).catch(() => []);
-					const hint = formatStaleExternalAgyAcpHint(stale);
-					if (hint) message = `${message} ${hint}`;
+					hint = formatStaleExternalAgyAcpHint(stale);
 				}
-				writer.fail(aborted ? "aborted" : "error", message, errorStatus);
+				await writer.failFrom(rawErr, signal, aborted, hint);
 			}
 		} finally {
 			signal?.removeEventListener("abort", onAbort);
@@ -1931,7 +1992,10 @@ export class AgyAcpHost {
 		const combined = (this.#bufferedWarning?.text ?? "") + chunk;
 		this.#bufferedWarning = undefined;
 
-		const apiErrMatch = API_ERROR_RE.exec(combined);
+		// A chunk boundary isn't a line boundary. Only agy's marked retry banner
+		// can interrupt the turn; quoted API errors are ordinary model content.
+		const apiErrMatch = kind === "text" && /(?:^|\n)[^\S\n]*\u26A0/.test(combined)
+			? API_ERROR_RE.exec(combined) : null;
 		if (apiErrMatch?.[1]) {
 			const err = toProviderError(apiErrMatch[1]);
 			const finishErr = () => this.#fail(err);
@@ -2026,7 +2090,7 @@ export class AgyAcpHost {
 		const stopReason = res.stopReason === "max_tokens" ? "length" : "stop";
 		const accountHash = this.#currentAccountHash();
 		if (sessionId) {
-			this.#conversationTailTracker.markCommitted(sessionId, digest);
+			this.#conversationTailTracker.markCommitted(sessionId, digest, !this.#ephemeral ? snapshot : undefined);
 		}
 		req.writer.finish(
 			stopReason,

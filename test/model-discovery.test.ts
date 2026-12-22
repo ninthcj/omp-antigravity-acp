@@ -37,6 +37,44 @@ test("bundled metadata cannot widen the live effort roster", () => {
 
 const model = { id: "chat", thinking: { defaultLevel: "high" } };
 
+test("catalog max stays distinct from xhigh and thinking-only SKUs keep their wire identity", () => {
+	const models = parseAgyModelsOutput([
+		"chat-MAX\tChat (Max)", "chat-xhigh\tChat (XHigh)", "chat-none\tChat (None)",
+		"chat-thinking\tChat (Thinking)",
+	].join("\n"));
+	expect(models.map(m => m.id)).toEqual(["chat", "chat-thinking"]);
+	expect(models[0]?.name).toBe("Chat");
+	expect(models[0]?.thinking).toMatchObject({ minLevel: "xhigh", maxLevel: "max", efforts: ["xhigh", "max"] });
+});
+
+test("a disabled-only variant does not inherit bundled efforts", () => {
+	const thinking = parseAgyModelsOutput("chat-high\tChat")[0]!.thinking;
+	const [disabled, bare] = parseAgyModelsOutput("chat-none\tChat (None)\nother\tOther", () => ({ reasoning: true, thinking }));
+	expect(disabled).toMatchObject({ id: "chat", name: "Chat", reasoning: false });
+	expect(disabled?.thinking).toBeUndefined();
+	expect(bare?.thinking).toEqual(thinking);
+});
+
+for (const suffixed of [false, true]) {
+	test(`exact max and disabled aliases preserve raw ${suffixed ? "model IDs" : "thought_level values"}`, async () => {
+		const wire = (level: string) => suffixed ? `chat-${level}` : level;
+		const id = suffixed ? "model" : "thought_level";
+		const options = ["xhigh", "MAX", "None"].map(level => ({ value: wire(level) }));
+		const config = new AgySessionConfig([
+			...(suffixed ? [] : [{ id: "model", currentValue: "chat", options: [{ value: "chat" }] }]),
+			{ id, currentValue: wire("xhigh"), options },
+		]);
+		const calls: string[] = [];
+		for (const level of ["max", null, "off", "xhigh", "none"]) {
+			await config.select(model, level, async (key, value) => {
+				calls.push(`${key}:${value}`);
+				return {};
+			});
+		}
+		expect(calls).toEqual(["MAX", "None", "xhigh", "None"].map(level => `${id}:${wire(level)}`));
+	});
+}
+
 for (const [choices, lowest] of [
 	[["high", "minimal", "off", "low"], "off"],
 	[["high", "low", "minimal"], "minimal"],

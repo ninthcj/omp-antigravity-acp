@@ -378,6 +378,25 @@ describe("AgyAcpHost integration suite (8 failure modes)", () => {
 		}
 	});
 
+	for (const chunks of [["\u26a0\ufe0f 请先备份。"], ["quote API error (attempt 1): 429"], ["quote ", "API error (attempt 1): 429"]]) {
+		test(`ordinary prose survives ${chunks.length} chunks: ${chunks[0]}`, async () => {
+			const { startTransport } = createMockTransportFactory({
+				onPrompt(transport, call) {
+					for (const text of chunks) transport.emitUpdate(call.sessionId, {
+						sessionUpdate: "agent_message_chunk", content: { type: "text", text },
+					});
+					call.resolve({ stopReason: "end_turn" });
+				},
+			});
+			const host = new AgyAcpHost({ startTransport, disableAccountWatch: true });
+			try {
+				const result = await runStep(host, { messages: [userMsg("example")] });
+				expect(result.stopReason).toBe("stop");
+				expect(result.content).toMatchObject([{ type: "text", text: chunks.join("") }]);
+			} finally { await host.dispose(); }
+		});
+	}
+
 	test("1. intercepts split ⚠️ API error / 429 mid-stream without leaking warning banner", async () => {
 		const clock = new VirtualClock();
 		const { startTransport, transports } = createMockTransportFactory({
@@ -1290,7 +1309,7 @@ describe("AgyAcpHost integration suite (8 failure modes)", () => {
 			expect(mainHost.conversationId).toBeDefined();
 
 			// Ephemeral side-channel request (e.g. compaction:handoff / composer-prediction / recap)
-			// carrying main session messages MUST NOT call session/resume on mainHost's conversationId!
+			// with toolChoice="none" forks mainHost's conversationId (never session/resume!) and sends only the new prompt.
 			const handoffReq = userMsg("Write a handoff document\n<output>\n## Goal\n</output>", 2);
 			const ephRes = await runStep(
 				ephemeralHost,
@@ -1300,11 +1319,13 @@ describe("AgyAcpHost integration suite (8 failure modes)", () => {
 			expect(ephRes.stopReason).toBe("stop");
 			expect((ephRes as unknown as { providerPayload?: unknown }).providerPayload).toBeUndefined();
 			expect(transports[1]?.loadSessionCalls.length).toBe(0);
-			expect(transports[1]?.newSessionCalls.length).toBe(1);
-			expect(transports[1]?.newSessionCalls[0]?.systemPrompt).not.toContain("Implement slice 2");
-			expect(JSON.stringify(transports[1]?.prompts[0]?.prompt)).toContain("Implement slice 2");
+			expect(transports[1]?.forkSessionCalls.length).toBe(1);
+			expect(transports[1]?.forkSessionCalls[0]?.sessionId).toBe(mainHost.conversationId);
+			expect(transports[1]?.newSessionCalls.length).toBe(0);
+			expect(JSON.stringify(transports[1]?.prompts[0]?.prompt)).toContain("Write a handoff document");
+			expect(JSON.stringify(transports[1]?.prompts[0]?.prompt)).not.toContain("<conversation-checkpoint>");
 
-			// Even a non-ephemeral host receiving toolChoice="none" MUST NOT session/resume an existing conversation
+			// Even a non-ephemeral host receiving toolChoice="none" MUST fork (never session/resume) an existing conversation
 			const recapReq = userMsg("Recap this session", 3);
 			const recapRes = await runStep(
 				toolChoiceNoneHost,
@@ -1313,7 +1334,8 @@ describe("AgyAcpHost integration suite (8 failure modes)", () => {
 			);
 			expect(recapRes.stopReason).toBe("stop");
 			expect(transports[2]?.loadSessionCalls.length).toBe(0);
-			expect(transports[2]?.newSessionCalls.length).toBe(1);
+			expect(transports[2]?.forkSessionCalls.length).toBe(1);
+			expect(transports[2]?.newSessionCalls.length).toBe(0);
 		} finally {
 			await mainHost.dispose();
 			await ephemeralHost.dispose();
@@ -1555,6 +1577,137 @@ describe("AgyAcpHost integration suite (8 failure modes)", () => {
 		}
 	});
 
+	test("12d. handoff (toolChoice='none') forks parent even after partial shake on >180KB history, and falls back on tampered history", async () => {
+		const clock = new VirtualClock();
+		const tracker = new ConversationTailTracker();
+		let stepNum = 0;
+		const { startTransport, transports } = createMockTransportFactory({
+			async onPrompt(transport, call) {
+				stepNum++;
+				if (stepNum === 1) {
+					transport.emitUpdate(call.sessionId, {
+						sessionUpdate: "tool_call",
+						title: "mcp_omp_read",
+					});
+					await transport.callTool("read", { path: "big.txt" }, call.sessionId);
+					transport.emitUpdate(call.sessionId, {
+						sessionUpdate: "agent_message_chunk",
+						content: { type: "text", text: "Analyzed big.txt" },
+					});
+					call.resolve({ stopReason: "end_turn" });
+					return;
+				}
+				transport.emitUpdate(call.sessionId, {
+					sessionUpdate: "agent_message_chunk",
+					content: { type: "text", text: "## Handoff\nCompleted analysis." },
+				});
+				call.resolve({ stopReason: "end_turn" });
+			},
+		});
+
+		const mainHost = new AgyAcpHost({
+			startTransport,
+			schedule: clock.schedule,
+			disableAccountWatch: true,
+			conversationTailTracker: tracker,
+		});
+		const handoffHost = new AgyAcpHost({
+			startTransport,
+			schedule: clock.schedule,
+			disableAccountWatch: true,
+			ephemeral: true,
+			conversationTailTracker: tracker,
+		});
+		const tamperedHost = new AgyAcpHost({
+			startTransport,
+			schedule: clock.schedule,
+			disableAccountWatch: true,
+			ephemeral: true,
+			conversationTailTracker: tracker,
+		});
+
+		try {
+			const readTool = { name: "read", description: "read", parameters: { type: "object" } as never };
+			const u1 = userMsg("Inspect big.txt", 1);
+			const aTool = await runStep(
+				mainHost,
+				{ systemPrompt: ["main sys"], messages: [u1], tools: [readTool] },
+				{ sessionId: "omp-main" },
+			);
+			const toolCall = aTool.content.find(c => c.type === "toolCall");
+			expect(toolCall).toBeDefined();
+
+			// Multi-turn history totalling >195KB (each individual turn stays under 180KB, but cold replay exceeds 180KB)
+			const tr1: ToolResultMessage = {
+				role: "toolResult",
+				toolCallId: toolCall!.id,
+				toolName: "read",
+				content: [{ type: "text", text: "line-data-".repeat(500) }],
+				isError: false,
+				timestamp: 2,
+			};
+			const a2 = await runStep(
+				mainHost,
+				{ systemPrompt: ["main sys"], messages: [u1, aTool, tr1], tools: [readTool] },
+				{ sessionId: "omp-main" },
+			);
+			expect(a2.stopReason).toBe("stop");
+			const u2 = userMsg("More context " + "y".repeat(95_000), 3);
+			const a3 = await runStep(
+				mainHost,
+				{ systemPrompt: ["main sys"], messages: [u1, aTool, tr1, a2, u2], tools: [readTool] },
+				{ sessionId: "omp-main" },
+			);
+			expect(a3.stopReason).toBe("stop");
+			const u3 = userMsg("Final context " + "z".repeat(95_000), 4);
+			const a4 = await runStep(
+				mainHost,
+				{ systemPrompt: ["main sys"], messages: [u1, aTool, tr1, a2, u2, a3, u3], tools: [readTool] },
+				{ sessionId: "omp-main" },
+			);
+			expect(a4.stopReason).toBe("stop");
+			const mainConvId = mainHost.conversationId!;
+			expect(mainConvId).toBeDefined();
+
+			// Simulate OMP shake compacting the tool result in-place (real OMP compacted footer, no prunedAt)
+			const shakenTr1: ToolResultMessage = {
+				...tr1,
+				content: [{ type: "text", text: "line-data-...\n[… 120 lines compacted (~4000 tokens)]" }],
+			};
+			const handoffReq = userMsg("Write a concise handoff document.", 5);
+			const handoffRes = await runStep(
+				handoffHost,
+				{ systemPrompt: ["main sys"], messages: [u1, aTool, shakenTr1, a2, u2, a3, u3, a4, handoffReq], tools: [readTool] },
+				{ sessionId: "omp-main:side:1", toolChoice: "none" } as Parameters<AgyAcpHost["step"]>[2],
+			);
+			expect(handoffRes.stopReason).toBe("stop");
+			expect((handoffRes as unknown as { providerPayload?: unknown }).providerPayload).toBeUndefined();
+			expect(transports[1]?.forkSessionCalls.length).toBe(1);
+			expect(transports[1]?.forkSessionCalls[0]?.sessionId).toBe(mainConvId);
+			expect(transports[1]?.loadSessionCalls.length).toBe(0);
+			expect(transports[1]?.newSessionCalls.length).toBe(0);
+			expect(JSON.stringify(transports[1]?.prompts[0]?.prompt)).toContain("Write a concise handoff document.");
+			expect(JSON.stringify(transports[1]?.prompts[0]?.prompt)).not.toContain("<conversation-checkpoint>");
+			const forkId = transports[1]!.prompts[0]!.sessionId;
+			expect(transports[1]?.closeSessionCalls).toContain(forkId);
+
+			// Tampered user message in history must NOT fork; falls back to fresh replay (and rejects >180KB)
+			const tamperedU1 = userMsg("Tampered prompt", 1);
+			const tamperedRes = await runStep(
+				tamperedHost,
+				{ systemPrompt: ["main sys"], messages: [tamperedU1, aTool, tr1, a2, u2, a3, u3, a4, handoffReq], tools: [readTool] },
+				{ sessionId: "omp-main:side:2", toolChoice: "none" } as Parameters<AgyAcpHost["step"]>[2],
+			);
+			expect(tamperedRes.stopReason).toBe("error");
+			expect(tamperedRes.errorMessage).toMatch(/context too large/i);
+			expect(transports[2]?.forkSessionCalls.length ?? 0).toBe(0);
+		} finally {
+			await mainHost.dispose();
+			await handoffHost.dispose();
+			await tamperedHost.dispose();
+		}
+	});
+
 	test("13. guards session/fork against in-flight/parked or advanced parents, and falls back to fresh replay on fork error without dropping healthy transport", async () => {
 		const clock = new VirtualClock();
 		const tracker = new ConversationTailTracker();
@@ -1735,13 +1888,15 @@ describe("AgyAcpHost integration suite (8 failure modes)", () => {
 				parameters: { type: "object", properties: { message: { type: "string" } }, required: ["message"] },
 			},
 		] as unknown as Context["tools"];
-		const longArg = "Line 1\nLine 2\nLine 3\nLine 4\nLine 5";
+		const longArg = "~~~\nLine 1\nLine 2\nLine 3\nLine 4\nLine 5\n~~~";
 		const longReply = [
+			"~~~",
 			"## Summary",
 			"detail A",
 			"detail B",
 			"detail C",
 			"Conclusion.",
+			"~~~",
 		].join("\n");
 
 		let promptIdx = 0;
@@ -1836,7 +1991,7 @@ describe("AgyAcpHost integration suite (8 failure modes)", () => {
 				content: [
 					{
 						type: "text",
-						text: "## Summary\n… [3 lines omitted]\nConclusion.\n[… 3 lines compacted (~50 tokens) — recover: local://473.log (region 2)]",
+						text: "[shaken ~50 tokens — recover: local://473.log (region 2)]",
 					},
 				],
 			} as unknown as Message;

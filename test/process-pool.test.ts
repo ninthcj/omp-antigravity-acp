@@ -696,6 +696,27 @@ describe("request-local refusals and shared process retirement", () => {
 		}
 	});
 
+	test("exclusive routes reject competing attaches and close late creations", async () => {
+		const { records, spawnProcess } = createMockProcessFactory();
+		const pool = new AgyProcessPool({ spawnProcess, disableAccountWatch: true });
+		const acquire = () => pool.acquire({ binary: "fixture", geminiDir: "/tmp", cwd: "/tmp", tools: [],
+			signal: new AbortController().signal, onUpdate() {}, onDisconnect() {}, onCall: async () => ({ content: [] }) });
+		try {
+			const a = await acquire(), b = await acquire();
+			const { sessionId } = await a.client.newSession({ cwd: "/tmp" });
+			await expect(b.client.resumeSession!({ sessionId, cwd: "/tmp" })).rejects.toThrow("already in use");
+			await b.client.cancel({ sessionId });
+			await b.client.closeSession({ sessionId });
+			const late = b.client.newSession({ cwd: "/tmp" });
+			b.close();
+			await expect(late).rejects.toThrow("lease closed");
+			expect(records[0]!.resumeSessions).toEqual([]);
+			expect(records[0]!.cancelledSessions).toEqual([]);
+			expect(records[0]!.closedSessions).toEqual([records[0]!.newSessions[1]!]);
+			a.close();
+		} finally { pool.dispose(); }
+	});
+
 	test("an unrelated 429 never detaches a tool waiting for OMP or replays its result", async () => {
 		const { records, spawnProcess } = createMockProcessFactory();
 		const pool = new AgyProcessPool({ spawnProcess, disableAccountWatch: true });

@@ -58,7 +58,9 @@ for (const key of ["OMP_TEST_STABLE_ROOT", "OMP_TEST_MAIN_ROOT"]) {
 			paths: {
 				"@oh-my-pi/pi-catalog/*": [path.join(root, "packages/catalog/src/*")],
 				"@oh-my-pi/pi-ai/error": [path.join(root, "packages/ai/src/error/index.ts")],
-				"@oh-my-pi/pi-*": [path.join(root, "packages/*")],
+				"@oh-my-pi/pi-ai/*": [path.join(root, "packages/ai/src/*")],
+				"@oh-my-pi/pi-utils/*": [path.join(root, "packages/utils/src/*")],
+				"@oh-my-pi/pi-*": [path.join(root, "packages/*/src/index.ts"), path.join(root, "packages/*")],
 				"@oh-my-pi/*": [path.join(root, "packages/*")],
 			},
 		};

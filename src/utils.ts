@@ -56,6 +56,12 @@ export async function raceWithSignal<T>(promise: Promise<T>, signal?: AbortSigna
 	}
 }
 
+type HostTimeout = typeof import("@oh-my-pi/pi-utils/async").withTimeout;
+let hostTimeout: HostTimeout | undefined;
+export function setHostTimeout(timeout: HostTimeout): void {
+	hostTimeout = timeout;
+}
+
 export async function withTimeout<T>(
 	promise: Promise<T>,
 	ms: number,
@@ -63,6 +69,7 @@ export async function withTimeout<T>(
 	options?: { signal?: AbortSignal; schedule?: TimerScheduler },
 ): Promise<T> {
 	const schedule = options?.schedule ?? defaultScheduler;
+	if (hostTimeout && schedule === defaultScheduler) return hostTimeout(promise, ms, message, options?.signal);
 	const { promise: timeoutPromise, reject } = Promise.withResolvers<never>();
 	const timer = schedule(ms, () => reject(new Error(message)));
 	try {
@@ -143,9 +150,6 @@ export const RATE_LIMIT_RE =
 export const AUTH_ERROR_RE =
 	/\b(401|403|unauthorized|unauthenticated|invalid_grant|token\s+expired|not\s+logged\s+in(?:to\s+antigravity)?)\b/i;
 
-const WARNING_LINK_LINE_RE =
-	/^\s*(?:(?:submit appeal|verify account|appeal|learn more|verification|details)\s*:\s*)?https?:\/\/\S+\s*$/i;
-
 export function extractAgyWarningBanner(text: string): string | undefined {
 	const match = TRAILING_WARNING_RE.exec(text);
 	const body = match?.[1]?.trim();
@@ -155,18 +159,6 @@ export function extractAgyWarningBanner(text: string): string | undefined {
 		RATE_LIMIT_RE.test(body) ||
 		AUTH_ERROR_RE.test(body) ||
 		API_ERROR_RE.test(body)
-	) {
-		return body;
-	}
-	const lines = body
-		.split(/\r?\n/)
-		.map(l => l.trim())
-		.filter(l => l.length > 0);
-	if (lines.length <= 1) return body;
-	if (
-		body.length <= 600 &&
-		lines.length <= 4 &&
-		lines.slice(1).every(line => WARNING_LINK_LINE_RE.test(line))
 	) {
 		return body;
 	}

@@ -1,13 +1,21 @@
 import { createHash } from "node:crypto";
 import type { Message, ToolResultMessage } from "@oh-my-pi/pi-ai";
+import type { flattenFallbackMediaBlocks } from "@oh-my-pi/pi-ai/providers/vision-guard";
 import type { McpContent, McpToolOutput } from "./mcp-bridge.ts";
 import { canonicalJson, isPlainObject } from "./utils.ts";
 
 export const PROVIDER_PAYLOAD_TYPE = "ompAntigravityAcp";
 
+let matchHostShake: ((original: string, candidate: string) => boolean) | undefined;
+
+/** The installed OMP owns the grammar. Never override a negative answer with legacy heuristics. */
+export function setShakeMatcher(matcher: (original: string, candidate: string) => boolean): void {
+	matchHostShake = matcher;
+}
+
 /**
- * Tool outputs above 8 KiB (or containing images) are steered via an ACP prompt block
- * because `agy`'s MCP response path truncates large outputs and drops binary image blocks.
+ * Tool outputs above 8 KiB (or containing media) are steered via an ACP prompt block
+ * because `agy`'s MCP response path truncates large outputs and drops binary blocks.
  */
 export const MCP_INLINE_TOOL_RESULT_BYTES = 8 * 1024;
 
@@ -37,12 +45,26 @@ export interface AgyProviderPayload {
 
 export type AcpPromptBlock =
 	| { type: "text"; text: string }
-	| { type: "image"; data: string; mimeType: string };
+	| { type: "image"; data: string; mimeType: string }
+	| { type: "audio"; data: string; mimeType: string };
+
+export interface PromptMedia {
+	image: boolean;
+	audio: boolean;
+}
+
+const DEFAULT_MEDIA: PromptMedia = { image: true, audio: false };
+let mediaGuard: { flatten: typeof flattenFallbackMediaBlocks; imagePlaceholder: string } | undefined;
+
+export function setMediaFlattener(flatten: typeof flattenFallbackMediaBlocks, imagePlaceholder: string): void {
+	mediaGuard = { flatten, imagePlaceholder };
+}
 
 type NormalizedPart =
 	| { type: "text"; text: string }
 	| { type: "thinking"; value: string }
 	| { type: "image"; value: string }
+	| { type: "audio" | "video"; value: string }
 	| {
 			type: "toolCall";
 			id: string;
@@ -78,10 +100,8 @@ export type ReconcilePlan =
 
 const OMITTED_ALL_IMAGES_MARKER = "[image omitted: provider image limit]";
 const OMITTED_IMAGES_COUNT_RE = /^\[(\d+) images? omitted: provider image limit\]$/;
-const SHAKEN_MARKER_RE = /\[shaken ~\d+ tokens(?: — recover: [^\]]+ \(region \d+\))?\]/g;
 const WHOLE_SHAKEN_LINE_RE = /^\[shaken ~\d+ tokens(?: — recover: [^\]]+ \(region \d+\))?\]\r?$/;
 const COMPACTED_FOOTER_RE = /^\[… \d+ lines? compacted \(~\d+ tokens\)(?: — recover: [^\]]+ \(region \d+\))?\]\r?$/;
-const OMITTED_LINES_RE = /^… \[(\d+) lines? omitted\]\r?$/;
 const SUPERSEDED_READ_MARKER = "[Superseded by a newer read of this file]";
 
 function isSupersededToolResult(msg: ToolResultMessage): boolean {
@@ -123,164 +143,8 @@ function parseOmittedImageCount(text: string): number | undefined {
 	return Number.isSafeInteger(n) && n > 0 ? n : undefined;
 }
 
-function matchShakenInline(original: string, candidate: string): boolean {
-	if (!candidate.includes("[shaken ~")) return false;
-	const literalSegments: string[] = [];
-	let lastEnd = 0;
-	SHAKEN_MARKER_RE.lastIndex = 0;
-	let match: RegExpExecArray | null;
-	let markerCount = 0;
-	while ((match = SHAKEN_MARKER_RE.exec(candidate)) !== null) {
-		markerCount++;
-		literalSegments.push(candidate.slice(lastEnd, match.index));
-		lastEnd = match.index + match[0].length;
-	}
-	if (markerCount === 0) return false;
-	literalSegments.push(candidate.slice(lastEnd));
-
-	const first = literalSegments[0]!;
-	if (!original.startsWith(first)) return false;
-	const last = literalSegments[literalSegments.length - 1]!;
-	if (!original.endsWith(last)) return false;
-
-	let cursor = first.length;
-	const endLimit = original.length - last.length;
-	if (cursor > endLimit) return false;
-	for (let i = 1; i < literalSegments.length - 1; i++) {
-		const seg = literalSegments[i]!;
-		const found = original.indexOf(seg, cursor);
-		if (found < 0 || found + seg.length > endLimit) return false;
-		cursor = found + seg.length;
-	}
-	return true;
-}
-
-function findLastCompactedFooter(lines: readonly string[]): number {
-	for (let i = lines.length - 1; i >= 0; i--) {
-		if (COMPACTED_FOOTER_RE.test(lines[i]!)) return i;
-	}
-	return -1;
-}
-
-function compactedChunkLineDelta(chunkLines: readonly string[]): number {
-	const lastFooter = findLastCompactedFooter(chunkLines);
-	let delta = 0;
-	for (let i = 0; i < chunkLines.length; i++) {
-		const line = chunkLines[i]!;
-		if (COMPACTED_FOOTER_RE.test(line)) continue;
-		if (i < lastFooter) {
-			const omitted = OMITTED_LINES_RE.exec(line);
-			if (omitted) {
-				const skip = Number(omitted[1]);
-				if (!Number.isSafeInteger(skip) || skip <= 0) return -1;
-				delta += skip;
-				continue;
-			}
-		}
-		delta++;
-	}
-	return delta;
-}
-
-function matchCompactedChunkAt(
-	oLines: readonly string[],
-	startOi: number,
-	chunkLines: readonly string[],
-): number {
-	const lastFooter = findLastCompactedFooter(chunkLines);
-	let oi = startOi;
-	for (let i = 0; i < chunkLines.length; i++) {
-		const cLine = chunkLines[i]!;
-		if (COMPACTED_FOOTER_RE.test(cLine)) continue;
-		const beforeFooter = i < lastFooter;
-		if (beforeFooter) {
-			const omitted = OMITTED_LINES_RE.exec(cLine);
-			if (omitted) {
-				const skip = Number(omitted[1]);
-				if (!Number.isSafeInteger(skip) || skip <= 0 || oi + skip > oLines.length) {
-					return -1;
-				}
-				oi += skip;
-				continue;
-			}
-		}
-		if (oi >= oLines.length) return -1;
-		const oLine = oLines[oi]!;
-		const cleanCandidateLine = cLine.endsWith("\r") ? cLine.slice(0, -1) : cLine;
-		if (
-			oLine === cLine ||
-			(beforeFooter &&
-				cleanCandidateLine.endsWith("…") &&
-				cleanCandidateLine.length > 1 &&
-				oLine.startsWith(cleanCandidateLine.slice(0, -1))) ||
-			(cLine.includes("[shaken ~") && matchShakenInline(oLine, cLine))
-		) {
-			oi++;
-			continue;
-		}
-		return -1;
-	}
-	return oi;
-}
-
-function matchCompactedLines(original: string, candidate: string): boolean {
-	const oLines = original.split("\n");
-	const cLines = candidate.split("\n");
-	if (findLastCompactedFooter(cLines) < 0) return false;
-
-	const chunks: string[][] = [[]];
-	for (const line of cLines) {
-		if (WHOLE_SHAKEN_LINE_RE.test(line)) {
-			chunks.push([]);
-		} else {
-			chunks[chunks.length - 1]!.push(line);
-		}
-	}
-
-	if (chunks.length === 1) {
-		return matchCompactedChunkAt(oLines, 0, chunks[0]!) === oLines.length;
-	}
-
-	let cursor = matchCompactedChunkAt(oLines, 0, chunks[0]!);
-	if (cursor < 0) return false;
-
-	const lastChunk = chunks[chunks.length - 1]!;
-	const lastDelta = compactedChunkLineDelta(lastChunk);
-	if (lastDelta < 0) return false;
-	const endLimit = oLines.length - lastDelta;
-	if (cursor > endLimit) return false;
-	if (matchCompactedChunkAt(oLines, endLimit, lastChunk) !== oLines.length) return false;
-
-	for (let c = 1; c < chunks.length - 1; c++) {
-		const chunk = chunks[c]!;
-		const delta = compactedChunkLineDelta(chunk);
-		if (delta < 0) return false;
-		let matchedAt = -1;
-		for (let pos = cursor; pos + delta <= endLimit; pos++) {
-			if (matchCompactedChunkAt(oLines, pos, chunk) === pos + delta) {
-				matchedAt = pos + delta;
-				break;
-			}
-		}
-		if (matchedAt < 0) return false;
-		cursor = matchedAt;
-	}
-	return true;
-}
-
-/**
- * Match OMP's context-shaker text rewrites:
- * - elision: contiguous chunks replaced with `[shaken ~N tokens ...]`
- * - line compaction: kept head/tail/signal lines, `… [N line(s) omitted]`,
- *   long-line `…` truncation, and `[… N line(s) compacted (~M tokens) ...]` footers.
- */
 export function isTextElisionMatch(original: string, candidate: string): boolean {
-	if (original === candidate) return true;
-	const hasCompacted = candidate.includes("compacted (~");
-	if (hasCompacted && matchCompactedLines(original, candidate)) {
-		return true;
-	}
-	return matchShakenInline(original, candidate);
+	return original === candidate || matchHostShake?.(original, candidate) === true;
 }
 
 export function isUserOrDeveloperMessage(msg: Message): boolean {
@@ -301,6 +165,9 @@ function normalizeMessageForDigest(msg: Message): Record<string, unknown> {
 								return typeof block.data === "string" && typeof block.mimeType === "string"
 									? [{ type: "image", data: block.data, mimeType: block.mimeType }]
 									: [];
+							case "audio":
+							case "video":
+								return [mediaFingerprint(block)];
 							case "thinking":
 								return typeof block.thinking === "string"
 									? [{ type: "thinking", thinking: block.thinking }]
@@ -360,6 +227,9 @@ function normalizeMessageForStructuralDigest(msg: Message, parts?: NormalizedPar
 				return [{ type: "text", text: part.text }];
 			case "toolCall":
 				return [{ type: "toolCall", value: part.value }];
+			case "audio":
+			case "video":
+				return [{ type: part.type, value: part.value }];
 			case "thinking":
 			case "image":
 				return [];
@@ -384,6 +254,16 @@ export function computeStructuralTranscriptDigest(messages: readonly Message[]):
 	return hash.digest("hex");
 }
 
+// Fingerprint the source, not its wire preview: distinct clips can share a contact sheet.
+function mediaFingerprint(block: { type: "audio" | "video" }) {
+	return { type: block.type, value: createHash("sha256").update(canonicalJson(block)).digest("hex") };
+}
+
+function hasMedia(msg: Message): boolean {
+	return Array.isArray(msg.content) && msg.content.some(block =>
+		isPlainObject(block) && (block.type === "image" || block.type === "audio" || block.type === "video"));
+}
+
 function extractNormalizedParts(msg: Message): NormalizedPart[] {
 	if (typeof msg.content === "string") {
 		return [{ type: "text", text: msg.content }];
@@ -402,6 +282,10 @@ function extractNormalizedParts(msg: Message): NormalizedPart[] {
 				if (typeof block.thinking === "string") {
 					parts.push({ type: "thinking", value: block.thinking });
 				}
+				break;
+			case "audio":
+			case "video":
+				parts.push(mediaFingerprint(block));
 				break;
 			case "image":
 				if (typeof block.data === "string" && typeof block.mimeType === "string") {
@@ -553,7 +437,7 @@ function entryMatchesMessage(entry: SyncedMessageEntry, msg: Message): boolean {
 			return false;
 		}
 		// OMP's read-dedup and line-compacting shake rewrite tool results in-place without `prunedAt`.
-		if (isSupersededToolResult(msg) || (!entry.parts && isShakenOrCompactedToolResult(msg))) {
+		if (isSupersededToolResult(msg) || (!entry.parts && !hasMedia(msg) && isShakenOrCompactedToolResult(msg))) {
 			return true;
 		}
 	}
@@ -614,10 +498,7 @@ export function snapshotSyncedHistory(
 	const transcript = createHash("sha256");
 	const structure = resumable ? createHash("sha256") : undefined;
 	const entries: SyncedMessageEntry[] = messages.map(msg => {
-		const hasImages =
-			Array.isArray(msg.content) &&
-			msg.content.some(block => isPlainObject(block) && block.type === "image");
-		const parts = msg.role !== "toolResult" || hasImages ? extractNormalizedParts(msg) : undefined;
+		const parts = msg.role !== "toolResult" || hasMedia(msg) ? extractNormalizedParts(msg) : undefined;
 		const line = canonicalJson(normalizeMessageForDigest(msg)) + "\n";
 		transcript.update(line);
 		structure?.update(canonicalJson(normalizeMessageForStructuralDigest(msg, parts)) + "\n");
@@ -642,6 +523,7 @@ export function snapshotSyncedHistory(
 export function reconcileConversation(
 	messages: readonly Message[],
 	synced: SyncedHistoryState | undefined,
+	lookupSynced?: (conversationId: string, digest: string) => SyncedHistoryState | undefined,
 ): ReconcilePlan {
 	if (
 		synced &&
@@ -667,11 +549,24 @@ export function reconcileConversation(
 	if (payload && lastResponse + 1 < messages.length) {
 		const prefix = messages.slice(0, lastResponse + 1);
 		const exactMatch = computeTranscriptDigest(prefix) === payload.digest;
+		const trackedSynced = !exactMatch ? lookupSynced?.(payload.conversationId, payload.digest) : undefined;
+		const trackedSyncedMatch =
+			trackedSynced !== undefined &&
+			prefix.length === trackedSynced.entries.length &&
+			trackedSynced.entries.every((entry, i) => entryMatchesMessage(entry, prefix[i]!));
+		// A structural digest deliberately omits tool bodies and images. It cannot
+		// prove that a still-visible value is unchanged, nor overrule a live ledger.
 		const structuralMatch =
 			!exactMatch &&
+			!trackedSyncedMatch &&
 			payload.structureDigest !== undefined &&
+			(!synced || synced.digest !== payload.digest) &&
+			prefix.every(msg => {
+				if (msg.role === "toolResult") return ("prunedAt" in msg && msg.prunedAt !== undefined) || isSupersededToolResult(msg);
+				return !Array.isArray(msg.content) || !msg.content.some(part => part.type === "image");
+			}) &&
 			computeStructuralTranscriptDigest(prefix) === payload.structureDigest;
-		if (exactMatch || structuralMatch) return {
+		if (exactMatch || trackedSyncedMatch || structuralMatch) return {
 			kind: "resume_session",
 			conversationId: payload.conversationId,
 			digest: payload.digest,
@@ -708,22 +603,39 @@ export function coalescePromptBlocks(blocks: readonly AcpPromptBlock[]): AcpProm
 	return out;
 }
 
-export function contentToPromptBlocks(content: Message["content"]): AcpPromptBlock[] {
-	if (typeof content === "string") {
-		return [{ type: "text", text: content }];
-	}
+export function contentToPromptBlocks(content: Message["content"], media = DEFAULT_MEDIA): AcpPromptBlock[] {
+	return renderContent(content, media, false);
+}
+
+function renderContent(content: Message["content"], media: PromptMedia, replay: boolean): AcpPromptBlock[] {
+	if (typeof content === "string") return [{ type: "text", text: content }];
 	if (!Array.isArray(content)) return [];
 	const blocks: AcpPromptBlock[] = [];
 	for (const item of content) {
 		if (!isPlainObject(item)) continue;
-		if (item.type === "text" && typeof item.text === "string") {
+		if (item.type === "toolCall" && replay && typeof item.id === "string" && typeof item.name === "string") {
+			blocks.push({
+				type: "text",
+				text: `<tool_call id=${JSON.stringify(item.id)} name=${JSON.stringify(item.name)}>${canonicalJson(item.arguments ?? {})}</tool_call>`,
+			});
+		} else if (item.type === "text" && typeof item.text === "string") {
 			blocks.push({ type: "text", text: item.text });
-		} else if (
-			item.type === "image" &&
-			typeof item.data === "string" &&
-			typeof item.mimeType === "string"
-		) {
-			blocks.push({ type: "image", data: item.data, mimeType: item.mimeType });
+		} else if (item.type === "image" && !media.image) {
+			if (!mediaGuard) throw new Error("OMP media guard is not installed");
+			blocks.push({ type: "text", text: mediaGuard.imagePlaceholder });
+		} else if (item.type === "video" || (item.type === "audio" && !media.audio)) {
+			if (!mediaGuard) throw new Error("OMP media guard is not installed");
+			// ACP has no video block. Only offer OMP a preview when we can actually transmit it.
+			const source = item.type === "video" && !media.image ? { ...item, preview: undefined } : item;
+			for (const block of mediaGuard.flatten([source])) {
+				blocks.push(block.type === "text" ? { type: "text", text: block.text }
+					: { type: "image", data: block.data, mimeType: block.mimeType });
+			}
+		} else if (item.type === "image" || item.type === "audio") {
+			if (typeof item.data !== "string" || typeof item.mimeType !== "string") {
+				throw new Error(`Invalid ${item.type} block: expected data and mimeType`);
+			}
+			blocks.push({ type: item.type, data: item.data, mimeType: item.mimeType });
 		}
 	}
 	return blocks;
@@ -828,41 +740,17 @@ function fitResultBodies(frames: { body: AcpPromptBlock[]; bytes: number }[], re
 	return omittedBytes;
 }
 
-function renderReplayMessageBlocks(msg: Message): AcpPromptBlock[] {
-	const blocks: AcpPromptBlock[] = [];
+function renderReplayMessageBlocks(msg: Message, media: PromptMedia): AcpPromptBlock[] {
 	const tag = msg.role === "toolResult" ? "tool_result" : msg.role;
 	const attrs =
 		msg.role === "toolResult"
 			? ` id=${JSON.stringify(msg.toolCallId)} name=${JSON.stringify(msg.toolName)} error=${Boolean(msg.isError)}`
 			: "";
-	blocks.push({ type: "text", text: `<${tag}${attrs}>` });
-	if (typeof msg.content === "string") {
-		blocks.push({ type: "text", text: msg.content });
-	} else if (Array.isArray(msg.content)) {
-		for (const item of msg.content) {
-			if (!isPlainObject(item)) continue;
-			switch (item.type) {
-				case "text":
-					if (typeof item.text === "string") blocks.push({ type: "text", text: item.text });
-					break;
-				case "image":
-					if (typeof item.data === "string" && typeof item.mimeType === "string") {
-						blocks.push({ type: "image", data: item.data, mimeType: item.mimeType });
-					}
-					break;
-				case "toolCall":
-					if (typeof item.id === "string" && typeof item.name === "string") {
-						blocks.push({
-							type: "text",
-							text: `<tool_call id=${JSON.stringify(item.id)} name=${JSON.stringify(item.name)}>${canonicalJson(item.arguments ?? {})}</tool_call>`,
-						});
-					}
-					break;
-			}
-		}
-	}
-	blocks.push({ type: "text", text: `</${tag}>` });
-	return blocks;
+	return [
+		{ type: "text", text: `<${tag}${attrs}>` },
+		...renderContent(msg.content, media, true),
+		{ type: "text", text: `</${tag}>` },
+	];
 }
 
 function measureTextBlocksBytes(blocks: readonly AcpPromptBlock[], coalesce = false): number {
@@ -922,7 +810,7 @@ enum ReplayPriority {
 export function buildReplayPromptBlocks(
 	messages: readonly Message[],
 	maxReplayBytes = DEFAULT_MAX_REPLAY_BYTES,
-	{ requireFullHistory = false }: { requireFullHistory?: boolean } = {},
+	{ requireFullHistory = false, media = DEFAULT_MEDIA }: { requireFullHistory?: boolean; media?: PromptMedia } = {},
 ): ReplayPromptResult {
 	maxReplayBytes = Math.min(maxReplayBytes, DEFAULT_MAX_REPLAY_BYTES);
 	let splitIdx = messages.length;
@@ -937,7 +825,7 @@ export function buildReplayPromptBlocks(
 	const rawTrailingBlocks: AcpPromptBlock[] = [];
 	for (const msg of messages.slice(splitIdx)) {
 		if (!isUserOrDeveloperMessage(msg)) continue;
-		rawTrailingBlocks.push(...contentToPromptBlocks(msg.content));
+		rawTrailingBlocks.push(...contentToPromptBlocks(msg.content, media));
 	}
 	const trailing = coalescePromptBlocks(rawTrailingBlocks);
 	assertPromptBudget(trailing, maxReplayBytes);
@@ -956,11 +844,11 @@ export function buildReplayPromptBlocks(
 		const msg = history[i]!;
 		const calls = new Set(msg.role === "assistant" && Array.isArray(msg.content)
 			? msg.content.flatMap(b => b.type === "toolCall" ? [b.id] : []) : []);
-		const frames = [renderReplayMessageBlocks(msg)];
+		const frames = [renderReplayMessageBlocks(msg, media)];
 		while (calls.size && i + 1 < history.length) {
 			const result = history[i + 1]!;
 			if (result.role !== "toolResult" || !calls.delete(result.toolCallId)) break;
-			frames.push(renderReplayMessageBlocks(result));
+			frames.push(renderReplayMessageBlocks(result, media));
 			i++;
 		}
 		const exchange = frames.length > 1 || calls.size > 0 || msg.role === "toolResult";
@@ -1070,31 +958,17 @@ export function buildReplayPromptBlocks(
 	};
 }
 
-function toolResultFrame(toolResult: ToolResultMessage, detached: boolean): {
+function toolResultFrame(toolResult: ToolResultMessage, detached: boolean, media: PromptMedia): {
 	mcp: McpToolOutput;
 	frame?: { header: string; body: AcpPromptBlock[] };
 } {
-	const textBlocks: McpContent[] = [];
-	const imageBlocks: Array<{ type: "image"; data: string; mimeType: string }> = [];
-	let textBytes = 0;
-
-	const rawContent = Array.isArray(toolResult.content)
-		? toolResult.content
-		: [{ type: "text" as const, text: String(toolResult.content ?? "") }];
-
-	for (const item of rawContent) {
-		if (!isPlainObject(item)) continue;
-		if (item.type === "image" && typeof item.data === "string" && typeof item.mimeType === "string") {
-			imageBlocks.push({ type: "image", data: item.data, mimeType: item.mimeType });
-		} else if (item.type === "text" && typeof item.text === "string") {
-			textBlocks.push({ type: "text", text: item.text });
-			textBytes += Buffer.byteLength(item.text, "utf8");
-		}
-	}
-
+	const content = contentToPromptBlocks(toolResult.content, media);
+	const textBlocks = content.filter(block => block.type === "text");
+	const mediaBlocks = content.filter(block => block.type !== "text");
+	const textBytes = textBlocks.reduce((bytes, block) => bytes + Buffer.byteLength(block.text), 0);
 	const isError = Boolean(toolResult.isError);
 	const steerWhole = textBytes > MCP_INLINE_TOOL_RESULT_BYTES;
-	if (!detached && !steerWhole && imageBlocks.length === 0) {
+	if (!detached && !steerWhole && mediaBlocks.length === 0) {
 		return {
 			mcp: {
 				content: textBlocks.length > 0 ? textBlocks : [{ type: "text", text: "" }],
@@ -1107,13 +981,13 @@ function toolResultFrame(toolResult: ToolResultMessage, detached: boolean): {
 	const tagHeader = `<tool_result id=${JSON.stringify(toolResult.toolCallId)} name=${JSON.stringify(toolResult.toolName)}${errorAttr}>`;
 	const referenceStub: McpContent = {
 		type: "text",
-		text: `[${steerWhole ? "Full output" : "Images"} delivered in the matching ${tagHeader} prompt block]`,
+		text: `[${steerWhole ? "Full output" : "Media"} delivered in the matching ${tagHeader} prompt block]`,
 	};
 
 	const header = detached
 		? `The previous turn was cancelled before the tool transport deadline. This is the actual result; do not repeat the completed call.\n${tagHeader}`
 		: tagHeader;
-	const body = detached || steerWhole ? contentToPromptBlocks(toolResult.content) : imageBlocks;
+	const body = detached || steerWhole ? content : mediaBlocks;
 
 	return {
 		mcp: {
@@ -1124,19 +998,21 @@ function toolResultFrame(toolResult: ToolResultMessage, detached: boolean): {
 	};
 }
 
-export function buildToolContinuation(results: readonly ToolResultMessage[], input: readonly Message[], detached = false) {
+export function buildToolContinuation(
+	results: readonly ToolResultMessage[], input: readonly Message[], detached = false, media = DEFAULT_MEDIA,
+) {
 	const replies = new Map<string, McpToolOutput>();
 	const frames = results.flatMap(result => {
-		const { mcp, frame } = toolResultFrame(result, detached);
+		const { mcp, frame } = toolResultFrame(result, detached, media);
 		replies.set(result.toolCallId, mcp);
 		return frame ? [{ ...frame, bytes: measureTextBlocksBytes(frame.body) }] : [];
 	});
 	const footer = "</tool_result>";
-	const steering = coalescePromptBlocks(input.flatMap(msg => contentToPromptBlocks(msg.content)));
+	const steering = coalescePromptBlocks(input.flatMap(msg => contentToPromptBlocks(msg.content, media)));
 	assertPromptBudget(steering);
-	// Images are mandatory and break text runs even when all result text is omitted.
+	// Binary media are mandatory and break text runs even when all result text is omitted.
 	const envelope = frames.flatMap(({ header, body }): AcpPromptBlock[] => [
-		{ type: "text", text: header }, ...body.filter(block => block.type === "image"), { type: "text", text: footer },
+		{ type: "text", text: header }, ...body.filter(block => block.type !== "text"), { type: "text", text: footer },
 	]);
 	const required = measureTextBlocksBytes([...envelope, ...steering], true);
 	if (required > DEFAULT_MAX_REPLAY_BYTES) throw contextTooLarge(required, DEFAULT_MAX_REPLAY_BYTES);
@@ -1146,11 +1022,11 @@ export function buildToolContinuation(results: readonly ToolResultMessage[], inp
 	return { replies, prompt: coalescePromptBlocks([...prompt, ...steering]) };
 }
 
-export function buildToolResultDelivery(result: ToolResultMessage) {
-	const { replies, prompt } = buildToolContinuation([result], []);
+export function buildToolResultDelivery(result: ToolResultMessage, media = DEFAULT_MEDIA) {
+	const { replies, prompt } = buildToolContinuation([result], [], false, media);
 	return { mcp: replies.get(result.toolCallId)!, prompt };
 }
 
-export function buildDetachedToolResultBlocks(result: ToolResultMessage): AcpPromptBlock[] {
-	return buildToolContinuation([result], [], true).prompt;
+export function buildDetachedToolResultBlocks(result: ToolResultMessage, media = DEFAULT_MEDIA): AcpPromptBlock[] {
+	return buildToolContinuation([result], [], true, media).prompt;
 }

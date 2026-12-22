@@ -18,7 +18,8 @@ function peer(
 		stdout: new ReadableStream<Uint8Array>({ start(controller) { output = controller; } }),
 		exited: exited.promise,
 		stdin: {
-			write(line: string) {
+			write(frame: Uint8Array) {
+				const line = new TextDecoder().decode(frame);
 				const { id, method, params } = JSON.parse(line);
 				calls.push({ method, params });
 				const result = method === "initialize" ? handshake
@@ -45,6 +46,18 @@ function peer(
 		},
 	};
 }
+
+test("audio requires explicit ACP support and is preserved on the wire", async () => {
+	const request = { sessionId: "s", prompt: [{ type: "audio", data: "AA==", mimeType: "audio/wav" }] };
+	using denied = peer({ promptCapabilities: { image: true } });
+	await denied.client.initialize();
+	await expect(denied.client.prompt(request)).rejects.toThrow("audio");
+	expect(denied.methods()).toEqual(["initialize"]);
+	using allowed = peer({ promptCapabilities: { audio: true } });
+	await allowed.client.initialize();
+	await allowed.client.prompt(request);
+	expect(allowed.calls[1]?.params).toEqual(request);
+});
 
 test("concurrent and subsequent initialize calls share one raw handshake", async () => {
 	using p = peer({ ...resumable, extension: { version: 2 } });
@@ -192,7 +205,15 @@ test("advertised session methods preserve append metadata, HTTP MCP, workspace r
 		mcpServers: [{ type: "http" as const, name: "omp", url: "http://localhost/mcp", headers: [] }],
 	};
 	const systemPrompt = "Keep this\nverbatim.\n";
-	const params = { ...workspace, _meta: { antigravity: { systemPrompt: { append: systemPrompt } } } };
+	const params = {
+		...workspace,
+		_meta: {
+			antigravity: {
+				systemPrompt: { append: systemPrompt },
+				eagerMcpServers: ["omp"],
+			},
+		},
+	};
 	await p.client.newSession({ ...workspace, systemPrompt });
 	const existing = { ...workspace, sessionId: session.sessionId, systemPrompt };
 	await p.client.resumeSession(existing);

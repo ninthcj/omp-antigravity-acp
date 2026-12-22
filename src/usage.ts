@@ -1,8 +1,9 @@
 import { randomBytes } from "node:crypto";
-import { mkdir, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import type { UsageLimit, UsageProvider, UsageReport, UsageStatus, UsageWindow } from "@oh-my-pi/pi-ai";
+import type { withFileLock } from "@oh-my-pi/pi-utils/file-lock";
 import {
 	type AgyAccountFingerprint,
 	getSharedAccountMonitor,
@@ -16,9 +17,12 @@ const DAY_MS = 24 * HOUR_MS;
 const WEEK_MS = 7 * DAY_MS;
 const DEFAULT_USAGE_TIMEOUT_MS = 20_000;
 const DEFAULT_USAGE_CACHE_TTL_MS = 5 * 60_000;
-const CROSS_PROCESS_LOCK_MAX_AGE_MS = 15_000;
-const CROSS_PROCESS_LOCK_WAIT_MS = 3_000;
-const CROSS_PROCESS_LOCK_POLL_MS = 250;
+
+let usageFileLock: typeof withFileLock | undefined;
+
+export function setUsageFileLock(lock: typeof withFileLock): void {
+	usageFileLock = lock;
+}
 
 export interface AgyUsageBucketRaw {
 	id?: unknown;
@@ -116,40 +120,13 @@ async function writeDiskUsageCache(
 	cacheFilePath: string,
 	record: DiskUsageCacheRecord,
 ): Promise<void> {
-	const dir = path.dirname(cacheFilePath);
 	const tmpPath = `${cacheFilePath}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
 	try {
-		await mkdir(dir, { recursive: true, mode: 0o700 });
 		await writeFile(tmpPath, JSON.stringify(record), { encoding: "utf8", mode: 0o600 });
 		await rename(tmpPath, cacheFilePath);
 	} catch {
 		await unlink(tmpPath).catch(() => undefined);
 	}
-}
-
-async function isFreshLockPresent(lockPath: string, nowMs: number): Promise<boolean> {
-	try {
-		const st = await stat(lockPath);
-		return nowMs - st.mtimeMs < CROSS_PROCESS_LOCK_MAX_AGE_MS;
-	} catch {
-		return false;
-	}
-}
-
-async function sleepWithSignal(ms: number, signal?: AbortSignal): Promise<void> {
-	if (signal?.aborted) return;
-	await new Promise<void>(resolve => {
-		const timer = setTimeout(() => {
-			signal?.removeEventListener("abort", onAbort);
-			resolve();
-		}, ms);
-		timer.unref?.();
-		const onAbort = () => {
-			clearTimeout(timer);
-			resolve();
-		};
-		signal?.addEventListener("abort", onAbort, { once: true });
-	});
 }
 
 function parseWindowSpec(rawWindow: string | undefined, fallbackName: string | undefined): Omit<UsageWindow, "resetsAt"> | undefined {
@@ -361,14 +338,18 @@ export function createAgyUsageProvider(options: AgyUsageProviderOptions = {}): U
 		}
 	};
 
-	let inFlight: Promise<UsageReport | null> | undefined;
+	const inFlight = new Map<string, Promise<UsageReport | null>>();
 	let memCache: { binary: string; accountId: string; fetchedAt: number; report: UsageReport } | undefined;
 
 	return {
 		id: PROVIDER_ID,
-		cacheVersion: 1,
+		cacheVersion: 2,
+		onDemandOnly: true,
+		// All external logins share one OMP credential. Enforce the refresh floor only
+		// after resolving the fingerprint, and never revive another login's last report.
+		minRefreshIntervalMs: 0,
 		validatesCredentials: false,
-		retainLastGoodOnFailure: true,
+		retainLastGoodOnFailure: false,
 		failureBackoffMs: 60_000,
 		usesRequestKey: true,
 		supports(params) {
@@ -377,9 +358,9 @@ export function createAgyUsageProvider(options: AgyUsageProviderOptions = {}): U
 		async fetchUsage(params, ctx) {
 			if (params.signal?.aborted) return null;
 			const binary = options.binary ?? resolveAgyBinary();
-			const ttlMs = resolveUsageCacheTtlMs(options.cacheTtlMs);
 			const fp = await readFingerprint();
 			if (params.signal?.aborted) return null;
+			const ttlMs = fp ? resolveUsageCacheTtlMs(options.cacheTtlMs) : 0;
 			const accountId = fp?.id ?? "unknown";
 			const email = fp?.email;
 			const nowMs = now();
@@ -394,94 +375,69 @@ export function createAgyUsageProvider(options: AgyUsageProviderOptions = {}): U
 				return memCache.report;
 			}
 
-			if (cacheFilePath && ttlMs > 0) {
-				const cached = await readDiskUsageCache(cacheFilePath, binary, accountId, ttlMs, nowMs);
-				if (cached) {
-					memCache = { binary, accountId, fetchedAt: cached.fetchedAt, report: cached };
-					return cached;
-				}
-			}
+			const key = JSON.stringify([binary, fp?.id]);
+			const pending = inFlight.get(key);
+			if (pending) return pending;
 
-			if (inFlight) {
-				return inFlight;
-			}
-
-			const run = (async (): Promise<UsageReport | null> => {
-				const lockPath = cacheFilePath ? `${cacheFilePath}.lock` : undefined;
-				let ownsLock = false;
-				try {
-					if (cacheFilePath && lockPath && ttlMs > 0 && (await isFreshLockPresent(lockPath, now()))) {
-						const deadline = now() + CROSS_PROCESS_LOCK_WAIT_MS;
-						while (now() < deadline && !params.signal?.aborted) {
-							await sleepWithSignal(CROSS_PROCESS_LOCK_POLL_MS, params.signal);
-							const hit = await readDiskUsageCache(cacheFilePath, binary, accountId, ttlMs, now());
-							if (hit) {
-								memCache = { binary, accountId, fetchedAt: hit.fetchedAt, report: hit };
-								return hit;
-							}
-							if (!(await isFreshLockPresent(lockPath, now()))) break;
-						}
-						if (params.signal?.aborted) return null;
-					}
-
-					if (lockPath && ttlMs > 0) {
-						try {
-							await writeFile(lockPath, `${process.pid}\n`, { encoding: "utf8", mode: 0o600 });
-							ownsLock = true;
-						} catch {}
-					}
-
-					options.accountAvailability?.check(fp?.id);
-					const cmdResult = options.runCommand
-						? await options.runCommand(binary, params.signal)
-						: await defaultRunUsageCommand(binary, timeoutMs, params.signal);
-					if (params.signal?.aborted) return null;
-					if (cmdResult.exitCode !== 0) {
-						options.accountAvailability?.observe(fp?.id, new Error(cmdResult.stderr));
-						ctx.logger?.debug("agy usage command failed", {
-							exitCode: cmdResult.exitCode,
-							stderr: cmdResult.stderr.slice(0, 500),
-						});
-						return null;
-					}
-					const fetchedAt = now();
-					const report = parseAgyUsageJson(cmdResult.stdout, { email, now: fetchedAt });
-					if (!report) {
-						ctx.logger?.debug("agy usage output did not contain quota limits", {
-							stdoutPreview: cmdResult.stdout.slice(0, 300),
-						});
-						return null;
-					}
-					if (ttlMs > 0) {
-						memCache = { binary, accountId, fetchedAt, report };
-						if (cacheFilePath) {
-							await writeDiskUsageCache(cacheFilePath, {
-								version: 1,
-								binary,
-								accountId,
-								fetchedAt,
-								report,
-							});
-						}
-					}
-					return report;
-				} catch (error) {
-					ctx.logger?.debug("agy usage fetch threw", {
-						error: error instanceof Error ? error.message : String(error),
+			const refresh = async (): Promise<UsageReport | null> => {
+				if (params.signal?.aborted) return null;
+				options.accountAvailability?.check(fp?.id);
+				const cmdResult = options.runCommand
+					? await options.runCommand(binary, params.signal)
+					: await defaultRunUsageCommand(binary, timeoutMs, params.signal);
+				if (params.signal?.aborted) return null;
+				if (cmdResult.exitCode !== 0) {
+					options.accountAvailability?.observe(fp?.id, new Error(cmdResult.stderr));
+					ctx.logger?.debug("agy usage command failed", {
+						exitCode: cmdResult.exitCode,
+						stderr: cmdResult.stderr.slice(0, 500),
 					});
 					return null;
-				} finally {
-					if (ownsLock && lockPath) {
-						await unlink(lockPath).catch(() => undefined);
-					}
 				}
-			})();
+				const fetchedAt = now();
+				const report = parseAgyUsageJson(cmdResult.stdout, { email, now: fetchedAt });
+				if (!report) {
+					ctx.logger?.debug("agy usage output did not contain quota limits", {
+						stdoutPreview: cmdResult.stdout.slice(0, 300),
+					});
+					return null;
+				}
+				if (ttlMs > 0 && (await readFingerprint())?.id === accountId) {
+					memCache = { binary, accountId, fetchedAt, report };
+					if (cacheFilePath) await writeDiskUsageCache(cacheFilePath, { version: 1, ...memCache });
+				}
+				return report;
+			};
 
-			inFlight = run;
+			const load = async (): Promise<UsageReport | null> => {
+				if (!cacheFilePath || ttlMs <= 0) return refresh();
+				const readCache = async () => {
+					const report = await readDiskUsageCache(cacheFilePath, binary, accountId, ttlMs, now());
+					if (report) memCache = { binary, accountId, fetchedAt: report.fetchedAt, report };
+					return report;
+				};
+				const cached = await readCache();
+				if (cached) return cached;
+				await mkdir(path.dirname(cacheFilePath), { recursive: true, mode: 0o700 });
+				if (!usageFileLock) throw new Error("Usage file lock not initialized");
+				return usageFileLock(cacheFilePath, async () => {
+					// A sibling may have refreshed or the external login changed while waiting.
+					if ((await readFingerprint())?.id !== accountId) return null;
+					return (await readCache()) ?? refresh();
+				}, { signal: params.signal });
+			};
+
+			const run = load().catch(error => {
+				ctx.logger?.debug("agy usage fetch threw", {
+					error: error instanceof Error ? error.message : String(error),
+				});
+				return null;
+			});
+			inFlight.set(key, run);
 			try {
 				return await run;
 			} finally {
-				if (inFlight === run) inFlight = undefined;
+				inFlight.delete(key);
 			}
 		},
 	};

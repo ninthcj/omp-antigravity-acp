@@ -17,6 +17,10 @@
     "acp",
     "extension"
   ],
+  "devDependencies": {
+    "@oh-my-pi/pi-catalog": "19.6.0",
+    "@oh-my-pi/pi-utils": "19.6.0"
+  },
   "scripts": {
     "test": "bun test"
   }

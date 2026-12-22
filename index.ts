@@ -1,29 +1,41 @@
 import path from "node:path";
-import * as piAi from "@oh-my-pi/pi-ai";
+import * as acp from "@oh-my-pi/pi-utils/acp";
+import { finalize } from "@oh-my-pi/pi-ai/error";
+import * as assistantStream from "@oh-my-pi/pi-ai/providers/assistant-stream";
+import { withTimeout as ompTimeout } from "@oh-my-pi/pi-utils/async";
+import { setHostTimeout } from "./src/utils.ts";
+import { setAcpRuntime } from "./src/acp-client.ts";
+import { calculateCost, getBundledModel } from "@oh-my-pi/pi-catalog";
+import { matchesShakenText } from "@oh-my-pi/pi-utils/shake-text";
+import { setShakeMatcher, setMediaFlattener } from "./src/reconcile.ts";
+import { flattenFallbackMediaBlocks, NON_VISION_IMAGE_PLACEHOLDER } from "@oh-my-pi/pi-ai/providers/vision-guard";
+import { withFileLock } from "@oh-my-pi/pi-utils/file-lock";
+import { STANDARD_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
+import { collapseVariantId } from "@oh-my-pi/pi-catalog/compat/taxonomy";
 import {
 	createAssistantMessageEventStream,
 	type Api,
-	type AssistantMessage,
 	type Context,
 	type Model,
 	type SimpleStreamOptions,
 } from "@oh-my-pi/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { AgyAccountMonitor, findStaleExternalAgyAcp, getSharedAccountMonitor } from "./src/account-switch.ts";
-import { AgyAcpHost, ConversationTailTracker, DEFAULT_STARTUP_TIMEOUT_MS, StepWriter, isEphemeralRequest, type CostCalculator, type StartTransportParams } from "./src/host.ts";
+import { AgyAcpHost, ConversationTailTracker, DEFAULT_STARTUP_TIMEOUT_MS, StepWriter, isEphemeralRequest, type StartTransportParams } from "./src/host.ts";
 import { PAUSE_NOTICE, REVIEW_NOTICE, StepRotation } from "./src/rotation.ts";
 import { createAgyImageGenerator, IMAGE_GENERATION_MODEL } from "./src/image-gen.ts";
 import { AgyProcessPool } from "./src/process-pool.ts";
 import {
 	API_ID,
+	setModelCatalog,
 	discoverAgyModels,
 	FULL_PROVIDER_RULES,
 	type ModelMetadataReference,
 	PROVIDER_ID,
 	PROVIDER_RULES,
 } from "./src/models.ts";
-import { createAgyUsageProvider } from "./src/usage.ts";
-import { AccountAvailability, defaultGeminiDir, extractErrorHttpStatus, isAccountBlockedError, toAgyProviderError } from "./src/utils.ts";
+import { createAgyUsageProvider, setUsageFileLock } from "./src/usage.ts";
+import { AccountAvailability, defaultGeminiDir } from "./src/utils.ts";
 import { createAgyWebSearch } from "./src/web-search.ts";
 
 const BUNDLED_CATALOG_PROVIDERS = [
@@ -40,66 +52,7 @@ const MAX_FALLBACK_IDLE_HOSTS = 6;
 // ACP `session/resume` if woken later).
 const FALLBACK_HOST_IDLE_MS = 60_000;
 
-class StepSemaphore {
-	#inFlight = 0;
-	readonly #limit: number;
-	readonly #waiters: Array<{ resolve: () => void; reject: (err: Error) => void }> = [];
-
-	constructor(limit: number) {
-		this.#limit = limit;
-	}
-
-	acquire(signal?: AbortSignal): Promise<void> {
-		if (signal?.aborted) {
-			const err = new Error("Request was aborted");
-			err.name = "AbortError";
-			return Promise.reject(err);
-		}
-		if (this.#inFlight < this.#limit) {
-			this.#inFlight++;
-			return Promise.resolve();
-		}
-		return new Promise<void>((resolve, reject) => {
-			const waiter = {
-				resolve: () => {
-					signal?.removeEventListener("abort", onAbort);
-					this.#inFlight++;
-					resolve();
-				},
-				reject: (err: Error) => {
-					signal?.removeEventListener("abort", onAbort);
-					reject(err);
-				},
-			};
-			const onAbort = () => {
-				const idx = this.#waiters.indexOf(waiter);
-				if (idx >= 0) this.#waiters.splice(idx, 1);
-				const err = new Error("Request was aborted");
-				err.name = "AbortError";
-				reject(err);
-			};
-			signal?.addEventListener("abort", onAbort, { once: true });
-			this.#waiters.push(waiter);
-		});
-	}
-
-	release(): void {
-		if (this.#inFlight > 0) this.#inFlight--;
-		while (this.#inFlight < this.#limit && this.#waiters.length > 0) {
-			const next = this.#waiters.shift()!;
-			next.resolve();
-		}
-	}
-}
-
-function createOptionalConcurrencyGate(): StepSemaphore | undefined {
-	const raw = process.env.PI_AGY_MAX_CONCURRENCY?.trim();
-	if (!raw) return undefined;
-	const parsed = Number.parseInt(raw, 10);
-	if (!Number.isFinite(parsed) || parsed <= 0) return undefined;
-	return new StepSemaphore(parsed);
-}
-
+// OMP applies providers.maxInFlightRequests before dispatching custom providers.
 type ProviderSessionStateMap = Map<string, unknown>;
 
 type ExtendedStreamOptions = SimpleStreamOptions & {
@@ -109,74 +62,12 @@ type ExtendedStreamOptions = SimpleStreamOptions & {
 	cwd?: string;
 };
 
-type BundledModelGetter = (provider: string, modelId: string) => unknown;
-
-interface CatalogHelpers {
-	calculateCost: CostCalculator;
-	getBundledModel?: BundledModelGetter;
-}
-
-function fallbackCalculateCost(model: Model<Api>, usage: AssistantMessage["usage"]): void {
-	const cost = model.cost;
-	if (!cost) return;
-	const input = (usage.input * (cost.input ?? 0)) / 1_000_000;
-	const output = (usage.output * (cost.output ?? 0)) / 1_000_000;
-	const cacheRead = (usage.cacheRead * (cost.cacheRead ?? 0)) / 1_000_000;
-	const cacheWrite = (usage.cacheWrite * (cost.cacheWrite ?? 0)) / 1_000_000;
-	usage.cost = {
-		input,
-		output,
-		cacheRead,
-		cacheWrite,
-		total: input + output + cacheRead + cacheWrite,
-	};
-}
-
-let cachedCatalogHelpers: Promise<CatalogHelpers> | undefined;
-
-function loadCatalogHelpers(): Promise<CatalogHelpers> {
-	if (cachedCatalogHelpers) return cachedCatalogHelpers;
-	cachedCatalogHelpers = (async () => {
-		const piAiNs = piAi as Record<string, unknown>;
-		let calc = typeof piAiNs.calculateCost === "function" ? (piAiNs.calculateCost as CostCalculator) : undefined;
-		let getter =
-			typeof piAiNs.getBundledModel === "function"
-				? (piAiNs.getBundledModel as BundledModelGetter)
-				: undefined;
-
-		if (!calc || !getter) {
-			try {
-				// `@oh-my-pi/pi-catalog` only exists in newer OMP builds (older builds export these on `@oh-my-pi/pi-ai`),
-				// so a static import would fail to load under older OMP versions.
-				const catalog = (await import("@oh-my-pi/pi-catalog")) as Record<string, unknown>;
-				if (!calc && typeof catalog.calculateCost === "function") {
-					calc = catalog.calculateCost as CostCalculator;
-				}
-				if (!getter && typeof catalog.getBundledModel === "function") {
-					getter = catalog.getBundledModel as BundledModelGetter;
-				}
-			} catch {
-				// Older OMP or standalone test environment without @oh-my-pi/pi-catalog.
-			}
-		}
-		return {
-			calculateCost: calc ?? fallbackCalculateCost,
-			...(getter ? { getBundledModel: getter } : {}),
-		};
-	})();
-	return cachedCatalogHelpers;
-}
-
-function lookupOmpBundledMetadata(
-	modelId: string,
-	getBundledModelFn?: BundledModelGetter,
-): ModelMetadataReference | undefined {
-	if (!getBundledModelFn) return undefined;
+function lookupOmpBundledMetadata(modelId: string): ModelMetadataReference | undefined {
 	for (const provider of BUNDLED_CATALOG_PROVIDERS) {
 		try {
-			const match = getBundledModelFn(provider, modelId);
+			const match = getBundledModel(provider, modelId);
 			if (match) {
-				const copy: Record<string, unknown> = Object.assign({}, match);
+				const copy: Record<string, unknown> = { ...match };
 				delete copy.id;
 				delete copy.name;
 				delete copy.api;
@@ -223,6 +114,14 @@ class SessionHosts extends Map<string, AgyAcpHost> {
 const accountAvailability = new AccountAvailability();
 
 export default function (pi: ExtensionAPI) {
+	setShakeMatcher(matchesShakenText);
+	setMediaFlattener(flattenFallbackMediaBlocks, NON_VISION_IMAGE_PLACEHOLDER);
+	setUsageFileLock(withFileLock);
+	setModelCatalog(STANDARD_EFFORTS, collapseVariantId);
+	setAcpRuntime(acp);
+	StepWriter.finalize = finalize;
+	StepWriter.lifecycle = assistantStream;
+	setHostTimeout(ompTimeout);
 	const toolOwners = new Map<string, AgyAcpHost>();
 	const monitor = getSharedAccountMonitor();
 	const processPool = new AgyProcessPool({ disableAccountWatch: true });
@@ -230,7 +129,6 @@ export default function (pi: ExtensionAPI) {
 	let shapes: Pick<StartTransportParams, "binary" | "geminiDir" | "cwd" | "tools">[] = [];
 	let warmHelpers: ((signal: AbortSignal) => Promise<void>)[] = [];
 	const conversationTailTracker = new ConversationTailTracker();
-	const concurrencyGate = createOptionalConcurrencyGate();
 	let owner: ExtensionContext | undefined;
 	const exits = new Set<Promise<number>>();
 	const rotation: StepRotation = new StepRotation(path.join(defaultGeminiDir(), ".omp-acp-peers"), monitor, {
@@ -275,7 +173,7 @@ export default function (pi: ExtensionAPI) {
 		try { return await run(); } finally { rotation.leave(); }
 	}
 	pi.on("session_start", async (_event, ctx) => {
-		owner = ctx;
+		if (!owner || ctx.agent.kind === "main") owner = ctx;
 		if (ctx.model?.provider === PROVIDER_ID) await rotation.connect();
 	});
 	pi.on("before_subagent_spawn", async (event, ctx) => {
@@ -288,11 +186,6 @@ export default function (pi: ExtensionAPI) {
 		toolOwners.delete(session);
 		rotation.settled(session);
 	});
-	let activeCalculateCost: CostCalculator = fallbackCalculateCost;
-	void loadCatalogHelpers().then(helpers => {
-		activeCalculateCost = helpers.calculateCost;
-	});
-	const calculateCostProxy: CostCalculator = (model, usage) => activeCalculateCost(model, usage);
 
 	const retire = (session: string, host: AgyAcpHost) => {
 		if (toolOwners.get(session) === host) {
@@ -322,7 +215,7 @@ export default function (pi: ExtensionAPI) {
 	};
 
 	const hostOptions = {
-		calculateCost: calculateCostProxy, startTransport: sharedTransportStarter, conversationTailTracker,
+		calculateCost, startTransport: sharedTransportStarter, conversationTailTracker,
 		accountAvailability, accountMonitor, readAccountFingerprint: async () => rotation.fingerprint,
 		onNotice(message: string, level: "info" | "warning" | "error") {
 			owner?.ui.notify(message, level);
@@ -390,24 +283,16 @@ export default function (pi: ExtensionAPI) {
 		}),
 		// OMP caches the dynamic roster by provider, not by mode.
 		models: extras ? [IMAGE_GENERATION_MODEL] : [],
-		fetchDynamicModels: async () => {
-			const helpers = await loadCatalogHelpers();
-			activeCalculateCost = helpers.calculateCost;
-			return discoverAgyModels(undefined, id => lookupOmpBundledMetadata(id, helpers.getBundledModel));
-		},
+		fetchDynamicModels: () => discoverAgyModels(undefined, lookupOmpBundledMetadata),
 		streamSimple: (model: Model<Api>, context: Context, options?: SimpleStreamOptions) => {
 			const stream = createAssistantMessageEventStream();
 			const extOptions = options as ExtendedStreamOptions | undefined;
 			const session = extOptions?.sessionId ?? owner?.sessionManager.getSessionId() ?? "default";
 			const { host, ephemeral } = acquireHost(context, extOptions, session);
 			const run = (async () => {
-				let acquired = false;
 				let admitted = false;
 				try {
-					if (concurrencyGate) {
-						await concurrencyGate.acquire(extOptions?.signal);
-						acquired = true;
-					}
+					extOptions?.signal?.throwIfAborted();
 					await rotation.connect();
 					if (session && !ephemeral && host.pendingToolIds) {
 						const start = context.messages.findLastIndex(m => m.role === "assistant");
@@ -425,36 +310,8 @@ export default function (pi: ExtensionAPI) {
 					const aborted =
 						extOptions?.signal?.aborted ||
 						(error instanceof Error && error.name === "AbortError");
-					const normalizedErr =
-						!aborted && isAccountBlockedError(error)
-							? toAgyProviderError(error instanceof Error ? error.message : String(error))
-							: error;
-					const msg =
-						normalizedErr instanceof Error ? normalizedErr.message : String(normalizedErr);
-					const errorStatus = aborted ? undefined : extractErrorHttpStatus(normalizedErr);
-					const failed: AssistantMessage & { errorStatus?: number } = {
-						role: "assistant",
-						content: [],
-						api: model.api,
-						provider: model.provider,
-						model: model.id,
-						usage: {
-							input: 0,
-							output: 0,
-							cacheRead: 0,
-							cacheWrite: 0,
-							totalTokens: 0,
-							cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-						},
-						stopReason: aborted ? "aborted" : "error",
-						errorMessage: msg,
-						...(errorStatus !== undefined ? { errorStatus } : {}),
-						timestamp: Date.now(),
-					};
-					stream.push({ type: "error", reason: aborted ? "aborted" : "error", error: failed });
-					stream.end(failed);
+					await new StepWriter(model, stream).failFrom(error, options?.signal, aborted);
 				} finally {
-					if (acquired) concurrencyGate?.release();
 					if (session && toolOwners.get(session) === host && !host.pendingToolIds && !host.isBusy) toolOwners.delete(session);
 					try { if (ephemeral) await host.dispose(); }
 					finally { if (admitted) rotation.leave(session, ephemeral ? undefined : host.pendingToolIds); }
@@ -484,11 +341,11 @@ export default function (pi: ExtensionAPI) {
 			const session = ("sessionId" in event && typeof event.sessionId === "string" && event.sessionId) || ctx?.sessionManager?.getSessionId();
 			if (!session) return;
 			rotation.settled(session);
-			if (owner?.sessionManager.getSessionId() === session) {
-				process.off("exit", disposeAllResources);
-				disposeAllResources(); owner = undefined;
-			}
 			fallbackHosts.releaseSession(session);
+			if (owner?.sessionManager.getSessionId() === session) {
+				owner = undefined;
+				processPool.drain();
+			}
 		},
 	);
 }

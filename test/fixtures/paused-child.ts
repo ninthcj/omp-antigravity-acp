@@ -8,7 +8,11 @@ import { getSharedAccountMonitor } from "../../src/account-switch.ts";
 mock.module("@oh-my-pi/pi-ai", () => ({ createAssistantMessageEventStream: () => new class {
 	deferred = Promise.withResolvers(); push() {} end(msg: unknown) { this.deferred.resolve(msg); } result() { return this.deferred.promise; }
 } }));
-mock.module("@oh-my-pi/pi-catalog", () => ({}));
+mock.module("@oh-my-pi/pi-ai/providers/vision-guard", () => ({ flattenFallbackMediaBlocks: (v: unknown) => v, NON_VISION_IMAGE_PLACEHOLDER: "[image omitted]" }));
+mock.module("@oh-my-pi/pi-ai/providers/assistant-stream", () => ({ createInitialAssistantMessage: () => undefined,
+	finishStream: (s: { end(msg: unknown): void }, m: unknown) => s.end(m), failStream: (s: { end(msg: unknown): void }, m: unknown) => s.end(m) }));
+mock.module("@oh-my-pi/pi-ai/error", () => ({ finalize: async (error: Error) => ({ id: 1, message: error.message, stopReason: "error" }) }));
+mock.module("@oh-my-pi/pi-utils/shake-text", () => ({ matchesShakenText: (a: string, b: string) => a === b }));
 // OMP supplies the SDK; load the entry only after installing its doubles.
 const { default: register } = await import("../../index.ts");
 const home = process.env.HOME!;

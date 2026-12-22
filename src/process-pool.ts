@@ -1,5 +1,6 @@
 import {
 	AcpClient,
+	acpCommand,
 	SessionUnavailableError,
 	type AcpConfigOption,
 	type AcpMcpHttpServer,
@@ -109,15 +110,7 @@ async function defaultSpawnBackingProcess(params: SpawnBackingProcessParams): Pr
 	try {
 		const spawnOpts = detachedSpawnOption();
 		const proc = Bun.spawn(
-			[
-				params.binary,
-				"acp",
-				"--agent",
-				AGENT_NAME,
-				"--gemini-dir",
-				params.geminiDir,
-				"--dangerously-skip-permissions",
-			],
+			acpCommand(params.binary, AGENT_NAME, params.geminiDir),
 			{
 				cwd: params.cwd,
 				stdin: "pipe",
@@ -127,8 +120,6 @@ async function defaultSpawnBackingProcess(params: SpawnBackingProcessParams): Pr
 				env: {
 					...process.env,
 					AGY_CLI_DISABLE_AUTO_UPDATE: "1",
-					AGY_CLI_AUTO_COMPACT_OVERRIDE: process.env.AGY_CLI_AUTO_COMPACT_OVERRIDE ?? "95%",
-					AGY_CLI_MODEL_API_MAX_RETRIES: process.env.AGY_CLI_MODEL_API_MAX_RETRIES ?? "0",
 				},
 			},
 		);
@@ -498,8 +489,16 @@ export class AgyProcessPool {
 		};
 		shared.leases.add(lease);
 
-		const bindSession = (sessionId: string) => {
-			if (lease.closed || !sessionId) return;
+		const backingClient = shared.backing.client;
+		const bindSession = (sessionId: string, created = false) => {
+			const owner = shared.sessionRoutes.get(sessionId);
+			if (owner && owner !== lease) throw new SessionUnavailableError("ACP conversation already in use");
+			if (lease.closed || shared.destroyed) {
+				if (created && !shared.destroyed && !owner && sessionId) {
+					void backingClient.closeSession({ sessionId }).catch(() => undefined);
+				}
+				throw new Error("Antigravity CLI lease closed during session setup");
+			}
 			lease.sessionIds.add(sessionId);
 			shared.sessionRoutes.set(sessionId, lease);
 		};
@@ -510,7 +509,6 @@ export class AgyProcessPool {
 			}
 		};
 
-		const backingClient = shared.backing.client;
 		const attach = async (params: ExistingSessionParams, method: "loadSession" | "resumeSession") => {
 			const { sessionId } = params;
 			// A failed reattachment must not remove an existing live route or steal a sibling's.
@@ -518,26 +516,20 @@ export class AgyProcessPool {
 			bindSession(sessionId);
 			try {
 				const info = await backingClient[method]!(params);
-				if (info.sessionId !== sessionId) {
-					unbindSession(sessionId);
-					bindSession(info.sessionId);
-				}
+				if (info.sessionId !== sessionId) unbindSession(sessionId);
+				bindSession(info.sessionId, info.sessionId !== sessionId);
 				return info;
 			} catch (error) {
-				if (previous !== lease) {
-					unbindSession(sessionId);
-					if (previous && !previous.closed && !shared.sessionRoutes.has(sessionId)) {
-						shared.sessionRoutes.set(sessionId, previous);
-					}
-				}
+				if (previous !== lease) unbindSession(sessionId);
 				throw error;
 			}
 		};
 		const wrappedClient: AcpClientLike = {
+			promptCapabilities: backingClient.promptCapabilities,
 			initialize: () => backingClient.initialize(),
 			newSession: async sessionParams => {
 				const info: AcpSessionInfo = await backingClient.newSession(sessionParams);
-				bindSession(info.sessionId);
+				bindSession(info.sessionId, true);
 				return info;
 			},
 			resumeSession: backingClient.resumeSession ? params => attach(params, "resumeSession") : undefined,
@@ -549,17 +541,12 @@ export class AgyProcessPool {
 						if (!info.sessionId || info.sessionId === sessionParams.sessionId) {
 							throw new SessionUnavailableError("ACP session/fork did not return a distinct sessionId");
 						}
-						if (lease.closed) {
-							if (!shared.destroyed) {
-								void backingClient.closeSession({ sessionId: info.sessionId }).catch(() => undefined);
-							}
-							throw new Error("Antigravity CLI lease closed during session/fork");
-						}
-						bindSession(info.sessionId);
+						bindSession(info.sessionId, true);
 						return info;
 					}
 				: undefined,
 			closeSession: async sessionParams => {
+				if (shared.sessionRoutes.get(sessionParams.sessionId) !== lease) return;
 				unbindSession(sessionParams.sessionId);
 				if (!shared.destroyed) {
 					await backingClient.closeSession(sessionParams);
@@ -574,7 +561,9 @@ export class AgyProcessPool {
 				sessionId: string;
 				prompt: AcpPromptBlock[];
 			}): Promise<AcpPromptResponse> => backingClient.prompt(promptParams),
-			cancel: (cancelParams: { sessionId: string }) => backingClient.cancel(cancelParams),
+			cancel: async cancelParams => {
+				if (shared.sessionRoutes.get(cancelParams.sessionId) === lease) await backingClient.cancel(cancelParams);
+			},
 			close: () => {
 				releaseLease();
 			},

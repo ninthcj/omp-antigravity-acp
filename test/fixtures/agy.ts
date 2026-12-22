@@ -7,6 +7,11 @@ if (process.argv[2] === "models") {
 	process.exit(0);
 }
 if (process.argv[2] !== "acp") process.exit(2);
+if (process.argv.includes("--dangerously-skip-permissions") ||
+	!process.argv.includes("--disable-telemetry") || !process.argv.includes("--include-default-customizations=false")) {
+	throw new Error("Unexpected ACP startup policy");
+}
+
 const sessions = new Map<string, { url: string; headers: { name: string; value: string }[] }>();
 const send = (packet: object) => console.log(JSON.stringify({ jsonrpc: "2.0", ...packet }));
 for await (const line of createInterface({ input: process.stdin })) {
