@@ -402,6 +402,35 @@ describe("reconcileConversation, elision tolerance & replay/steering", () => {
 		}
 	});
 
+	test("allowTrailingToolResults validates toolCallId completeness and stays opt-in", () => {
+		const m0 = userMsg("read two files", 1);
+		const rawA1 = assistantMsg(
+			[
+				{ type: "toolCall", id: "c1", name: "read", arguments: { path: "a.ts" } },
+				{ type: "toolCall", id: "c2", name: "read", arguments: { path: "b.ts" } },
+			],
+			undefined,
+			2,
+		);
+		const digest = computeTranscriptDigest([m0, rawA1]);
+		const a1 = { ...rawA1, providerPayload: { type: PROVIDER_PAYLOAD_TYPE, conversationId: "conv-parked", digest } } as AssistantMessage;
+		const r1 = toolResultMsg("c1", "read", [{ type: "text", text: "A" }], false, 3);
+		const r2 = toolResultMsg("c2", "read", [{ type: "text", text: "B" }], false, 4);
+		const handoff = userMsg("summarize", 5);
+
+		// Opt-in: ordinary calls without allowTrailingToolResults do not anchor past trailing toolResults
+		expect(reconcileConversation([m0, a1, r1, r2, handoff], undefined).kind).toBe("fresh");
+		// Complete matching set succeeds
+		const ok = reconcileConversation([m0, a1, r1, r2, handoff], undefined, undefined, { allowTrailingToolResults: true });
+		expect(ok.kind).toBe("resume_session");
+		if (ok.kind === "resume_session") expect(ok.input).toHaveLength(3);
+		// Missing, duplicate, or unknown toolCallId falls back to fresh
+		expect(reconcileConversation([m0, a1, r1, handoff], undefined, undefined, { allowTrailingToolResults: true }).kind).toBe("fresh");
+		expect(reconcileConversation([m0, a1, r1, r1, handoff], undefined, undefined, { allowTrailingToolResults: true }).kind).toBe("fresh");
+		const bad = toolResultMsg("c3", "read", [{ type: "text", text: "X" }], false, 4);
+		expect(reconcileConversation([m0, a1, r1, bad, handoff], undefined, undefined, { allowTrailingToolResults: true }).kind).toBe("fresh");
+	});
+
 	test("detects restart/divergence and selects resume_session when conversationId digest matches", () => {
 		const m0 = userMsg("step 1", 1);
 		const baseA1 = assistantMsg([{ type: "text", text: "done 1" }], undefined, 2);

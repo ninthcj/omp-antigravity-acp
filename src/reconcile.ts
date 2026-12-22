@@ -76,7 +76,13 @@ export interface SyncedMessageEntry {
 	digest: string;
 	role: string;
 	parts?: NormalizedPart[];
-	toolResult?: { id: string; name: string; isError: boolean };
+	toolResult?: {
+		id: string;
+		name: string;
+		isError: boolean;
+		textBytes?: number;
+		textSha256?: string;
+	};
 }
 
 export interface SyncedHistoryState {
@@ -490,6 +496,13 @@ function readAgyProviderPayload(msg: Message): AgyProviderPayload | undefined {
 	};
 }
 
+export function extractToolResultPlainText(msg: ToolResultMessage): string {
+	return contentToPromptBlocks(msg.content)
+		.filter((block): block is Extract<AcpPromptBlock, { type: "text" }> => block.type === "text")
+		.map(block => block.text)
+		.join("\n");
+}
+
 export function snapshotSyncedHistory(
 	messages: readonly Message[],
 	pendingToolCallIds: readonly string[] = [],
@@ -502,6 +515,7 @@ export function snapshotSyncedHistory(
 		const line = canonicalJson(normalizeMessageForDigest(msg)) + "\n";
 		transcript.update(line);
 		structure?.update(canonicalJson(normalizeMessageForStructuralDigest(msg, parts)) + "\n");
+		const toolPlainText = msg.role === "toolResult" ? extractToolResultPlainText(msg) : undefined;
 		return {
 			digest: createHash("sha256").update(line).digest("hex"),
 			role: msg.role,
@@ -512,6 +526,8 @@ export function snapshotSyncedHistory(
 							id: msg.toolCallId,
 							name: msg.toolName,
 							isError: Boolean(msg.isError),
+							textBytes: Buffer.byteLength(toolPlainText!, "utf8"),
+							textSha256: createHash("sha256").update(toolPlainText!).digest("hex"),
 						},
 					}
 				: {}),
@@ -524,6 +540,7 @@ export function reconcileConversation(
 	messages: readonly Message[],
 	synced: SyncedHistoryState | undefined,
 	lookupSynced?: (conversationId: string, digest: string) => SyncedHistoryState | undefined,
+	options?: { allowTrailingToolResults?: boolean },
 ): ReconcilePlan {
 	if (
 		synced &&
@@ -544,9 +561,40 @@ export function reconcileConversation(
 		}
 	}
 
-	const lastResponse = messages.findLastIndex(msg => !isUserOrDeveloperMessage(msg));
+	const lastResponse = messages.findLastIndex(msg =>
+		options?.allowTrailingToolResults
+			? !isUserOrDeveloperMessage(msg) && msg.role !== "toolResult"
+			: !isUserOrDeveloperMessage(msg),
+	);
 	const payload = lastResponse >= 0 && readAgyProviderPayload(messages[lastResponse]!);
 	if (payload && lastResponse + 1 < messages.length) {
+		const tail = messages.slice(lastResponse + 1);
+		let tailValid = true;
+		if (options?.allowTrailingToolResults) {
+			const anchor = messages[lastResponse]!;
+			const expectedIds = new Set<string>();
+			if (anchor.role === "assistant" && Array.isArray(anchor.content)) {
+				for (const block of anchor.content) {
+					if (block.type === "toolCall" && typeof block.id === "string") expectedIds.add(block.id);
+				}
+			}
+			const seenIds = new Set<string>();
+			for (const msg of tail) {
+				if (msg.role === "toolResult") {
+					if (!expectedIds.has(msg.toolCallId) || seenIds.has(msg.toolCallId)) {
+						tailValid = false;
+						break;
+					}
+					seenIds.add(msg.toolCallId);
+				}
+			}
+			if (expectedIds.size > 0 && seenIds.size !== expectedIds.size) {
+				tailValid = false;
+			}
+		}
+		if (!tailValid) {
+			return { kind: "fresh", replay: [...messages] };
+		}
 		const prefix = messages.slice(0, lastResponse + 1);
 		const exactMatch = computeTranscriptDigest(prefix) === payload.digest;
 		const trackedSynced = !exactMatch ? lookupSynced?.(payload.conversationId, payload.digest) : undefined;
@@ -572,7 +620,7 @@ export function reconcileConversation(
 			digest: payload.digest,
 			...(payload.accountHash ? { accountHash: payload.accountHash } : {}),
 			...(payload.ownerSessionId ? { ownerSessionId: payload.ownerSessionId } : {}),
-			input: messages.slice(lastResponse + 1),
+			input: tail,
 		};
 	}
 
@@ -751,6 +799,16 @@ function renderReplayMessageBlocks(msg: Message, media: PromptMedia): AcpPromptB
 		...renderContent(msg.content, media, true),
 		{ type: "text", text: `</${tag}>` },
 	];
+}
+
+export function messageToPromptBlocks(
+	msg: Message,
+	media: PromptMedia = { image: true, audio: false },
+): AcpPromptBlock[] {
+	if (msg.role === "toolResult") {
+		return coalescePromptBlocks(renderReplayMessageBlocks(msg, media));
+	}
+	return contentToPromptBlocks(msg.content, media);
 }
 
 function measureTextBlocksBytes(blocks: readonly AcpPromptBlock[], coalesce = false): number {

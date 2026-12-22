@@ -1,3 +1,5 @@
+import { Database } from "bun:sqlite";
+import { randomUUID } from "node:crypto";
 import { describe, expect, test } from "bun:test";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -1776,7 +1778,7 @@ describe("AgyAcpHost integration suite (8 failure modes)", () => {
 			const tc = a1Tool.content.find(b => b.type === "toolCall")!;
 			expect(tc.type).toBe("toolCall");
 
-			// Side turn arrives while mainHost is parked mid-tool -> must fall back to fresh replay, NOT fork!
+			// Side turn (with tools, toolChoice !== "none") arrives while mainHost is parked mid-tool -> must fall back to fresh replay, NOT fork!
 			const sideRes = await runStep(
 				sideWhileParked,
 				{ systemPrompt: ["sys"], messages: [u1, a1Tool, userMsg("btw?", 2)], tools: readTools },
@@ -1786,16 +1788,49 @@ describe("AgyAcpHost integration suite (8 failure modes)", () => {
 			expect(parkedTransports[1]?.forkSessionCalls.length).toBe(0);
 			expect(parkedTransports[1]?.newSessionCalls.length).toBe(1);
 
-			// Main finishes turn 1 (commits D1) and then runs turn 2 (advances to D2)
+			// 13a-ii. Mid-turn read-only compaction handoff (toolChoice="none") arriving while mainHost is parked mid-tool
+			// MUST fork mainHost's conversationId (passing the new toolResult metadata + handoff prompt as delta) without disturbing mainHost!
+			const mainConvId = parkedTransports[0]?.newSessionCalls[0] ? (a1Tool as { providerPayload?: { conversationId?: string } }).providerPayload?.conversationId : undefined;
+			expect(mainConvId).toBeTruthy();
 			const tr1 = toolResultMsg((tc as { id: string }).id, "read", [{ type: "text", text: "file-body" }], false, 3);
+			const handoffWhileParked = new AgyAcpHost({
+				startTransport: startParked,
+				schedule: clock.schedule,
+				disableAccountWatch: true,
+				conversationTailTracker: tracker,
+				ephemeral: true,
+			});
+			try {
+				const handoffRes = await runStep(
+					handoffWhileParked,
+					{ systemPrompt: ["sys"], messages: [u1, a1Tool, tr1, userMsg("Create handoff summary", 4)] },
+					{ sessionId: "omp-main:side:handoff", toolChoice: "none" } as Parameters<AgyAcpHost["step"]>[2],
+				);
+				expect(handoffRes.stopReason).toBe("stop");
+				expect(parkedTransports[2]?.forkSessionCalls.length).toBe(1);
+				expect(parkedTransports[2]?.forkSessionCalls[0]?.sessionId).toBe(mainConvId);
+				expect(parkedTransports[2]?.newSessionCalls.length).toBe(0);
+				const handoffPrompt = JSON.stringify(parkedTransports[2]?.prompts[0]?.prompt);
+				expect(handoffPrompt).toContain(`<tool_result id=\\"${(tc as { id: string }).id}\\" name=\\"read\\" error=false>`);
+				expect(handoffPrompt).toContain("file-body");
+				expect(handoffPrompt).toContain("Create handoff summary");
+				expect(handoffPrompt).not.toContain("Read a.ts");
+			} finally {
+				await handoffWhileParked.dispose();
+			}
+
+			// Main finishes turn 1 (commits D1) with its original parked MCP call intact and no cancel/replay!
 			const a1Done = await runStep(
 				mainHost,
 				{ systemPrompt: ["sys"], messages: [u1, a1Tool, tr1], tools: readTools },
 				{ sessionId: "omp-main" },
 			);
 			expect(a1Done.stopReason).toBe("stop");
+			expect(a1Done.content.some(b => b.type === "text" && b.text.includes("Done: file-body"))).toBe(true);
+			expect(parkedTransports[0]?.cancelCalls.length).toBe(0);
+			expect(parkedTransports[0]?.newSessionCalls.length).toBe(1);
 
-			const u2 = userMsg("Second turn", 4);
+			const u2 = userMsg("Second turn", 5);
 			const a2Done = await runStep(
 				mainHost,
 				{ systemPrompt: ["sys"], messages: [u1, a1Tool, tr1, a1Done, u2], tools: readTools },
@@ -1807,14 +1842,14 @@ describe("AgyAcpHost integration suite (8 failure modes)", () => {
 			// tracker sees digest mismatch -> MUST NOT fork (would leak Turn 2), uses fresh replay instead!
 			const staleRes = await runStep(
 				staleForkHost,
-				{ systemPrompt: ["sys"], messages: [u1, a1Tool, tr1, a1Done, userMsg("Rewind fork", 5)], tools: readTools },
+				{ systemPrompt: ["sys"], messages: [u1, a1Tool, tr1, a1Done, userMsg("Rewind fork", 6)], tools: readTools },
 				{ sessionId: "omp-fork-old" },
 			);
 			expect(staleRes.stopReason).toBe("stop");
-			expect(parkedTransports[2]?.forkSessionCalls.length).toBe(0);
-			expect(parkedTransports[2]?.newSessionCalls.length).toBe(1);
-			expect(JSON.stringify(parkedTransports[2]?.prompts[0]?.prompt)).toContain("Rewind fork");
-			expect(JSON.stringify(parkedTransports[2]?.prompts[0]?.prompt)).not.toContain("Second turn");
+			expect(parkedTransports[3]?.forkSessionCalls.length).toBe(0);
+			expect(parkedTransports[3]?.newSessionCalls.length).toBe(1);
+			expect(JSON.stringify(parkedTransports[3]?.prompts[0]?.prompt)).toContain("Rewind fork");
+			expect(JSON.stringify(parkedTransports[3]?.prompts[0]?.prompt)).not.toContain("Second turn");
 		} finally {
 			await mainHost.dispose();
 			await sideWhileParked.dispose();
@@ -2008,6 +2043,226 @@ describe("AgyAcpHost integration suite (8 failure modes)", () => {
 			expect(transports[0]?.prompts.length).toBe(2);
 		} finally {
 			await host.dispose();
+		}
+	});
+
+	test("15. syncs >=16KB OMP shake into Copy-on-Write SQLite DB clone across post-turn and mid-turn parked states without restarting transport", async () => {
+		const tempGemini = await mkdtemp(path.join(tmpdir(), "agy-cow-host-"));
+		const convDir = path.join(tempGemini, "antigravity-cli", "conversations");
+		await mkdir(convDir, { recursive: true });
+
+		function protoVarint(n: number): Uint8Array {
+			const out: number[] = [];
+			let v = n >>> 0;
+			while (v >= 0x80) {
+				out.push((v & 0x7f) | 0x80);
+				v >>>= 7;
+			}
+			out.push(v);
+			return new Uint8Array(out);
+		}
+		function protoField2(fieldNo: number, data: Uint8Array | string): Uint8Array {
+			const b = typeof data === "string" ? new TextEncoder().encode(data) : data;
+			const t = protoVarint((fieldNo << 3) | 2);
+			const l = protoVarint(b.length);
+			const res = new Uint8Array(t.length + l.length + b.length);
+			res.set(t, 0);
+			res.set(l, t.length);
+			res.set(b, t.length + l.length);
+			return res;
+		}
+		function writeSessionDb(sessionId: string, toolCallId: string, bigBody: string) {
+			const trajId = randomUUID();
+			const db = new Database(path.join(convDir, `${sessionId}.db`));
+			db.exec(`
+				CREATE TABLE IF NOT EXISTS trajectory_meta (trajectory_id text PRIMARY KEY, cascade_id text);
+				CREATE TABLE IF NOT EXISTS steps (idx integer PRIMARY KEY, step_type integer, step_payload blob);
+				DELETE FROM trajectory_meta;
+				DELETE FROM steps;
+			`);
+			db.query("INSERT INTO trajectory_meta VALUES (?, ?)").run(trajId, sessionId);
+			const inner = new Uint8Array([
+				...protoField2(1, trajId),
+				...protoField2(2, sessionId),
+				...protoField2(4, `<tool_result id=${JSON.stringify(toolCallId)} name="read">\n${bigBody}\n</tool_result>`),
+			]);
+			const step14 = new Uint8Array([0x08, 14, ...protoField2(5, inner)]);
+			db.query("INSERT INTO steps VALUES (0, 14, ?)").run(step14);
+			db.close();
+		}
+
+		const clock = new VirtualClock();
+		let pendingToolPrompt: MockPromptCall | undefined;
+		let steeringCall: MockPromptCall | undefined;
+		const { startTransport, transports } = createMockTransportFactory({
+			async onPrompt(transport, call) {
+				const text = JSON.stringify(call.prompt);
+				// Superseding >8KB steering prompt while a tool call is parked
+				if (pendingToolPrompt && text.includes("<tool_result") && !text.includes("cancelled before the tool transport deadline")) {
+					const prior = pendingToolPrompt;
+					pendingToolPrompt = undefined;
+					steeringCall = call;
+					prior.resolve({ stopReason: "end_turn" });
+					return;
+				}
+				if (text.includes("Read a.ts") || text.includes("Read b.ts") || text.includes("Read c.ts")) {
+					pendingToolPrompt = call;
+					steeringCall = undefined;
+					transport.emitUpdate(call.sessionId, { sessionUpdate: "tool_call", title: "mcp_omp_read" });
+					const out = await transport.callTool("read", { path: "f.ts" }, call.sessionId);
+					if (call.cancelled) {
+						if (pendingToolPrompt === call) pendingToolPrompt = undefined;
+						return;
+					}
+					const active = steeringCall ?? call;
+					steeringCall = undefined;
+					if (pendingToolPrompt === call) pendingToolPrompt = undefined;
+					transport.emitUpdate(call.sessionId, {
+						sessionUpdate: "agent_message_chunk",
+						content: { type: "text", text: `read:${out.content[0]?.type === "text" ? out.content[0].text.slice(0, 20) : ""}` },
+					});
+					active.resolve({ stopReason: "end_turn" });
+					return;
+				}
+				transport.emitUpdate(call.sessionId, {
+					sessionUpdate: "agent_message_chunk",
+					content: { type: "text", text: "done" },
+				});
+				call.resolve({ stopReason: "end_turn" });
+			},
+		});
+
+		const readTools = [
+			{
+				name: "read",
+				description: "Read file",
+				parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] } as never,
+			},
+		];
+		const host = new AgyAcpHost({
+			geminiDir: tempGemini,
+			startTransport,
+			schedule: clock.schedule,
+			disableAccountWatch: true,
+		});
+
+		try {
+			// 1. Initial tool call + >20KB steered toolResult commits initialConvId
+			const u1 = userMsg("Read a.ts", 1);
+			const a1Tool = await runStep(host, { systemPrompt: ["sys"], messages: [u1], tools: readTools });
+			const tc1 = a1Tool.content.find(b => b.type === "toolCall") as { id: string };
+			const initialConvId = (a1Tool as { providerPayload?: { conversationId?: string } }).providerPayload!.conversationId!;
+			const big1 = "alpha_payload_".repeat(1500); // ~21KB
+			const tr1 = toolResultMsg(tc1.id, "read", [{ type: "text", text: big1 }], false, 2);
+			const a1Done = await runStep(host, { systemPrompt: ["sys"], messages: [u1, a1Tool, tr1], tools: readTools });
+			expect(a1Done.stopReason).toBe("stop");
+			writeSessionDb(initialConvId, tc1.id, big1);
+
+			// 2. Post-turn shake (>=16KB) clones initialConvId.db -> cowId1.db and resumes on the SAME transport!
+			const tr1Shaken = toolResultMsg(tc1.id, "read", [{ type: "text", text: "[shaken ~5200 tokens]" }], false, 2);
+			const u2 = userMsg("Summarize", 3);
+			const a2Done = await runStep(host, {
+				systemPrompt: ["sys"],
+				messages: [u1, a1Tool, tr1Shaken, a1Done, u2],
+				tools: readTools,
+			});
+			expect(a2Done.stopReason).toBe("stop");
+			const cowId1 = (a2Done as { providerPayload?: { conversationId?: string } }).providerPayload!.conversationId!;
+			expect(cowId1).not.toBe(initialConvId);
+			expect(transports).toHaveLength(1);
+			expect(transports[0]?.closeSessionCalls).toContain(initialConvId);
+			expect(transports[0]?.loadSessionCalls.map(c => c.sessionId)).toContain(cowId1);
+
+			// 3. Next turn without additional shake MUST NOT re-clone!
+			const u3 = userMsg("Read b.ts", 4);
+			const a3Tool = await runStep(host, {
+				systemPrompt: ["sys"],
+				messages: [u1, a1Tool, tr1Shaken, a1Done, u2, a2Done, u3],
+				tools: readTools,
+			});
+			expect(a3Tool.stopReason).toBe("toolUse");
+			expect((a3Tool as { providerPayload?: { conversationId?: string } }).providerPayload?.conversationId).toBe(cowId1);
+			expect(transports[0]?.loadSessionCalls).toHaveLength(1);
+
+			const tc3 = a3Tool.content.find(b => b.type === "toolCall") as { id: string };
+			const big2 = "beta_payload_".repeat(1600); // ~20.8KB
+			const tr3Big = toolResultMsg(tc3.id, "read", [{ type: "text", text: big2 }], false, 5);
+			const a3Done = await runStep(host, {
+				systemPrompt: ["sys"],
+				messages: [u1, a1Tool, tr1Shaken, a1Done, u2, a2Done, u3, a3Tool, tr3Big],
+				tools: readTools,
+			});
+			expect(a3Done.stopReason).toBe("stop");
+			writeSessionDb(cowId1, tc3.id, big2);
+
+			// 4. Mid-turn parked shake preflight guard: if DB lacks matching payload (cannot reach 16KB actual savings),
+			// MUST NOT cancel/detach the live parked MCP call!
+			const u4 = userMsg("Read c.ts", 6);
+			const a4Tool = await runStep(host, {
+				systemPrompt: ["sys"],
+				messages: [u1, a1Tool, tr1Shaken, a1Done, u2, a2Done, u3, a3Tool, tr3Big, a3Done, u4],
+				tools: readTools,
+			});
+			expect(a4Tool.stopReason).toBe("toolUse");
+			const tc4 = a4Tool.content.find(b => b.type === "toolCall") as { id: string };
+			const tr4 = toolResultMsg(tc4.id, "read", [{ type: "text", text: "c-final-body" }], false, 7);
+			const tr3Shaken = toolResultMsg(tc3.id, "read", [{ type: "text", text: "[shaken ~5100 tokens]" }], false, 5);
+
+			// First overwrite cowId1.db with unrelated toolCallId -> preflight returns false -> 0 cancelCalls!
+			writeSessionDb(cowId1, "unrelated_call_id", "other".repeat(100));
+			const a4NoCow = await runStep(host, {
+				systemPrompt: ["sys"],
+				messages: [u1, a1Tool, tr1Shaken, a1Done, u2, a2Done, u3, a3Tool, tr3Shaken, a3Done, u4, a4Tool, tr4],
+				tools: readTools,
+			});
+			expect(a4NoCow.stopReason).toBe("stop");
+			expect(transports[0]?.cancelCalls).toHaveLength(0);
+			expect((a4NoCow as { providerPayload?: { conversationId?: string } }).providerPayload?.conversationId).toBe(cowId1);
+
+			// 5. Real mid-turn parked shake when DB matches >=16KB: detaches cleanly, COW-clones, and resumes cowId2!
+			const big3 = "gamma_payload_".repeat(1600);
+			const u5 = userMsg("Read b.ts", 8);
+			const a5Tool = await runStep(host, {
+				systemPrompt: ["sys"],
+				messages: [u1, a1Tool, tr1Shaken, a1Done, u2, a2Done, u3, a3Tool, tr3Shaken, a3Done, u4, a4Tool, tr4, a4NoCow, u5],
+				tools: readTools,
+			});
+			const tc5 = a5Tool.content.find(b => b.type === "toolCall") as { id: string };
+			const tr5Big = toolResultMsg(tc5.id, "read", [{ type: "text", text: big3 }], false, 9);
+			const a5Done = await runStep(host, {
+				systemPrompt: ["sys"],
+				messages: [u1, a1Tool, tr1Shaken, a1Done, u2, a2Done, u3, a3Tool, tr3Shaken, a3Done, u4, a4Tool, tr4, a4NoCow, u5, a5Tool, tr5Big],
+				tools: readTools,
+			});
+			expect(a5Done.stopReason).toBe("stop");
+			writeSessionDb(cowId1, tc5.id, big3);
+
+			const u6 = userMsg("Read c.ts", 10);
+			const a6Tool = await runStep(host, {
+				systemPrompt: ["sys"],
+				messages: [u1, a1Tool, tr1Shaken, a1Done, u2, a2Done, u3, a3Tool, tr3Shaken, a3Done, u4, a4Tool, tr4, a4NoCow, u5, a5Tool, tr5Big, a5Done, u6],
+				tools: readTools,
+			});
+			expect(a6Tool.stopReason).toBe("toolUse");
+			const tc6 = a6Tool.content.find(b => b.type === "toolCall") as { id: string };
+			const tr6 = toolResultMsg(tc6.id, "read", [{ type: "text", text: "c2-final-body" }], false, 11);
+			const tr5Shaken = toolResultMsg(tc5.id, "read", [{ type: "text", text: "[shaken ~5400 tokens]" }], false, 9);
+
+			const a6Done = await runStep(host, {
+				systemPrompt: ["sys"],
+				messages: [u1, a1Tool, tr1Shaken, a1Done, u2, a2Done, u3, a3Tool, tr3Shaken, a3Done, u4, a4Tool, tr4, a4NoCow, u5, a5Tool, tr5Shaken, a5Done, u6, a6Tool, tr6],
+				tools: readTools,
+			});
+			expect(a6Done.stopReason).toBe("stop");
+			const cowId2 = (a6Done as { providerPayload?: { conversationId?: string } }).providerPayload!.conversationId!;
+			expect(cowId2).not.toBe(cowId1);
+			expect(transports).toHaveLength(1);
+			expect(transports[0]?.cancelCalls).toContain(cowId1);
+			expect(transports[0]?.loadSessionCalls.map(c => c.sessionId)).toContain(cowId2);
+			expect(JSON.stringify(transports[0]?.prompts.at(-1)?.prompt)).toContain("c2-final-body");
+		} finally {
+			await host.dispose();
+			await rm(tempGemini, { recursive: true, force: true });
 		}
 	});
 });
