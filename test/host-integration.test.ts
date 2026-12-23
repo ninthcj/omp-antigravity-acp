@@ -2265,4 +2265,192 @@ describe("AgyAcpHost integration suite (8 failure modes)", () => {
 			await rm(tempGemini, { recursive: true, force: true });
 		}
 	});
+
+	test("16. ephemeral handoff cold-replay error includes exact fork-skip diagnostic reason", async () => {
+		const clock = new VirtualClock();
+		const tracker = new ConversationTailTracker();
+		const { startTransport } = createMockTransportFactory({
+			onPrompt(transport, call) {
+				transport.emitUpdate(call.sessionId, {
+					sessionUpdate: "agent_message_chunk",
+					content: { type: "text", text: "Done." },
+				});
+				call.resolve({ stopReason: "end_turn" });
+			},
+		});
+
+		const mainHost = new AgyAcpHost({
+			startTransport,
+			schedule: clock.schedule,
+			disableAccountWatch: true,
+			conversationTailTracker: tracker,
+		});
+		const ephemeralHost = new AgyAcpHost({
+			startTransport,
+			schedule: clock.schedule,
+			disableAccountWatch: true,
+			conversationTailTracker: tracker,
+			ephemeral: true,
+			maxReplayBytes: 4000,
+		});
+
+		try {
+			const bigText = "X".repeat(5000);
+			const u1 = userMsg(bigText, 1);
+			const a1 = await runStep(mainHost, { systemPrompt: ["sys"], messages: [u1] }, { sessionId: "omp-main" });
+			expect(a1.stopReason).toBe("stop");
+			const convId = (a1 as { providerPayload?: { conversationId?: string } }).providerPayload!.conversationId!;
+
+			// Case A: tampered prefix entry -> entry_mismatch diagnostic
+			const tamperedU1 = userMsg(`${bigText}-edited`, 1);
+			const errMismatch = await runStep(
+				ephemeralHost,
+				{ systemPrompt: ["sys"], messages: [tamperedU1, a1, userMsg("handoff", 2)] },
+				{ sessionId: "omp-main:side:1", toolChoice: "none" } as Parameters<AgyAcpHost["step"]>[2],
+			);
+			expect(errMismatch.stopReason).toBe("error");
+			expect(errMismatch.errorMessage).toContain("ACP context too large:");
+			expect(errMismatch.errorMessage).toContain("[fork skipped: entry_mismatch(idx=n0,prefix=n2,recRole=user,curRole=user");
+
+			// Case B: parent conversation is inflight -> canForkAt_false diagnostic
+			tracker.markInFlight(convId);
+			const errInFlight = await runStep(
+				ephemeralHost,
+				{ systemPrompt: ["sys"], messages: [u1, a1, userMsg("handoff", 3)] },
+				{ sessionId: "omp-main:side:2", toolChoice: "none" } as Parameters<AgyAcpHost["step"]>[2],
+			);
+			expect(errInFlight.stopReason).toBe("error");
+			expect(errInFlight.errorMessage).toContain("ACP context too large:");
+			expect(errInFlight.errorMessage).toContain("[fork skipped: canForkAt_false(inflight,allowParked=true)]");
+
+			// Case C: valid payload with no trailing messages reports empty_tail (not no_payload)
+			const { reconcileConversation } = await import("../src/reconcile.ts");
+			const { isQuotaOrAuthError } = await import("../src/utils.ts");
+			let emptyTailReason = "";
+			reconcileConversation([u1, a1], undefined, undefined, {
+				onFallback: r => {
+					emptyTailReason = r;
+				},
+			});
+			expect(emptyTailReason).toBe("empty_tail(lastResponse=n1,msgs=n2)");
+
+			// Case D: budget errors never misclassify as quota/auth errors (both n-prefixed diagnostics and bare 401/403/429 byte counts)
+			expect(
+				isQuotaOrAuthError(
+					new Error(
+						"ACP context too large: 429000 UTF-8 bytes exceed the 180000-byte prompt budget. [fork skipped: prefix_len_mismatch(prefix=n429,synced=n403)]",
+					),
+				),
+			).toBe(false);
+			for (const bytes of [401, 403, 429]) {
+				expect(
+					isQuotaOrAuthError(new Error(`ACP context too large: ${bytes} UTF-8 bytes exceed the 100-byte prompt budget.`)),
+				).toBe(false);
+			}
+		} finally {
+			await mainHost.dispose();
+			await ephemeralHost.dispose();
+		}
+	});
+
+	test("17. holdLimitMs detach restores parked fork eligibility for mid-turn handoff once cancellation settles", async () => {
+		const clock = new VirtualClock();
+		const tracker = new ConversationTailTracker();
+		let mainTurn = 0;
+		const detachedReply = Promise.withResolvers<McpToolOutput>();
+		const { startTransport, transports } = createMockTransportFactory({
+			async onPrompt(transport, call) {
+				if (transport === transports[0]) {
+					mainTurn++;
+					if (mainTurn === 1) {
+						transport.emitUpdate(call.sessionId, {
+							sessionUpdate: "tool_call",
+							title: "mcp_omp_wait",
+						});
+						detachedReply.resolve(await transport.callTool("wait", { seconds: 170 }, call.sessionId));
+						return;
+					}
+				}
+				transport.emitUpdate(call.sessionId, {
+					sessionUpdate: "agent_message_chunk",
+					content: { type: "text", text: "Handoff summary after long tool." },
+				});
+				call.resolve({ stopReason: "end_turn" });
+			},
+		});
+
+		const waitTools: Context["tools"] = [
+			{
+				name: "wait",
+				description: "Wait for background job",
+				parameters: { type: "object", properties: { seconds: { type: "number" } } } as never,
+			},
+		];
+		const mainHost = new AgyAcpHost({
+			startTransport,
+			schedule: clock.schedule,
+			disableAccountWatch: true,
+			conversationTailTracker: tracker,
+			holdLimitMs: 1000,
+			cancelTimeoutMs: 500,
+		});
+		const handoffHost = new AgyAcpHost({
+			startTransport,
+			schedule: clock.schedule,
+			disableAccountWatch: true,
+			conversationTailTracker: tracker,
+			ephemeral: true,
+			maxReplayBytes: 4000,
+		});
+
+		try {
+			const bigText = "W".repeat(5000);
+			const u1 = userMsg(bigText, 1);
+			const a1Tool = await runStep(
+				mainHost,
+				{ systemPrompt: ["sys"], messages: [u1], tools: waitTools },
+				{ sessionId: "omp-main" },
+			);
+			expect(a1Tool.stopReason).toBe("toolUse");
+			const payload = (a1Tool as { providerPayload?: { conversationId?: string; digest?: string } }).providerPayload!;
+			const tc = a1Tool.content.find(b => b.type === "toolCall") as { id: string };
+
+			// Trigger holdLimitMs expiry -> #detachParked marks dirty while cancelling, then restores parked once settled
+			clock.advance(1000);
+			// Immediately after triggering cancel (before microtasks settle), fork MUST be blocked
+			expect(tracker.canForkAt(payload.conversationId!, payload.digest!, { allowParked: true })).toBe(false);
+			const reply = await detachedReply.promise;
+			expect(reply.isError).toBe(true);
+			await flushMicrotasks();
+
+			// After clean detach, parked fork eligibility is restored for toolChoice="none" handoff (not for regular forks)
+			expect(tracker.canForkAt(payload.conversationId!, payload.digest!, { allowParked: true })).toBe(true);
+			expect(tracker.canForkAt(payload.conversationId!, payload.digest!, { allowParked: false })).toBe(false);
+
+			// Ephemeral handoff (>4000B history) forks cleanly instead of falling back to cold replay
+			const tr1 = toolResultMsg(tc.id, "wait", [{ type: "text", text: "job done" }], false, 2);
+			const handoffRes = await runStep(
+				handoffHost,
+				{ systemPrompt: ["sys"], messages: [u1, a1Tool, tr1, userMsg("Generate handoff", 3)] },
+				{ sessionId: "omp-main:side:1", toolChoice: "none" } as Parameters<AgyAcpHost["step"]>[2],
+			);
+			expect(handoffRes.stopReason).toBe("stop");
+			expect(transports[1]?.forkSessionCalls.length).toBe(1);
+			expect(transports[1]?.forkSessionCalls[0]?.sessionId).toBe(payload.conversationId);
+			expect(transports[1]?.newSessionCalls.length).toBe(0);
+
+			// Negative tracker invariants: missing entry cannot beginControlledDetach, and intervening markDirty blocks restore
+			expect(tracker.beginControlledDetach("missing-conv-id", "any-digest")).toBeUndefined();
+			const dummySynced = { entries: [], pendingToolCallIds: [], digest: payload.digest! };
+			const token = tracker.beginControlledDetach(payload.conversationId!, payload.digest!);
+			expect(token).toBeDefined();
+			expect(tracker.canForkAt(payload.conversationId!, payload.digest!, { allowParked: true })).toBe(false);
+			tracker.markDirty(payload.conversationId!);
+			expect(tracker.restoreParkedAfterDetach(payload.conversationId!, payload.digest!, dummySynced, token!)).toBe(false);
+			expect(tracker.canForkAt(payload.conversationId!, payload.digest!, { allowParked: true })).toBe(false);
+		} finally {
+			await mainHost.dispose();
+			await handoffHost.dispose();
+		}
+	});
 });

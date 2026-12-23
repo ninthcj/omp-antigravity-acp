@@ -79,6 +79,24 @@ test("registers only chat capabilities unless full mode is explicitly enabled", 
 					const end = await named("main", [...messages,main,{role:"user",content:"continue"},next,{role:"user",content:"done"}]);
 					assert.equal(end.providerPayload.conversationId, main.providerPayload.conversationId);
 					assert.equal(await Bun.file(process.env.HOME+"/orphan-ended").text(), "true");
+					// Simulate OMP re-binding the extension for a child session in the same runtime:
+					// a second register() creates a replacement streamSimple, which must still share
+					// the module-level ConversationTailTracker so ephemeral handoff forks main after shake.
+					let provider2;
+					register({ registerCommand: () => {}, registerProvider: (_, config) => provider2 = config, on: () => {} });
+					const trRaw = { role: "toolResult", toolCallId: "tc_rebind", toolName: "read", content: [{ type: "text", text: "raw-body" }], isError: false };
+					const asstCall = { role: "assistant", content: [{ type: "toolCall", id: "tc_rebind", name: "read", arguments: {} }] };
+					const mainWithTool = await named("main", [...messages, main, { role: "user", content: "continue" }, next, { role: "user", content: "done" }, end, asstCall, trRaw]);
+					assert.equal(mainWithTool.stopReason, "stop", mainWithTool.errorMessage);
+					const trShaken = { ...trRaw, content: [{ type: "text", text: "[shaken ~100 tokens]" }] };
+					const handoff2 = await provider2.streamSimple(
+						model,
+						{ messages: [...messages, main, { role: "user", content: "continue" }, next, { role: "user", content: "done" }, end, asstCall, trShaken, mainWithTool, { role: "user", content: "handoff" }], tools: [] },
+						{ sessionId: "main:side:handoff2", toolChoice: "none" },
+					).result();
+					assert.equal(handoff2.stopReason, "stop", handoff2.errorMessage);
+					const afterRebindEvents = (await Bun.file(process.env.HOME+"/acp-events").text()).trim().split("\\n").map(s=>JSON.parse(s));
+					assert.ok(afterRebindEvents.some(e => e.method === "session/fork" && e.sessionId === mainWithTool.providerPayload.conversationId));
 					for (const entry of state.values()) entry.close();
 				}
 				shutdown({});

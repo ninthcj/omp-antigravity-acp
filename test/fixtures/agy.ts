@@ -28,9 +28,9 @@ for await (const line of createInterface({ input: process.stdin })) {
 			_meta: { antigravity: { systemPrompt: { append: true } } },
 		},
 	};
-	if (method === "session/new") {
+	if (method === "session/new" || method === "session/fork") {
 		const sessionId = crypto.randomUUID();
-		sessions.set(sessionId, params.mcpServers[0]);
+		sessions.set(sessionId, params.mcpServers?.[0]);
 		result = { sessionId, configOptions: [{ id: "model", currentValue: "chat-high", options: [{ value: "chat-high" }] }] };
 	}
 	if (method === "initialize" && existsSync(`${process.env.HOME}/recorded`)) {

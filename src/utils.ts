@@ -198,6 +198,7 @@ export function extractErrorHttpStatus(error: unknown): number | undefined {
 		}
 	}
 	const msg = error instanceof Error ? error.message : typeof error === "string" ? error : "";
+	if (msg.startsWith("ACP context too large:")) return undefined;
 	if (AUTH_ERROR_RE.test(msg)) return /\b403\b/.test(msg) ? 403 : 401;
 	if (RATE_LIMIT_RE.test(msg)) return 429;
 	return undefined;

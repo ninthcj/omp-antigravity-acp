@@ -112,6 +112,7 @@ class SessionHosts extends Map<string, AgyAcpHost> {
 
 // OMP may bind the extension separately for child sessions in the same runtime.
 const accountAvailability = new AccountAvailability();
+const conversationTailTracker = new ConversationTailTracker();
 
 export default function (pi: ExtensionAPI) {
 	setShakeMatcher(matchesShakenText);
@@ -128,7 +129,6 @@ export default function (pi: ExtensionAPI) {
 	const sharedTransportStarter = processPool.createTransportStarter();
 	let shapes: Pick<StartTransportParams, "binary" | "geminiDir" | "cwd" | "tools">[] = [];
 	let warmHelpers: ((signal: AbortSignal) => Promise<void>)[] = [];
-	const conversationTailTracker = new ConversationTailTracker();
 	let owner: ExtensionContext | undefined;
 	const exits = new Set<Promise<number>>();
 	const rotation: StepRotation = new StepRotation(path.join(defaultGeminiDir(), ".omp-acp-peers"), monitor, {

@@ -540,7 +540,7 @@ export function reconcileConversation(
 	messages: readonly Message[],
 	synced: SyncedHistoryState | undefined,
 	lookupSynced?: (conversationId: string, digest: string) => SyncedHistoryState | undefined,
-	options?: { allowTrailingToolResults?: boolean },
+	options?: { allowTrailingToolResults?: boolean; onFallback?: (reason: string) => void },
 ): ReconcilePlan {
 	if (
 		synced &&
@@ -570,6 +570,8 @@ export function reconcileConversation(
 	if (payload && lastResponse + 1 < messages.length) {
 		const tail = messages.slice(lastResponse + 1);
 		let tailValid = true;
+		let expectedToolCount = 0;
+		let seenToolCount = 0;
 		if (options?.allowTrailingToolResults) {
 			const anchor = messages[lastResponse]!;
 			const expectedIds = new Set<string>();
@@ -588,11 +590,14 @@ export function reconcileConversation(
 					seenIds.add(msg.toolCallId);
 				}
 			}
+			expectedToolCount = expectedIds.size;
+			seenToolCount = seenIds.size;
 			if (expectedIds.size > 0 && seenIds.size !== expectedIds.size) {
 				tailValid = false;
 			}
 		}
 		if (!tailValid) {
+			options?.onFallback?.(`tail_invalid(expected=n${expectedToolCount},seen=n${seenToolCount},tail=n${tail.length})`);
 			return { kind: "fresh", replay: [...messages] };
 		}
 		const prefix = messages.slice(0, lastResponse + 1);
@@ -622,6 +627,31 @@ export function reconcileConversation(
 			...(payload.ownerSessionId ? { ownerSessionId: payload.ownerSessionId } : {}),
 			input: tail,
 		};
+		if (options?.onFallback) {
+			if (trackedSynced === undefined) {
+				options.onFallback(`no_tracked_synced(prefix=n${prefix.length})`);
+			} else if (prefix.length !== trackedSynced.entries.length) {
+				options.onFallback(`prefix_len_mismatch(prefix=n${prefix.length},synced=n${trackedSynced.entries.length})`);
+			} else {
+				const mismatchIdx = trackedSynced.entries.findIndex((entry, i) => !entryMatchesMessage(entry, prefix[i]!));
+				const entry = mismatchIdx >= 0 ? trackedSynced.entries[mismatchIdx] : undefined;
+				const cur = mismatchIdx >= 0 ? prefix[mismatchIdx] : undefined;
+				const toolDetail =
+					cur?.role === "toolResult"
+						? `,idMatch=${entry?.toolResult?.id === cur.toolCallId},shaken=${isShakenOrCompactedToolResult(cur)},hasMedia=${hasMedia(cur)}`
+						: "";
+				options.onFallback(
+					`entry_mismatch(idx=n${mismatchIdx},prefix=n${prefix.length},recRole=${entry?.role ?? "none"},curRole=${cur?.role ?? "none"},recParts=n${entry?.parts?.length ?? 0}${toolDetail})`,
+				);
+			}
+		}
+	} else if (options?.onFallback) {
+		if (payload) {
+			options.onFallback(`empty_tail(lastResponse=n${lastResponse},msgs=n${messages.length})`);
+		} else {
+			const lastRole = lastResponse >= 0 ? messages[lastResponse]!.role : "none";
+			options.onFallback(`no_payload(lastResponse=n${lastResponse},msgs=n${messages.length},lastRole=${lastRole})`);
+		}
 	}
 
 	return { kind: "fresh", replay: [...messages] };

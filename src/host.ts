@@ -203,11 +203,11 @@ export interface AgyAcpHostOptions {
 }
 
 const MAX_TRACKED_CONVERSATION_TAILS = 512;
-const MAX_TRACKED_SYNCED_SNAPSHOTS = 16;
+const MAX_TRACKED_SYNCED_SNAPSHOTS = 64;
 
 type ConversationTailState =
 	| { state: "inflight" }
-	| { state: "dirty" }
+	| { state: "dirty"; detachToken?: symbol }
 	| { state: "parked"; digest: string; synced?: SyncedHistoryState }
 	| { state: "committed"; digest: string; synced?: SyncedHistoryState };
 
@@ -266,6 +266,39 @@ export class ConversationTailTracker {
 	}
 
 	/**
+	 * Marks a currently-parked conversation `dirty` for the duration of a controlled
+	 * `#detachParked` cancel and returns a one-shot ownership token. Only returns a token
+	 * when the tracker positively holds `state === "parked"` at `digest` (never for missing,
+	 * evicted, in-flight, or already-dirty entries).
+	 */
+	beginControlledDetach(conversationId: string, digest: string): symbol | undefined {
+		if (!conversationId || !digest) return undefined;
+		const entry = this.#entries.get(conversationId);
+		if (entry?.state !== "parked" || entry.digest !== digest) return undefined;
+		const detachToken = Symbol("detach");
+		this.#dropSyncedRef(conversationId);
+		this.#set(conversationId, { state: "dirty", detachToken });
+		return detachToken;
+	}
+
+	/**
+	 * Restores `parked` eligibility after controlled detach completes cleanly, ONLY if no
+	 * intervening tracker mutation (`markDirty`, `markInFlight`, `clear`, etc.) replaced the
+	 * detach token.
+	 */
+	restoreParkedAfterDetach(
+		conversationId: string,
+		digest: string,
+		synced: SyncedHistoryState,
+		detachToken: symbol,
+	): boolean {
+		const entry = this.#entries.get(conversationId);
+		if (entry?.state !== "dirty" || entry.detachToken !== detachToken) return false;
+		this.#storeTail(conversationId, "parked", digest, synced);
+		return true;
+	}
+
+	/**
 	 * Returns true if `conversationId` can safely be forked at `digest`:
 	 * - Unknown to this process (e.g. persisted from a previous process before restart) -> true.
 	 * - Known and cleanly committed at this exact `digest` -> true.
@@ -290,6 +323,15 @@ export class ConversationTailTracker {
 		if (entry.state === "committed") return entry.digest === digest ? entry.synced : undefined;
 		if (options?.allowParked && entry.state === "parked") return entry.digest === digest ? entry.synced : undefined;
 		return undefined;
+	}
+
+	describeState(conversationId: string, digest: string): string {
+		const entry = this.#entries.get(conversationId);
+		if (!entry) return "missing";
+		if (entry.state === "committed" || entry.state === "parked") {
+			return `${entry.state}(digestMatch=${entry.digest === digest},hasSynced=${entry.synced !== undefined})`;
+		}
+		return entry.state;
 	}
 
 	clear(): void {
@@ -1200,9 +1242,14 @@ export class AgyAcpHost {
 			const systemKey = systemPrompt;
 
 			const allowParkedFork = toolChoice === "none";
+			const diagnosticFork = this.#ephemeral || allowParkedFork;
+			let forkSkipReason: string | undefined;
 			const lookupCommittedSynced = (convId: string, digest: string) =>
 				this.#conversationTailTracker.getCommittedSynced(convId, digest, { allowParked: allowParkedFork });
-			const reconcileOpts = allowParkedFork ? { allowTrailingToolResults: true } : undefined;
+			const reconcileOpts = {
+				...(allowParkedFork ? { allowTrailingToolResults: true } : {}),
+				...(diagnosticFork ? { onFallback: (reason: string) => { forkSkipReason = reason; } } : {}),
+			};
 			let plan = reconcileConversation(context.messages, this.#synced, lookupCommittedSynced, reconcileOpts);
 			// A watched live session stays bound until its account-change event retires the transport.
 			const watchedAccount = this.#unsubscribeAccount && plan.kind === "resume" &&
@@ -1251,14 +1298,19 @@ export class AgyAcpHost {
 			}
 			let shouldForkSession = false;
 			if (plan.kind === "resume_session") {
-				const hardDisqualified =
-					credentialChanged ||
-					this.#poisonedSessionIds.has(plan.conversationId) ||
-					(this.#synced !== undefined && this.#session?.id === plan.conversationId) ||
-					(plan.accountHash !== undefined &&
-						currentAccountHash !== undefined &&
-						plan.accountHash !== currentAccountHash);
-				if (hardDisqualified) {
+				const hardReasons: string[] = [];
+				if (credentialChanged) hardReasons.push("credentialChanged");
+				if (this.#poisonedSessionIds.has(plan.conversationId)) hardReasons.push("poisoned");
+				if (this.#synced !== undefined && this.#session?.id === plan.conversationId) hardReasons.push("sameLiveSession");
+				if (
+					plan.accountHash !== undefined &&
+					currentAccountHash !== undefined &&
+					plan.accountHash !== currentAccountHash
+				) {
+					hardReasons.push("accountHashMismatch");
+				}
+				if (hardReasons.length > 0) {
+					if (diagnosticFork) forkSkipReason = `hard_disqualified(${hardReasons.join(",")})`;
 					plan = { kind: "fresh", replay: [...context.messages] };
 				} else {
 					const differentOwner =
@@ -1275,6 +1327,9 @@ export class AgyAcpHost {
 						shouldForkSession &&
 						!this.#conversationTailTracker.canForkAt(plan.conversationId, plan.digest, { allowParked: allowParkedFork })
 					) {
+						if (diagnosticFork) {
+							forkSkipReason = `canForkAt_false(${this.#conversationTailTracker.describeState(plan.conversationId, plan.digest)},allowParked=${allowParkedFork})`;
+						}
 						plan = { kind: "fresh", replay: [...context.messages] };
 						shouldForkSession = false;
 					}
@@ -1342,6 +1397,9 @@ export class AgyAcpHost {
 			} else if (plan.kind === "resume_session") {
 				if (shouldForkSession) {
 					if (!this.#conversationTailTracker.canForkAt(plan.conversationId, plan.digest, { allowParked: allowParkedFork })) {
+						if (diagnosticFork) {
+							forkSkipReason = `canForkAt_false(${this.#conversationTailTracker.describeState(plan.conversationId, plan.digest)},allowParked=${allowParkedFork})`;
+						}
 						plan = { kind: "fresh", replay: [...context.messages] };
 					} else {
 						sessionIdToFork = plan.conversationId;
@@ -1363,6 +1421,9 @@ export class AgyAcpHost {
 						plan.kind === "resume_session" &&
 						!this.#conversationTailTracker.canForkAt(sessionIdToFork, plan.digest, { allowParked: allowParkedFork })
 					) {
+						if (diagnosticFork) {
+							forkSkipReason = `canForkAt_post_attach(${this.#conversationTailTracker.describeState(sessionIdToFork, plan.digest)},allowParked=${allowParkedFork})`;
+						}
 						plan = { kind: "fresh", replay: [...context.messages] };
 					}
 				} catch (error) {
@@ -1371,6 +1432,9 @@ export class AgyAcpHost {
 						cowShakenSessionId = undefined;
 					}
 					if (req.controller.signal.aborted || !this.#transport || !unavailableSession(error) || isQuotaOrAuthError(error)) throw error;
+					if (diagnosticFork) {
+						forkSkipReason = "attach_unavailable";
+					}
 					this.#takeParked();
 					plan = { kind: "fresh", replay: [...context.messages] };
 				}
@@ -1384,11 +1448,22 @@ export class AgyAcpHost {
 			let freshPromptBlocks: AcpPromptBlock[] | undefined;
 
 			if (plan.kind === "fresh") {
+				if (diagnosticFork && forkSkipReason) {
+					console.warn(`[antigravity-acp] Fork skipped (${forkSkipReason}); falling back to cold replay.`);
+				}
 				// A replay is conversation history, never a system instruction.
-				const replay = buildReplayPromptBlocks(plan.replay, this.#maxReplayBytes, {
-					requireFullHistory: this.#ephemeral || toolChoice === "none",
-					media,
-				});
+				let replay;
+				try {
+					replay = buildReplayPromptBlocks(plan.replay, this.#maxReplayBytes, {
+						requireFullHistory: this.#ephemeral || toolChoice === "none",
+						media,
+					});
+				} catch (error) {
+					if (diagnosticFork && forkSkipReason && error instanceof Error && error.message.startsWith("ACP context too large:")) {
+						throw new Error(`${error.message} [fork skipped: ${forkSkipReason}]`);
+					}
+					throw error;
+				}
 				if (replay.omittedBytes > 0) console.warn(`[antigravity-acp] Cold replay omitted ${replay.omittedBytes} bytes to fit the ACP input budget. The local transcript is unchanged.`);
 				freshPromptBlocks = replay.blocks;
 				const activeTransport = this.#requireTransport();
@@ -1838,28 +1913,40 @@ export class AgyAcpHost {
 
 	#detachParked(parked: ParkedToolBatch): void {
 		if (this.#parked !== parked || parked.state !== "parked") return;
+		const hadQueued = this.#queuedCalls.length > 0;
+		const sessionId = this.#session?.id;
+		const synced = this.#synced;
+		const detachToken =
+			!this.#ephemeral && !hadQueued && sessionId && synced
+				? this.#conversationTailTracker.beginControlledDetach(sessionId, synced.digest)
+				: undefined;
 		for (const item of parked.calls) item.expiry.cancel();
 		this.#settleQueued(
 			makeMcpErrorOutput("Tool call cancelled before execution: the turn was interrupted."),
 		);
 		parked.state = "cancelling";
-		parked.drain = this.#cancelActivePrompt().then(() => {
+		parked.drain = this.#cancelActivePrompt(detachToken ? sessionId : undefined).then(() => {
 			if (this.#parked !== parked) {
 				throw new Error("Antigravity CLI tool call was interrupted during cancellation");
 			}
 			parked.state = "detached";
 			const output = makeMcpErrorOutput("Tool transport cancelled while the host continues execution; the actual result will follow in a new turn.");
 			for (const item of parked.calls) item.settle(output);
+			if (detachToken && sessionId && synced && this.#session?.id === sessionId && this.#synced === synced) {
+				this.#conversationTailTracker.restoreParkedAfterDetach(sessionId, synced.digest, synced, detachToken);
+			}
 		});
 		parked.drain.catch(err => this.#fail(err));
 	}
 
-	#cancelActivePrompt(): Promise<void> {
+	#cancelActivePrompt(preserveDetachForConversationId?: string): Promise<void> {
 		const prompt = this.#activePrompt;
 		if (!prompt) return Promise.resolve();
 		if (prompt.cancellation) return prompt.cancellation;
 		prompt.cancelling = true;
-		this.#conversationTailTracker.markDirty(prompt.conversationId);
+		if (preserveDetachForConversationId !== prompt.conversationId) {
+			this.#conversationTailTracker.markDirty(prompt.conversationId);
+		}
 		prompt.cancellation = (async () => {
 			const client = this.#requireTransport().transport.client;
 			const [, res] = await withTimeout(
