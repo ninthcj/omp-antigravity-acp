@@ -2453,4 +2453,74 @@ describe("AgyAcpHost integration suite (8 failure modes)", () => {
 			await handoffHost.dispose();
 		}
 	});
+
+	test("18. mid-turn systemPrompt change while parked detaches and resumes same conversationId without cold replay", async () => {
+		const clock = new VirtualClock();
+		let promptNum = 0;
+		const detachedReply = Promise.withResolvers<McpToolOutput>();
+		const { startTransport, transports } = createMockTransportFactory({
+			async onPrompt(transport, call) {
+				promptNum++;
+				if (promptNum === 1) {
+					transport.emitUpdate(call.sessionId, {
+						sessionUpdate: "tool_call",
+						title: "mcp_omp_web_search",
+					});
+					detachedReply.resolve(await transport.callTool("web_search", { query: "test" }, call.sessionId));
+					return;
+				}
+				transport.emitUpdate(call.sessionId, {
+					sessionUpdate: "agent_message_chunk",
+					content: { type: "text", text: "Continued with updated system prompt." },
+				});
+				call.resolve({ stopReason: "end_turn" });
+			},
+		});
+
+		const searchTools: Context["tools"] = [
+			{
+				name: "web_search",
+				description: "Search web",
+				parameters: { type: "object", properties: { query: { type: "string" } } } as never,
+			},
+		];
+		const host = new AgyAcpHost({
+			startTransport,
+			schedule: clock.schedule,
+			disableAccountWatch: true,
+		});
+
+		try {
+			const u1 = userMsg("Search something", 1);
+			const a1Tool = await runStep(host, {
+				systemPrompt: ["sys-v1"],
+				messages: [u1],
+				tools: searchTools,
+			});
+			expect(a1Tool.stopReason).toBe("toolUse");
+			const convId = (a1Tool as { providerPayload?: { conversationId?: string } }).providerPayload!.conversationId!;
+			const tc = a1Tool.content.find(b => b.type === "toolCall") as { id: string };
+
+			// Mid-turn systemPrompt change (e.g. OMP committed-head refresh) while parked on web_search
+			const tr1 = toolResultMsg(tc.id, "web_search", [{ type: "text", text: "search result body" }], false, 2);
+			const a2 = await runStep(host, {
+				systemPrompt: ["sys-v2-committed-head"],
+				messages: [u1, a1Tool, tr1],
+				tools: searchTools,
+			});
+			expect(a2.stopReason).toBe("stop");
+			expect((await detachedReply.promise).isError).toBe(true);
+			expect((a2 as { providerPayload?: { conversationId?: string } }).providerPayload?.conversationId).toBe(convId);
+			expect(transports).toHaveLength(1);
+			expect(transports[0]?.newSessionCalls).toHaveLength(1);
+			expect(transports[0]?.loadSessionCalls).toHaveLength(1);
+			expect(transports[0]?.loadSessionCalls[0]?.sessionId).toBe(convId);
+			expect(transports[0]?.loadSessionCalls[0]?.systemPrompt).toBe("sys-v2-committed-head");
+			const continuationPrompt = JSON.stringify(transports[0]?.prompts.at(-1)?.prompt);
+			expect(continuationPrompt).toContain("search result body");
+			expect(continuationPrompt).not.toContain("Search something");
+		} finally {
+			await host.dispose();
+		}
+	});
 });

@@ -1291,7 +1291,6 @@ export class AgyAcpHost {
 				(!this.#session ||
 					toolChoice === "none" ||
 					credentialChanged ||
-					parkedIncompatible ||
 					(plan.toolResults.length > 0 && !this.#parked))
 			) {
 				plan = reconcileConversation(context.messages, undefined, lookupCommittedSynced, reconcileOpts);
@@ -1338,6 +1337,10 @@ export class AgyAcpHost {
 
 			if (plan.kind !== "resume") {
 				await this.#awaitSetup(this.#resetActiveTurn());
+			} else if (parkedIncompatible && this.#parked) {
+				const parked = this.#parked;
+				this.#detachParked(parked);
+				if (parked.drain) await this.#awaitSetup(parked.drain);
 			}
 
 			if (needTransportRestart) {
