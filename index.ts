@@ -98,6 +98,19 @@ function lookupOmpBundledMetadata(modelId: string): ModelMetadataReference | und
 class SessionHosts extends Map<string, AgyAcpHost> {
 	constructor(readonly retire: (session: string, host: AgyAcpHost) => void) { super(); }
 
+	/**
+	 * Signals to OMP's compaction controller (`provider-session-state.ts`) that this session's
+	 * trajectory is managed server-side by `agy`, so threshold checks use reported
+	 * `usage.contextTokens` instead of the inflated local character heuristic.
+	 */
+	managesServerContext(params?: { model?: Model<Api>; sessionId?: string }): boolean {
+		if (params?.model?.api !== API_ID) return false;
+		const sessionId = params.sessionId;
+		if (!sessionId) return this.size > 0;
+		const host = this.get(sessionId);
+		return host !== undefined && host.conversationId !== undefined;
+	}
+
 	releaseSession(session: string): void {
 		const host = this.get(session);
 		if (!host) return;

@@ -62,6 +62,11 @@ test("registers only chat capabilities unless full mode is explicitly enabled", 
 					const state = new Map();
 					const named = (sessionId, messages) => provider.streamSimple(model, {messages, tools}, {sessionId, providerSessionState: state}).result();
 					const main = await named("main", messages);
+					const sessionHosts = state.get("omp-antigravity-acp");
+					assert.equal(typeof sessionHosts?.managesServerContext, "function");
+					assert.equal(sessionHosts.managesServerContext({ model, sessionId: "main" }), true);
+					assert.equal(sessionHosts.managesServerContext({ model, sessionId: "unknown-session" }), false);
+					assert.equal(sessionHosts.managesServerContext({ model: { ...model, api: "openai-responses" }, sessionId: "main" }), false);
 					const sideId = "main:side:conversation:alpha";
 					const side = await named(sideId, messages);
 					for (const entry of state.values()) entry.releaseSession(sideId);
