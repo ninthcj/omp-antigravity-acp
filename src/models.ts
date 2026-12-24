@@ -12,6 +12,10 @@ export const PROVIDER_RULES = {
 	"preserves-max-output-tokens": false,
 } as const;
 
+export const OPTIONAL_PROVIDER_RULES = {
+	"side-turn-cache": "turn-end",
+} as const;
+
 export const FULL_PROVIDER_RULES = {
 	...PROVIDER_RULES,
 	"web-search": "openrouter",

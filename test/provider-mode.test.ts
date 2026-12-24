@@ -34,6 +34,7 @@ test("registers only chat capabilities unless full mode is explicitly enabled", 
 				for (const hook of ["usage", "webSearch", "generateImage"]) assert.equal(hook in provider, full);
 				for (const rule of ["web-search", "web-search-model", "image-model"]) assert.equal(rule in provider.rules, full);
 				assert.equal(provider.rules["preserves-max-output-tokens"], false);
+				assert.equal(provider.optionalRules["side-turn-cache"], "turn-end");
 				assert.deepEqual(provider.models.map(m => m.id), full ? ["agy-image"] : []);
 				assert.deepEqual((await provider.fetchDynamicModels()).map(m => m.id), ["chat"]);
 				const binary = process.env.PI_AGY_PATH;

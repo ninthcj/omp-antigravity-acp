@@ -31,6 +31,7 @@ import {
 	discoverAgyModels,
 	FULL_PROVIDER_RULES,
 	type ModelMetadataReference,
+	OPTIONAL_PROVIDER_RULES,
 	PROVIDER_ID,
 	PROVIDER_RULES,
 } from "./src/models.ts";
@@ -289,6 +290,7 @@ export default function (pi: ExtensionAPI) {
 		apiKey: "external",
 		api: API_ID as Api,
 		rules: extras ? FULL_PROVIDER_RULES : PROVIDER_RULES,
+		optionalRules: OPTIONAL_PROVIDER_RULES,
 		...(extras && {
 			usage: { ...extras.usage, fetchUsage: (...args: Parameters<typeof extras.usage.fetchUsage>) => guarded(() => extras.usage.fetchUsage(...args)) },
 			webSearch: (...args: Parameters<typeof extras.web.search>) => guarded(() => extras.web.search(...args)),
