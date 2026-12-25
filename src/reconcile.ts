@@ -149,6 +149,37 @@ function parseOmittedImageCount(text: string): number | undefined {
 	return Number.isSafeInteger(n) && n > 0 ? n : undefined;
 }
 
+// OMP rewrites short wire aliases (`$$SEC14$$`) to persistent 12-char keyed placeholders
+// (`$$JWT_6QL9DDIMM8CL:M$$` or `$$ABCD1234EFGH(:U|L|C|M)?$$`) between provider emit
+// and persisted transcript replay. Normalize only those exact forms to a sentinel
+// via a callback (avoiding JS `$$` replacement-string escaping) so ordinary LaTeX,
+// numeric tokens (`$$2025$$`), literal `$SEC$`, and non-SEC wire refs stay distinct.
+const OMP_SECRET_PLACEHOLDER_RE =
+	/\$\$(?:SEC[1-9][0-9]*|(?:[A-Z0-9]{1,32}_)?(?!(?:IMG|VID|AUD|ATT|MDL)[1-9][0-9]*\$\$)(?![0-9]{12}\$\$)[A-Z0-9]{12}(?::[ULCM])?)\$\$/g;
+const OMP_SECRET_CANONICAL_MARKER = "\u0000OMP_SECRET_PLACEHOLDER\u0000";
+
+function normalizeSecretPlaceholders(text: string): string {
+	return text.includes("$$") ? text.replace(OMP_SECRET_PLACEHOLDER_RE, () => OMP_SECRET_CANONICAL_MARKER) : text;
+}
+
+function normalizeSecretPlaceholdersInValue(value: unknown): unknown {
+	if (typeof value === "string") return normalizeSecretPlaceholders(value);
+	if (Array.isArray(value)) return value.map(normalizeSecretPlaceholdersInValue);
+	if (isPlainObject(value)) {
+		const out: Record<string, unknown> = {};
+		for (const [k, v] of Object.entries(value)) {
+			Object.defineProperty(out, k, {
+				value: normalizeSecretPlaceholdersInValue(v),
+				enumerable: true,
+				writable: true,
+				configurable: true,
+			});
+		}
+		return out;
+	}
+	return value;
+}
+
 export function isTextElisionMatch(original: string, candidate: string): boolean {
 	return original === candidate || matchHostShake?.(original, candidate) === true;
 }
@@ -160,13 +191,15 @@ export function isUserOrDeveloperMessage(msg: Message): boolean {
 function normalizeMessageForDigest(msg: Message): Record<string, unknown> {
 	const content =
 		typeof msg.content === "string"
-			? [{ type: "text", text: msg.content }]
+			? [{ type: "text", text: normalizeSecretPlaceholders(msg.content) }]
 			: Array.isArray(msg.content)
 				? msg.content.flatMap<Record<string, unknown>>(block => {
 						if (!isPlainObject(block)) return [];
 						switch (block.type) {
 							case "text":
-								return typeof block.text === "string" ? [{ type: "text", text: block.text }] : [];
+								return typeof block.text === "string"
+									? [{ type: "text", text: normalizeSecretPlaceholders(block.text) }]
+									: [];
 							case "image":
 								return typeof block.data === "string" && typeof block.mimeType === "string"
 									? [{ type: "image", data: block.data, mimeType: block.mimeType }]
@@ -176,7 +209,7 @@ function normalizeMessageForDigest(msg: Message): Record<string, unknown> {
 								return [mediaFingerprint(block)];
 							case "thinking":
 								return typeof block.thinking === "string"
-									? [{ type: "thinking", thinking: block.thinking }]
+									? [{ type: "thinking", thinking: normalizeSecretPlaceholders(block.thinking) }]
 									: [];
 							case "toolCall":
 								return typeof block.id === "string" && typeof block.name === "string"
@@ -185,7 +218,7 @@ function normalizeMessageForDigest(msg: Message): Record<string, unknown> {
 												type: "toolCall",
 												id: block.id,
 												name: block.name,
-												arguments: block.arguments ?? {},
+												arguments: normalizeSecretPlaceholdersInValue(block.arguments ?? {}),
 											},
 										]
 									: [];
@@ -272,7 +305,7 @@ function hasMedia(msg: Message): boolean {
 
 function extractNormalizedParts(msg: Message): NormalizedPart[] {
 	if (typeof msg.content === "string") {
-		return [{ type: "text", text: msg.content }];
+		return [{ type: "text", text: normalizeSecretPlaceholders(msg.content) }];
 	}
 	if (!Array.isArray(msg.content)) return [];
 	const parts: NormalizedPart[] = [];
@@ -281,12 +314,12 @@ function extractNormalizedParts(msg: Message): NormalizedPart[] {
 		switch (block.type) {
 			case "text":
 				if (typeof block.text === "string") {
-					parts.push({ type: "text", text: block.text });
+					parts.push({ type: "text", text: normalizeSecretPlaceholders(block.text) });
 				}
 				break;
 			case "thinking":
 				if (typeof block.thinking === "string") {
-					parts.push({ type: "thinking", value: block.thinking });
+					parts.push({ type: "thinking", value: normalizeSecretPlaceholders(block.thinking) });
 				}
 				break;
 			case "audio":
@@ -315,7 +348,7 @@ function extractNormalizedParts(msg: Message): NormalizedPart[] {
 						value: canonicalJson({
 							id: block.id,
 							name: block.name,
-							arguments: args,
+							arguments: normalizeSecretPlaceholdersInValue(args),
 						}),
 					});
 				}
@@ -369,6 +402,10 @@ function toolCallArgValueMatch(recorded: unknown, candidate: unknown, allowTextE
 		isTextElisionMatch(recorded, candidate)
 	) {
 		return true;
+	}
+	if (Array.isArray(recorded) && Array.isArray(candidate)) {
+		return recorded.length === candidate.length &&
+			recorded.every((item, i) => toolCallArgValueMatch(item, candidate[i], allowTextElision));
 	}
 	if (isPlainObject(recorded) && isPlainObject(candidate)) {
 		return toolCallArgsMatch(recorded, candidate, allowTextElision);

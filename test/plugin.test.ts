@@ -692,6 +692,113 @@ describe("reconcileConversation read-supersede & cross-restart structural digest
 		);
 		expect(diverged.kind).toBe("fresh");
 	});
+
+	test("keeps live resume and digests invariant when OMP rewrites $$SEC<N>$$ aliases to keyed secret placeholders", () => {
+		const m0 = userMsg("upload code", 1);
+		const a0Wire = assistantMsg(
+			[
+				{
+					type: "toolCall",
+					id: "tc-sec",
+					name: "bash",
+					arguments: { command: 'TOKEN="$$SEC14$$" curl -H "X: $$SEC2$$"', env: ["$$SEC14$$"] },
+				},
+			],
+			undefined,
+			2,
+		);
+		const synced = snapshotSyncedHistory([m0, a0Wire], ["tc-sec"]);
+
+		// OMP persists and replays the same toolCall with canonical keyed secret placeholders
+		const a0Persisted = assistantMsg(
+			[
+				{
+					type: "toolCall",
+					id: "tc-sec",
+					name: "bash",
+					arguments: {
+						command: 'TOKEN="$$JWT_6QL9DDIMM8CL:M$$" curl -H "X: $$ABCD1234EFGH$$"',
+						env: ["$$JWT_6QL9DDIMM8CL:M$$"],
+					},
+				},
+			],
+			undefined,
+			2,
+		);
+		const tr0 = toolResultMsg("tc-sec", "bash", [{ type: "text", text: "Uploaded ok" }], false, 3);
+
+		const plan = reconcileConversation([m0, a0Persisted, tr0], synced);
+		expect(plan.kind).toBe("resume");
+		if (plan.kind === "resume") {
+			expect(plan.toolResults).toHaveLength(1);
+			expect(plan.toolResults[0]!.toolCallId).toBe("tc-sec");
+		}
+		expect(computeTranscriptDigest([m0, a0Wire])).toBe(computeTranscriptDigest([m0, a0Persisted]));
+		expect(computeStructuralTranscriptDigest([m0, a0Wire])).toBe(
+			computeStructuralTranscriptDigest([m0, a0Persisted]),
+		);
+
+		// Non-SEC wire refs, short/numeric LaTeX, literal `$SEC$`, and own `__proto__` keys must stay distinct
+		expect(computeTranscriptDigest([userMsg("compare $$IMG1$$", 1)])).not.toBe(
+			computeTranscriptDigest([userMsg("compare $$IMG2$$", 1)]),
+		);
+		expect(computeTranscriptDigest([userMsg("compare $$IMG123456789$$", 1)])).not.toBe(
+			computeTranscriptDigest([userMsg("compare $$IMG123456788$$", 1)]),
+		);
+		expect(computeTranscriptDigest([userMsg("num $$123456789012$$", 1)])).not.toBe(
+			computeTranscriptDigest([userMsg("num $$123456789013$$", 1)]),
+		);
+		expect(computeTranscriptDigest([userMsg("math $$x^2$$", 1)])).not.toBe(
+			computeTranscriptDigest([userMsg("math $$y^2$$", 1)]),
+		);
+		expect(computeTranscriptDigest([userMsg("year $$2025$$", 1)])).not.toBe(
+			computeTranscriptDigest([userMsg("year $$2026$$", 1)]),
+		);
+		expect(computeTranscriptDigest([userMsg("code $$ABCD$$", 1)])).not.toBe(
+			computeTranscriptDigest([userMsg("code $$WXYZ$$", 1)]),
+		);
+		expect(computeTranscriptDigest([userMsg("literal $SEC$", 1)])).not.toBe(
+			computeTranscriptDigest([userMsg("literal $$SEC14$$", 1)]),
+		);
+		const protoCall = assistantMsg(
+			[{ type: "toolCall", id: "tc-p", name: "eval", arguments: JSON.parse('{"__proto__":1}') }],
+			undefined,
+			2,
+		);
+		const emptyCall = assistantMsg(
+			[{ type: "toolCall", id: "tc-p", name: "eval", arguments: {} }],
+			undefined,
+			2,
+		);
+		expect(computeTranscriptDigest([protoCall])).not.toBe(computeTranscriptDigest([emptyCall]));
+		expect(computeStructuralTranscriptDigest([protoCall])).not.toBe(
+			computeStructuralTranscriptDigest([emptyCall]),
+		);
+
+		// Nested array arguments still match when thinking is stripped (forcing matchParts / toolCallArgValueMatch)
+		const withThinking = assistantMsg(
+			[
+				{ type: "thinking", thinking: "plan" },
+				{ type: "toolCall", id: "tc-arr", name: "bash", arguments: { args: ["ok", "$$SEC14$$"] } },
+			],
+			undefined,
+			2,
+		);
+		const withoutThinking = assistantMsg(
+			[{ type: "toolCall", id: "tc-arr", name: "bash", arguments: { args: ["ok", "$$JWT_6QL9DDIMM8CL:M$$"] } }],
+			undefined,
+			2,
+		);
+		const arrSynced = snapshotSyncedHistory([m0, withThinking], ["tc-arr"]);
+		const arrTr = toolResultMsg("tc-arr", "bash", [{ type: "text", text: "done" }], false, 3);
+		expect(reconcileConversation([m0, withoutThinking, arrTr], arrSynced).kind).toBe("resume");
+		const mutatedArray = assistantMsg(
+			[{ type: "toolCall", id: "tc-arr", name: "bash", arguments: { args: ["changed", "$$JWT_6QL9DDIMM8CL:M$$"] } }],
+			undefined,
+			2,
+		);
+		expect(reconcileConversation([m0, mutatedArray, arrTr], arrSynced).kind).toBe("fresh");
+	});
 });
 
 describe("applyAcpUsageToOutput & resolveEffectiveSystemPrompt", () => {
