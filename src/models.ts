@@ -12,9 +12,15 @@ export const PROVIDER_RULES = {
 	"preserves-max-output-tokens": false,
 } as const;
 
+export const OPTIONAL_PROVIDER_RULES = {
+	"omit-max-output-tokens": true,
+	"stops-output-at-context-window": true,
+	"image-count-budget": 32,
+} as const;
+
 export const FULL_PROVIDER_RULES = {
 	...PROVIDER_RULES,
-	"web-search": "openrouter",
+	"web-search": "gemini",
 	"web-search-model": `${PROVIDER_ID}/gemini-4-hydrogen`,
 	"image-model": `${PROVIDER_ID}/${IMAGE_MODEL_ID}`,
 } as const;
@@ -53,6 +59,13 @@ function closestEffort(requested: string | null, choices: ReadonlyMap<string, st
 interface ModelSelection {
 	id: string;
 	thinking?: unknown;
+}
+
+export function resolveMinimizedEffort(model: ModelSelection): string {
+	if (isPlainObject(model.thinking) && typeof model.thinking.minLevel === "string" && model.thinking.minLevel.length > 0) {
+		return model.thinking.minLevel;
+	}
+	return "minimal";
 }
 
 export function resolveAgyModelValue(model: ModelSelection, requestedEffort: string | null | undefined, available: readonly string[] = []): string {

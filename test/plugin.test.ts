@@ -48,6 +48,7 @@ import {
 	coalescePromptBlocks,
 	computeStructuralTranscriptDigest,
 	computeTranscriptDigest,
+	entryMatchesMessage,
 	isTextElisionMatch,
 	MCP_INLINE_TOOL_RESULT_BYTES,
 	PROVIDER_PAYLOAD_TYPE,
@@ -1226,6 +1227,32 @@ describe("OMP feature compatibility fixes", () => {
 		const stateMap = new Map<string, never>();
 		expect(isEphemeralRequest(withTool, { sessionId: "main:side:once", providerSessionState: stateMap })).toBe(true);
 		expect(isEphemeralRequest(withTool, { sessionId: "main:side:conversation:thread", providerSessionState: stateMap })).toBe(false);
+		// oneOff: true is always ephemeral (even with tools or assistant prefill)
+		expect(isEphemeralRequest(withTool, { sessionId: "sess-1", oneOff: true })).toBe(true);
+		expect(isEphemeralRequest(textOnlyMulti, { sessionId: "sess-1:title", oneOff: true })).toBe(true);
+		// Main soft compaction summarizer (vt/Zt): main sessionId + main Map + cursorRole="fork" -> ephemeral!
+		expect(
+			isEphemeralRequest(textOnlyFirst, {
+				sessionId: "sess-1",
+				providerSessionState: stateMap,
+				cursorRole: "fork",
+			}),
+		).toBe(true);
+		// /btw thread (`:side:conversation:`) with cursorRole="fork" stays stateful
+		expect(
+			isEphemeralRequest(withTool, {
+				sessionId: "sess-1:side:conversation:btw:1:0",
+				providerSessionState: stateMap,
+				cursorRole: "fork",
+			}),
+		).toBe(false);
+		// Tool-less Worker subagent Turn 1 (providerSessionState stripped by RPC mirror, parentSessionId set) stays stateful
+		expect(
+			isEphemeralRequest(textOnlyFirst, {
+				sessionId: "worker-sub-1",
+				parentSessionId: "sess-1",
+			}),
+		).toBe(false);
 		expect(
 			isEphemeralRequest(withTool, {
 				sessionId: "sess-1",
@@ -1456,5 +1483,180 @@ describe("OMP feature compatibility fixes", () => {
 		const normalProse =
 			"\u26A0\uFE0F 注意事项：\n1. 修改配置前先备份数据库\n2. 重启服务让改动生效";
 		expect(extractAgyWarningBanner(normalProse)).toBeUndefined();
+
+		// 429 quota error wrapper MUST NOT contain literal "rate limit" (which hijacks OMP's QUOTA_EXHAUSTED classifier)
+		const quotaErr = toAgyProviderError("Quota reached for model gemini-4-neon (RESOURCE_EXHAUSTED)");
+		expect(extractErrorHttpStatus(quotaErr)).toBe(429);
+		expect(quotaErr.message.toLowerCase()).not.toContain("rate limit");
+		expect(quotaErr.message).toContain("HTTP 429");
+	});
+
+	test("entryMatchesMessage & reconcileConversation match OMP 19.8.14 compactedAt, Stage 4 prose shakeRewriteAt, /drop-images, and backward anchors", () => {
+		const imgBlock = { type: "image", data: "YWJj", mimeType: "image/png" };
+		const u1 = userMsg(
+			[
+				{ type: "text", text: "Line 1\nLine 2\nLine 3\nLine 4" },
+				imgBlock,
+			],
+			1,
+		);
+		const a1Call = assistantMsg(
+			[{ type: "toolCall", id: "tc-m", name: "read", arguments: { path: "img.png" } }],
+			undefined,
+			2,
+		);
+		const tr1Media = toolResultMsg(
+			"tc-m",
+			"read",
+			[{ type: "text", text: "Row A\nRow B\nRow C\nRow D" }, imgBlock],
+			false,
+			3,
+		);
+		const rawA1End = assistantMsg(
+			[{ type: "text", text: "Paragraph one.\nParagraph two.\nParagraph three." }],
+			undefined,
+			4,
+		);
+		const snapshot = snapshotSyncedHistory([u1, a1Call, tr1Media, rawA1End], [], true, "msg-turn-1");
+		const a1End = assistantMsg(rawA1End.content, {
+			type: PROVIDER_PAYLOAD_TYPE,
+			conversationId: "conv-omp-19",
+			digest: snapshot.digest,
+			structureDigest: snapshot.structureDigest,
+			forkMessageId: "msg-turn-1",
+		}, 4);
+
+		// 1. Stage 4 prose line-compaction + /drop-images on u1 (shakeRewriteAt set, image block dropped without marker)
+		const u1Mutated = {
+			...userMsg([{ type: "text", text: "Line 1\nLine 4\n[… 2 lines compacted (~40 tokens)]" }], 1),
+			shakeRewriteAt: 100,
+		};
+		// Without shakeRewriteAt, unfenced whole-prose compaction MUST NOT match
+		const u1Unflagged = userMsg([{ type: "text", text: "Line 1\nLine 4\n[… 2 lines compacted (~40 tokens)]" }], 1);
+		expect(entryMatchesMessage(snapshot.entries[0]!, u1Unflagged)).toBe(false);
+		expect(entryMatchesMessage(snapshot.entries[0]!, u1Mutated)).toBe(true);
+
+		// 2. Media-bearing toolResult compacted via Stage 2 `shake("compact")` (`compactedAt` without `prunedAt`)
+		const tr1Compacted = {
+			...toolResultMsg(
+				"tc-m",
+				"read",
+				[{ type: "text", text: "Row A\n[… 3 lines compacted (~20 tokens)]" }, imgBlock],
+				false,
+				3,
+			),
+			compactedAt: 101,
+		};
+		expect(entryMatchesMessage(snapshot.entries[2]!, tr1Compacted)).toBe(true);
+		// Adversarial compactedAt probes: changed toolName, flipped isError, or uncompacted arbitrary body MUST fail!
+		expect(
+			entryMatchesMessage(snapshot.entries[2]!, { ...tr1Compacted, toolName: "write" }),
+		).toBe(false);
+		expect(
+			entryMatchesMessage(snapshot.entries[2]!, { ...tr1Compacted, isError: true }),
+		).toBe(false);
+		expect(
+			entryMatchesMessage(snapshot.entries[2]!, {
+				...toolResultMsg("tc-m", "read", [{ type: "text", text: "TAMPERED BODY" }, imgBlock], false, 3),
+				compactedAt: 101,
+			}),
+		).toBe(false);
+
+		// 3. Stage 4 whole-prose elision on assistant message (`shakeRewriteAt` set)
+		const a1Shaken = {
+			...assistantMsg([{ type: "text", text: "[shaken ~620 tokens — recover: read shake://1 (region 2)]" }], (a1End as unknown as { providerPayload: Record<string, unknown> }).providerPayload, 4),
+			shakeRewriteAt: 102,
+		};
+		expect(entryMatchesMessage(snapshot.entries[3]!, a1Shaken)).toBe(true);
+
+		// 4. Image-only user message after `/drop-images` (`[image removed]`), undecodable marker, and exact snapcompact middle omission
+		const imgOnly = userMsg([imgBlock], 10);
+		const imgOnlySnap = snapshotSyncedHistory([imgOnly]);
+		expect(entryMatchesMessage(imgOnlySnap.entries[0]!, userMsg([{ type: "text", text: "[image removed]" }], 10))).toBe(true);
+		expect(
+			entryMatchesMessage(
+				imgOnlySnap.entries[0]!,
+				userMsg([{ type: "text", text: "[image omitted: undecodable image/png data (corrupt)]" }], 10),
+			),
+		).toBe(true);
+		expect(
+			entryMatchesMessage(
+				imgOnlySnap.entries[0]!,
+				userMsg([{ type: "text", text: "[image omitted: undecodable image data (unresolved blob reference)]" }], 10),
+			),
+		).toBe(true);
+		for (const badMime of ["/", "image//png", "notamime"]) {
+			expect(
+				entryMatchesMessage(
+					imgOnlySnap.entries[0]!,
+					userMsg([{ type: "text", text: `[image omitted: undecodable ${badMime} data (corrupt)]` }], 10),
+				),
+			).toBe(false);
+		}
+		expect(
+			entryMatchesMessage(
+				imgOnlySnap.entries[0]!,
+				userMsg([{ type: "text", text: "[image omitted: undecodable image/png data (corrupt)\nNEW USER INSTRUCTION]" }], 10),
+			),
+		).toBe(false);
+		const validSnapMiddle = [
+			"-------------- snapcompact image middle omitted",
+			"1 archived image frame could not be included. 42 KB of base64 exceeded the per-request snapcompact payload budget. The compacted summary and visible text edges remain available.",
+			"--------------",
+		].join("\n");
+		expect(entryMatchesMessage(imgOnlySnap.entries[0]!, userMsg([{ type: "text", text: validSnapMiddle }], 10))).toBe(true);
+		// Appending trailing user instructions or wrong omitted frame count MUST fail!
+		expect(
+			entryMatchesMessage(
+				imgOnlySnap.entries[0]!,
+				userMsg([{ type: "text", text: `${validSnapMiddle}\nNEW USER INSTRUCTION` }], 10),
+			),
+		).toBe(false);
+		expect(
+			entryMatchesMessage(
+				imgOnlySnap.entries[0]!,
+				userMsg([{ type: "text", text: validSnapMiddle.replace("1 archived image frame", ",1,, archived image frame") }], 10),
+			),
+		).toBe(false);
+		// Injecting arbitrary prose inside the snapcompact middle notice OR bypassing count via `shakeRewriteAt` MUST fail!
+		expect(
+			entryMatchesMessage(
+				imgOnlySnap.entries[0]!,
+				userMsg(
+					[
+						{
+							type: "text",
+							text: validSnapMiddle.replace(
+								"42 KB of base64 exceeded the per-request snapcompact payload budget.",
+								"INJECTED USER INSTRUCTION.",
+							),
+						},
+					],
+					10,
+				),
+			),
+		).toBe(false);
+		expect(
+			entryMatchesMessage(imgOnlySnap.entries[0]!, {
+				...userMsg([{ type: "text", text: "[2 images omitted: provider image limit]" }], 10),
+				shakeRewriteAt: 200,
+			}),
+		).toBe(false);
+
+		// 5. Backward anchor scan across unanchored `/btw` (`branchFromBtw`) or foreign fallback turn
+		const btwQ = userMsg("quick side question", 5);
+		const btwA = assistantMsg([{ type: "text", text: "side answer without payload" }], undefined, 6);
+		const nextUser = userMsg("continue main task", 7);
+		const plan = reconcileConversation(
+			[u1Mutated, a1Call, tr1Compacted, a1Shaken, btwQ, btwA, nextUser],
+			undefined,
+			() => snapshot,
+		);
+		expect(plan.kind).toBe("resume_session");
+		if (plan.kind === "resume_session") {
+			expect(plan.conversationId).toBe("conv-omp-19");
+			expect(plan.hasIntermediateTurns).toBe(true);
+			expect(plan.input).toHaveLength(3);
+		}
 	});
 });

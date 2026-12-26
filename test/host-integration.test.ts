@@ -1,6 +1,7 @@
 import { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 import { describe, expect, test } from "bun:test";
+import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -232,7 +233,7 @@ function createMockTransportFactory(options: MockHarnessOptions = {}) {
 							}
 							sessionCounter++;
 							const forkedId = `22222222-2222-4222-8222-${String(sessionCounter).padStart(12, "0")}`;
-							return { sessionId: forkedId, configOptions: DEFAULT_CONFIG_OPTIONS };
+							return { sessionId: forkedId, configOptions: options.configOptions ?? DEFAULT_CONFIG_OPTIONS };
 						},
 					}),
 			async closeSession(req) {
@@ -2063,20 +2064,23 @@ describe("AgyAcpHost integration suite (8 failure modes)", () => {
 			const tc = a1Tool.content.find(b => b.type === "toolCall")!;
 			expect(tc.type).toBe("toolCall");
 
-			// Side turn (with tools, toolChoice !== "none") arrives while mainHost is parked mid-tool -> must fall back to fresh replay, NOT fork!
+			// Side turn (`:side:`) arrives while mainHost is parked mid-tool -> forks mainHost's parked session cleanly without disturbing mainHost!
+			const mainConvId = parkedTransports[0]?.newSessionCalls[0]
+				? (a1Tool as { providerPayload?: { conversationId?: string } }).providerPayload?.conversationId
+				: undefined;
+			expect(mainConvId).toBeTruthy();
 			const sideRes = await runStep(
 				sideWhileParked,
 				{ systemPrompt: ["sys"], messages: [u1, a1Tool, userMsg("btw?", 2)], tools: readTools },
 				{ sessionId: "omp-main:side:1", parentSessionId: "omp-main" } as Parameters<AgyAcpHost["step"]>[2],
 			);
 			expect(sideRes.stopReason).toBe("stop");
-			expect(parkedTransports[1]?.forkSessionCalls.length).toBe(0);
-			expect(parkedTransports[1]?.newSessionCalls.length).toBe(1);
+			expect(parkedTransports[1]?.forkSessionCalls.length).toBe(1);
+			expect(parkedTransports[1]?.forkSessionCalls[0]?.sessionId).toBe(mainConvId);
+			expect(parkedTransports[1]?.newSessionCalls.length).toBe(0);
 
 			// 13a-ii. Mid-turn read-only compaction handoff (toolChoice="none") arriving while mainHost is parked mid-tool
 			// MUST fork mainHost's conversationId (passing the new toolResult metadata + handoff prompt as delta) without disturbing mainHost!
-			const mainConvId = parkedTransports[0]?.newSessionCalls[0] ? (a1Tool as { providerPayload?: { conversationId?: string } }).providerPayload?.conversationId : undefined;
-			expect(mainConvId).toBeTruthy();
 			const tr1 = toolResultMsg((tc as { id: string }).id, "read", [{ type: "text", text: "file-body" }], false, 3);
 			const handoffWhileParked = new AgyAcpHost({
 				startTransport: startParked,
@@ -2545,6 +2549,79 @@ describe("AgyAcpHost integration suite (8 failure modes)", () => {
 			expect(transports[0]?.cancelCalls).toContain(cowId1);
 			expect(transports[0]?.loadSessionCalls.map(c => c.sessionId)).toContain(cowId2);
 			expect(JSON.stringify(transports[0]?.prompts.at(-1)?.prompt)).toContain("c2-final-body");
+
+			// 6. Cross-restart `resume_session` COW DB shake + clone cleanup on attach failure!
+			const uR = userMsg("Read b.ts", 20);
+			const rTracker1 = new ConversationTailTracker();
+			const rHost1 = new AgyAcpHost({
+				geminiDir: tempGemini,
+				startTransport,
+				schedule: clock.schedule,
+				disableAccountWatch: true,
+				conversationTailTracker: rTracker1,
+			});
+			const rTool = await runStep(rHost1, { systemPrompt: ["sys"], messages: [uR], tools: readTools }, { sessionId: "r-main" });
+			const rTc = rTool.content.find(b => b.type === "toolCall") as { id: string };
+			const rSourceConv = (rTool as { providerPayload?: { conversationId?: string } }).providerPayload!.conversationId!;
+			const bigRestart = "restart_payload_".repeat(1400);
+			writeSessionDb(rSourceConv, rTc.id, bigRestart);
+			const rTr = toolResultMsg(rTc.id, "read", [{ type: "text", text: bigRestart }], false, 21);
+			const rDone1 = await runStep(rHost1, { systemPrompt: ["sys"], messages: [uR, rTool, rTr], tools: readTools }, { sessionId: "r-main" });
+			expect(rDone1.stopReason).toBe("stop");
+			writeSessionDb(rSourceConv, rTc.id, bigRestart);
+			const rSourceSizeBefore = (await stat(path.join(convDir, `${rSourceConv}.db`))).size;
+			await rHost1.dispose();
+
+			const rTrShaken = toolResultMsg(rTc.id, "read", [{ type: "text", text: "[shaken ~5000 tokens]" }], false, 21);
+			const rTracker2 = new ConversationTailTracker();
+			const rHost2 = new AgyAcpHost({
+				geminiDir: tempGemini,
+				startTransport,
+				schedule: clock.schedule,
+				disableAccountWatch: true,
+				conversationTailTracker: rTracker2,
+			});
+			const rDone2 = await runStep(
+				rHost2,
+				{ systemPrompt: ["sys"], messages: [uR, rTool, rTrShaken, rDone1, userMsg("After restart", 22)], tools: readTools },
+				{ sessionId: "r-main" },
+			);
+			expect(rDone2.stopReason).toBe("stop");
+			const cowRestartId = (rDone2 as { providerPayload?: { conversationId?: string } }).providerPayload!.conversationId!;
+			expect(cowRestartId).not.toBe(rSourceConv);
+			expect(existsSync(path.join(convDir, `${cowRestartId}.db`))).toBe(true);
+			expect((await stat(path.join(convDir, `${rSourceConv}.db`))).size).toBe(rSourceSizeBefore);
+			await rHost2.dispose();
+
+			// Also verify failed loadSession on a restart COW clone deletes the orphan clone `.db` and falls back cleanly:
+			const { readdir } = await import("node:fs/promises");
+			const dbsBeforeFail = (await readdir(convDir)).filter(f => f.endsWith(".db")).sort();
+			const { startTransport: startRejectLoad } = createMockTransportFactory({
+				loadError: new SessionUnavailableError("simulated load failure"),
+				async onPrompt(transport, call) {
+					transport.emitUpdate(call.sessionId, {
+						sessionUpdate: "agent_message_chunk",
+						content: { type: "text", text: "recovered fresh" },
+					});
+					call.resolve({ stopReason: "end_turn" });
+				},
+			});
+			const rHostFail = new AgyAcpHost({
+				geminiDir: tempGemini,
+				startTransport: startRejectLoad,
+				schedule: clock.schedule,
+				disableAccountWatch: true,
+				conversationTailTracker: new ConversationTailTracker(),
+			});
+			const rFailRes = await runStep(
+				rHostFail,
+				{ systemPrompt: ["sys"], messages: [uR, rTool, rTrShaken, rDone1, userMsg("After restart fail", 23)], tools: readTools },
+				{ sessionId: "r-main" },
+			);
+			expect(rFailRes.stopReason).toBe("stop");
+			const dbsAfterFail = (await readdir(convDir)).filter(f => f.endsWith(".db")).sort();
+			expect(dbsAfterFail).toEqual(dbsBeforeFail);
+			await rHostFail.dispose();
 		} finally {
 			await host.dispose();
 			await rm(tempGemini, { recursive: true, force: true });
@@ -3430,6 +3507,428 @@ describe("AgyAcpHost integration suite (8 failure modes)", () => {
 		} finally {
 			await mainHost.dispose();
 			await forkPaneHost.dispose();
+			await rm(tmpGeminiDir, { recursive: true, force: true });
+		}
+	});
+
+	test("27. OMP 19.8.14 end-to-end gaps: cross-restart parked tool continuation, partial mid-tool aside fork, backward anchor delta replay, Worker yield fast-detach, live thinking TKS, refusal/overflow flags, minimizeEffort, and ephemeral .db cleanup", async () => {
+		const tmpGeminiDir = await mkdtemp(path.join(tmpdir(), "agy-omp19-gaps-"));
+		const convDir = path.join(tmpGeminiDir, "antigravity-cli", "conversations");
+		await mkdir(convDir, { recursive: true });
+		const clock = new VirtualClock();
+		const sharedTracker = new ConversationTailTracker();
+
+		let mode: "normal" | "refusal" = "normal";
+		let lastForkedSessionId = "";
+		const { startTransport, transports } = createMockTransportFactory({
+			configOptions: [
+				{
+					id: "model",
+					currentValue: TEST_MODEL.id,
+					options: [{ value: TEST_MODEL.id }],
+				},
+				{
+					id: "thought_level",
+					currentValue: "high",
+					options: [{ value: "low" }, { value: "medium" }, { value: "high" }],
+				},
+			],
+			async onPrompt(transport, call) {
+				await writeFile(path.join(convDir, `${call.sessionId}.db`), "sqlite-stub");
+				if (call.sessionId.startsWith("22222222-")) {
+					lastForkedSessionId = call.sessionId;
+				}
+				if (mode === "refusal") {
+					call.resolve({ stopReason: "refusal" as never });
+					return;
+				}
+				const promptStr = JSON.stringify(call.prompt);
+				if (promptStr.includes("Call two tools")) {
+					transport.emitUpdate(call.sessionId, { sessionUpdate: "tool_call", title: "mcp_omp_read" });
+					transport.emitUpdate(call.sessionId, { sessionUpdate: "tool_call", title: "mcp_omp_read" });
+					void transport.callTool("read", { path: "one.ts" }, call.sessionId);
+					void transport.callTool("read", { path: "two.ts" }, call.sessionId);
+					return;
+				}
+				if (promptStr.includes("Call yield")) {
+					transport.emitUpdate(call.sessionId, { sessionUpdate: "tool_call", title: "mcp_omp_yield" });
+					void transport.callTool("yield", { summary: "done" }, call.sessionId);
+					return;
+				}
+				transport.emitUpdate(call.sessionId, {
+					sessionUpdate: "agent_thought_chunk",
+					messageId: "msg-final",
+					content: { type: "text", text: "Thinking deeply about the solution..." },
+				});
+				transport.emitUpdate(call.sessionId, {
+					sessionUpdate: "usage_update",
+					_meta: {
+						antigravity: {
+							turnUsage: {
+								inputTokens: 1500,
+								outputTokens: 120,
+								cachedReadTokens: 500,
+								thoughtTokens: 42,
+							},
+						},
+					},
+				} as never);
+				transport.emitUpdate(call.sessionId, {
+					sessionUpdate: "agent_message_chunk",
+					messageId: "msg-final",
+					content: { type: "text", text: `Answered: ${promptStr.slice(0, 60)}` },
+				});
+				call.resolve({ stopReason: "end_turn" });
+			},
+		});
+
+		const twoTools: Context["tools"] = [
+			{
+				name: "read",
+				description: "Read file",
+				parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] } as never,
+			},
+		];
+		const yieldTools: Context["tools"] = [
+			{
+				name: "yield",
+				description: "Finish structured task",
+				parameters: { type: "object", properties: { summary: { type: "string" } }, required: ["summary"] } as never,
+			},
+		];
+
+		const host1 = new AgyAcpHost({
+			geminiDir: tmpGeminiDir,
+			startTransport,
+			schedule: clock.schedule,
+			disableAccountWatch: true,
+			conversationTailTracker: sharedTracker,
+		});
+
+		try {
+			// (A) Main turn parks on 2 parallel tool calls; mid-tool `aside` arrives when 1 of 2 finished -> forks cleanly!
+			const u1 = userMsg("Call two tools", 1);
+			const a1Parked = await runStep(host1, { messages: [u1], tools: twoTools }, { sessionId: "main-s" });
+			expect(a1Parked.stopReason).toBe("toolUse");
+			const tcs = a1Parked.content.filter(b => b.type === "toolCall") as Array<{ id: string }>;
+			expect(tcs).toHaveLength(2);
+			const mainConvId = (a1Parked as { providerPayload?: { conversationId?: string } }).providerPayload!.conversationId!;
+			expect(existsSync(path.join(convDir, `${mainConvId}.db`))).toBe(true);
+
+			const tr1 = toolResultMsg(tcs[0]!.id, "read", [{ type: "text", text: "body-1" }], false, 2);
+			const asideHost = new AgyAcpHost({
+				geminiDir: tmpGeminiDir,
+				startTransport,
+				schedule: clock.schedule,
+				disableAccountWatch: true,
+				conversationTailTracker: sharedTracker,
+				ephemeral: true,
+			});
+			const modelWithEfforts = {
+				...TEST_MODEL,
+				thinking: { mode: "effort", minLevel: "low", maxLevel: "high", efforts: ["low", "medium", "high"] },
+			} as unknown as Model<Api>;
+			const asideStream = new TestEventStream();
+			await asideHost.step(
+				modelWithEfforts,
+				{ messages: [u1, a1Parked, tr1, userMsg("aside progress?", 3)], tools: twoTools },
+				{ sessionId: "main-s:side:1", parentSessionId: "main-s", reasoning: "high", minimizeEffort: true } as never,
+				asideStream as unknown as AssistantMessageEventStream,
+			);
+			const asideRes = await asideStream.result();
+			expect(asideRes.stopReason).toBe("stop");
+			expect(transports[1]?.forkSessionCalls).toHaveLength(1);
+			expect(transports[1]?.forkSessionCalls[0]?.sessionId).toBe(mainConvId);
+			// minimizeEffort clamped "high" down to model.thinking.minLevel ("low")
+			expect(
+				transports[1]?.setConfigCalls.some(c => c.configId === "thought_level" && c.value === "low"),
+			).toBe(true);
+			await asideHost.dispose();
+			// Ephemeral forked `.db` cleaned up while parent `.db` remains untouched!
+			expect(lastForkedSessionId.length).toBeGreaterThan(0);
+			expect(existsSync(path.join(convDir, `${lastForkedSessionId}.db`))).toBe(false);
+			expect(existsSync(path.join(convDir, `${mainConvId}.db`))).toBe(true);
+
+			// (B) Simulate OMP SIGKILL & restart (`turn-recovery` / `resumedToolsMs`): brand-new tracker + brand-new host
+			// resumes `mainConvId` from persisted `"parked"` ledger with detached tool results (zero cold replay)!
+			const restartedTracker = new ConversationTailTracker();
+			const hostAfterRestart = new AgyAcpHost({
+				geminiDir: tmpGeminiDir,
+				startTransport,
+				schedule: clock.schedule,
+				disableAccountWatch: true,
+				conversationTailTracker: restartedTracker,
+			});
+			const tr2 = toolResultMsg(tcs[1]!.id, "read", [{ type: "text", text: "body-2" }], false, 4);
+			const thinkingPartials: number[] = [];
+			const streamEvents = new TestEventStream();
+			const origPush = streamEvents.push.bind(streamEvents);
+			streamEvents.push = (ev: unknown) => {
+				const typed = ev as { type?: string; partial?: AssistantMessage };
+				if (typed.type === "thinking_delta" && typed.partial) {
+					const rt = (typed.partial.usage as { reasoningTokens?: number }).reasoningTokens;
+					if (typeof rt === "number") thinkingPartials.push(rt);
+				}
+				origPush(ev);
+			};
+			await hostAfterRestart.step(
+				TEST_MODEL,
+				{ messages: [u1, a1Parked, tr1, tr2], tools: twoTools },
+				{ sessionId: "main-s" },
+				streamEvents as unknown as AssistantMessageEventStream,
+			);
+			const a1Recovered = await streamEvents.result();
+			expect(a1Recovered.stopReason).toBe("stop");
+			expect(transports[2]?.loadSessionCalls.length ?? 0).toBe(1);
+			expect(transports[2]?.loadSessionCalls[0]?.sessionId).toBe(mainConvId);
+			expect(transports[2]?.newSessionCalls).toHaveLength(0);
+			// Live thinking TKS populated `reasoningTokens` during `thinking_delta`, then settled to authoritative `42`!
+			expect(thinkingPartials.length).toBeGreaterThan(0);
+			expect(thinkingPartials[0]).toBeGreaterThan(0);
+			expect((a1Recovered.usage as { reasoningTokens?: number }).reasoningTokens).toBe(42);
+			// Context occupancy fell back cleanly to input + cacheRead (1500 + 500 = 2000), NOT poisoned by `used: 0`!
+			expect((a1Recovered.usage as { contextTokens?: number }).contextTokens).toBe(2000);
+
+			// (C) `branchFromBtw` / foreign `modelFallback` turn without AgyProviderPayload resumes `mainConvId` with checkpoint delta!
+			const foreignU = userMsg("foreign turn question", 5);
+			const foreignA = {
+				role: "assistant",
+				content: [{ type: "text", text: "foreign answer" }],
+				api: "other",
+				provider: "other",
+				model: "other",
+				usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+				stopReason: "stop",
+				timestamp: 6,
+			} as unknown as AssistantMessage;
+			const uNext = userMsg("back on antigravity", 7);
+			const hostAfterFallback = new AgyAcpHost({
+				geminiDir: tmpGeminiDir,
+				startTransport,
+				schedule: clock.schedule,
+				disableAccountWatch: true,
+				conversationTailTracker: restartedTracker,
+			});
+			const aAfterFallback = await runStep(
+				hostAfterFallback,
+				{ messages: [u1, a1Parked, tr1, tr2, a1Recovered, foreignU, foreignA, uNext], tools: twoTools },
+				{ sessionId: "main-s" },
+			);
+			expect(aAfterFallback.stopReason).toBe("stop");
+			expect(transports[3]?.loadSessionCalls).toHaveLength(1);
+			expect(transports[3]?.loadSessionCalls[0]?.sessionId).toBe(mainConvId);
+			const deltaPrompt = JSON.stringify(transports[3]?.prompts[0]?.prompt);
+			expect(deltaPrompt).toContain("<conversation-checkpoint>");
+			expect(deltaPrompt).toContain("foreign answer");
+			expect(deltaPrompt).not.toContain("Call two tools");
+			await hostAfterRestart.dispose();
+			await hostAfterFallback.dispose();
+
+			// (D) Worker subagent `yield` fast-detaches at 5s, clears `hasPendingTurn` & `pendingToolIds`, fires `onParkedDetached`, and schedules idle stop!
+			let detachedCallbacks = 0;
+			let idleStops = 0;
+			const workerHost = new AgyAcpHost({
+				geminiDir: tmpGeminiDir,
+				startTransport,
+				schedule: clock.schedule,
+				disableAccountWatch: true,
+				workerFallback: true,
+				idleStopMs: 60_000,
+				onParkedDetached: () => {
+					detachedCallbacks++;
+				},
+				onIdleStop: () => {
+					idleStops++;
+				},
+			});
+			const yStep = await runStep(workerHost, { messages: [userMsg("Call yield", 8)], tools: yieldTools }, { sessionId: "worker-1" });
+			expect(yStep.stopReason).toBe("toolUse");
+			expect(workerHost.hasPendingTurn).toBe(true);
+			expect(workerHost.pendingToolIds?.length).toBe(1);
+			// Advance 5s (YIELD_WORKER_HOLD_MS) — NOT 165s!
+			clock.advance(5_000);
+			await flushMicrotasks();
+			expect(detachedCallbacks).toBe(1);
+			expect(workerHost.hasPendingTurn).toBe(false);
+			expect(workerHost.pendingToolIds).toBeUndefined();
+			// Advance 60s idle -> transport stops and `onIdleStop` evicts host!
+			clock.advance(60_000);
+			await flushMicrotasks();
+			expect(idleStops).toBe(1);
+			expect(workerHost.isAlive).toBe(false);
+			await workerHost.dispose();
+
+			// (E) Refusal sets `stopDetails: { type: "refusal" }` & `ContentBlocked`, and ContextOverflow sets `errorRequiresCompaction: true`
+			mode = "refusal";
+			const refusalHost = new AgyAcpHost({
+				geminiDir: tmpGeminiDir,
+				startTransport,
+				schedule: clock.schedule,
+				disableAccountWatch: true,
+			});
+			const refusalMsg = await runStep(refusalHost, { messages: [userMsg("refuse me", 9)] });
+			expect(refusalMsg.stopReason).toBe("error");
+			expect((refusalMsg as { stopDetails?: { type?: string } }).stopDetails).toEqual({ type: "refusal" });
+			expect(((refusalMsg.errorId ?? 0) & 32768) !== 0).toBe(true);
+			await refusalHost.dispose();
+
+			mode = "normal";
+			const overflowHost = new AgyAcpHost({
+				geminiDir: tmpGeminiDir,
+				startTransport,
+				schedule: clock.schedule,
+				disableAccountWatch: true,
+				ephemeral: true,
+				maxReplayBytes: 200,
+			});
+			const overflowMsg = await runStep(overflowHost, {
+				messages: [
+					userMsg("x".repeat(300), 10),
+					{
+						role: "assistant",
+						content: [{ type: "text", text: "y".repeat(300) }],
+						api: "other",
+						provider: "other",
+						model: "other",
+						usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+						stopReason: "stop",
+						timestamp: 11,
+					} as unknown as AssistantMessage,
+					userMsg("short", 12),
+				],
+			});
+			expect(overflowMsg.stopReason).toBe("error");
+			expect((overflowMsg as { errorRequiresCompaction?: boolean }).errorRequiresCompaction).toBe(true);
+			await overflowHost.dispose();
+
+			// (F) turnUsage omitting `thoughtTokens` clears temporary streaming `reasoningTokens` estimate instead of fabricating `0`,
+			// and end-of-prompt `res.usage` without `used` / input-delta does NOT inherit stale `#lastUsedContextTokens`!
+			let stepNum = 0;
+			const { startTransport: startUsageEdge } = createMockTransportFactory({
+				async onPrompt(transport, call) {
+					stepNum++;
+					if (stepNum === 1) {
+						transport.emitUpdate(call.sessionId, { sessionUpdate: "usage_update", used: 9999 } as never);
+						transport.emitUpdate(call.sessionId, {
+							sessionUpdate: "agent_message_chunk",
+							content: { type: "text", text: "first" },
+						});
+						call.resolve({ stopReason: "end_turn" });
+						return;
+					}
+					transport.emitUpdate(call.sessionId, {
+						sessionUpdate: "agent_thought_chunk",
+						content: { type: "text", text: "streaming thought without thoughtTokens counter" },
+					});
+					transport.emitUpdate(call.sessionId, {
+						sessionUpdate: "usage_update",
+						_meta: { antigravity: { turnUsage: { inputTokens: 0, outputTokens: 15 } } },
+					} as never);
+					transport.emitUpdate(call.sessionId, {
+						sessionUpdate: "agent_message_chunk",
+						content: { type: "text", text: "second" },
+					});
+					call.resolve({ stopReason: "end_turn", usage: { inputTokens: 0, outputTokens: 15 } });
+				},
+			});
+			const usageEdgeHost = new AgyAcpHost({
+				geminiDir: tmpGeminiDir,
+				startTransport: startUsageEdge,
+				schedule: clock.schedule,
+				disableAccountWatch: true,
+			});
+			const uEdge1 = userMsg("edge 1", 20);
+			const aEdge1 = await runStep(usageEdgeHost, { messages: [uEdge1] }, { sessionId: "edge-s" });
+			expect((aEdge1.usage as { contextTokens?: number }).contextTokens).toBe(9999);
+			const aEdge2 = await runStep(
+				usageEdgeHost,
+				{ messages: [uEdge1, aEdge1, userMsg("edge 2", 21)] },
+				{ sessionId: "edge-s" },
+			);
+			expect((aEdge2.usage as { reasoningTokens?: number }).reasoningTokens).toBeUndefined();
+			expect((aEdge2.usage as { contextTokens?: number }).contextTokens).toBeUndefined();
+			// Even when `res.usage` is completely omitted on a subsequent turn, stale `#lastUsedContextTokens` (9999) is NOT inherited!
+			const { startTransport: startNoUsage } = createMockTransportFactory({
+				async onPrompt(transport, call) {
+					if (call.prompt[0]?.type === "text" && call.prompt[0].text.includes("first-measured")) {
+						transport.emitUpdate(call.sessionId, { sessionUpdate: "usage_update", used: 7777 } as never);
+					}
+					transport.emitUpdate(call.sessionId, {
+						sessionUpdate: "agent_message_chunk",
+						content: { type: "text", text: "ok" },
+					});
+					call.resolve({ stopReason: "end_turn" });
+				},
+			});
+			const noUsageHost = new AgyAcpHost({
+				geminiDir: tmpGeminiDir,
+				startTransport: startNoUsage,
+				schedule: clock.schedule,
+				disableAccountWatch: true,
+			});
+			const aNu1 = await runStep(noUsageHost, { messages: [userMsg("first-measured", 30)] }, { sessionId: "nu" });
+			expect((aNu1.usage as { contextTokens?: number }).contextTokens).toBe(7777);
+			const aNu2 = await runStep(noUsageHost, { messages: [userMsg("first-measured", 30), aNu1, userMsg("second-unmeasured", 31)] }, { sessionId: "nu" });
+			expect((aNu2.usage as { contextTokens?: number }).contextTokens).toBeUndefined();
+			await noUsageHost.dispose();
+			await usageEdgeHost.dispose();
+
+			// (G) Delayed `newSession()` resolving AFTER request abort on an ephemeral host closes the orphaned session and deletes its `.db`!
+			const lateNewGate = Promise.withResolvers<AcpSessionInfo>();
+			const closedLateIds: string[] = [];
+			const lateHost = new AgyAcpHost({
+				geminiDir: tmpGeminiDir,
+				schedule: clock.schedule,
+				disableAccountWatch: true,
+				ephemeral: true,
+				startTransport: async () => {
+					const closedDeferred = Promise.withResolvers<void>();
+					return {
+						closed: closedDeferred.promise,
+						close() {
+							closedDeferred.resolve();
+						},
+						client: {
+							promptCapabilities: { image: true, audio: false },
+							initialize: async () => ({}),
+							newSession: () => lateNewGate.promise,
+							loadSession: async p => ({ sessionId: p.sessionId }),
+							closeSession: async p => {
+								closedLateIds.push(p.sessionId);
+							},
+							setConfigOption: async () => ({}),
+							prompt: async () => ({ stopReason: "end_turn" }),
+							cancel: async () => {},
+							close() {
+								closedDeferred.resolve();
+							},
+						},
+					};
+				},
+			});
+			const abortCtrl = new AbortController();
+			const lateStream = new TestEventStream();
+			const lateStepPromise = lateHost.step(
+				TEST_MODEL,
+				{ messages: [userMsg("ephemeral late newSession", 40)] },
+				{ sessionId: "late:side:1", signal: abortCtrl.signal },
+				lateStream as unknown as AssistantMessageEventStream,
+			);
+			await flushMicrotasks();
+			abortCtrl.abort();
+			const lateRes = await lateStream.result();
+			await lateStepPromise;
+			expect(lateRes.stopReason).toBe("aborted");
+			const lateId = "99999999-9999-4999-8999-000000000099";
+			await writeFile(path.join(convDir, `${lateId}.db`), "late-ephemeral-db");
+			expect(existsSync(path.join(convDir, `${lateId}.db`))).toBe(true);
+			lateNewGate.resolve({ sessionId: lateId });
+			await flushMicrotasks();
+			expect(closedLateIds).toContain(lateId);
+			expect(existsSync(path.join(convDir, `${lateId}.db`))).toBe(false);
+			await lateHost.dispose();
+		} finally {
+			await host1.dispose();
 			await rm(tmpGeminiDir, { recursive: true, force: true });
 		}
 	});

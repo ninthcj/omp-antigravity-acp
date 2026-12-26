@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import type { Message, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import type { flattenFallbackMediaBlocks } from "@oh-my-pi/pi-ai/providers/vision-guard";
 import type { McpContent, McpToolOutput } from "./mcp-bridge.ts";
-import { canonicalJson, isPlainObject } from "./utils.ts";
+import { ContextOverflowError, canonicalJson, isPlainObject } from "./utils.ts";
 
 export const PROVIDER_PAYLOAD_TYPE = "ompAntigravityAcp";
 
@@ -104,12 +104,19 @@ export type ReconcilePlan =
 			forkMessageId?: string;
 			accountHash?: string;
 			ownerSessionId?: string;
+			hasIntermediateTurns?: boolean;
+			detachedToolResults?: ToolResultMessage[];
 			input: Message[];
 	  }
 	| { kind: "fresh"; replay: Message[] };
 
 const OMITTED_ALL_IMAGES_MARKER = "[image omitted: provider image limit]";
+const IMAGE_REMOVED_MARKER = "[image removed]";
 const OMITTED_IMAGES_COUNT_RE = /^\[(\d+) images? omitted: provider image limit\]$/;
+const OMITTED_UNDECODABLE_IMAGE_RE =
+	/^\[image omitted: undecodable (?:image|[a-zA-Z0-9][a-zA-Z0-9!#$&^_.+-]*\/[a-zA-Z0-9][a-zA-Z0-9!#$&^_.+-]*) data \([^\]\r\n]{1,120}\)\]$/;
+const OMITTED_SNAPCOMPACT_MIDDLE_RE =
+	/^-{14} snapcompact image middle omitted\n([1-9]\d{0,2}(?:,\d{3})*|[1-9]\d*) archived image frames? could not be included\.(?: \d+(?:\.\d+)? (?:B|KB|KiB|MB|MiB|GB|GiB) of base64 exceeded the per-request snapcompact payload budget\.)? The compacted summary and visible text edges remain available\.\n-{14}$/;
 const WHOLE_SHAKEN_LINE_RE = /^\[shaken ~\d+ tokens(?: — recover: [^\]]+ \(region \d+\))?\]\r?$/;
 const COMPACTED_FOOTER_RE = /^\[… \d+ lines? compacted \(~\d+ tokens\)(?: — recover: [^\]]+ \(region \d+\))?\]\r?$/;
 const SUPERSEDED_READ_MARKER = "[Superseded by a newer read of this file]";
@@ -147,9 +154,40 @@ function isShakenOrCompactedToolResult(msg: ToolResultMessage): boolean {
 
 function parseOmittedImageCount(text: string): number | undefined {
 	const match = OMITTED_IMAGES_COUNT_RE.exec(text);
-	if (!match) return undefined;
-	const n = Number(match[1]);
-	return Number.isSafeInteger(n) && n > 0 ? n : undefined;
+	if (match) {
+		const n = Number(match[1]);
+		return Number.isSafeInteger(n) && n > 0 ? n : undefined;
+	}
+	const snapMatch = OMITTED_SNAPCOMPACT_MIDDLE_RE.exec(text);
+	if (snapMatch) {
+		const n = Number(snapMatch[1]!.replaceAll(",", ""));
+		return Number.isSafeInteger(n) && n > 0 ? n : undefined;
+	}
+	if (OMITTED_UNDECODABLE_IMAGE_RE.test(text)) return 1;
+	return undefined;
+}
+
+function isWholeProseShakenMatch(recorded: string, candidate: string): boolean {
+	if (!candidate) return false;
+	const nonEmptyLines = candidate.split("\n").filter(line => line.length > 0);
+	if (nonEmptyLines.length === 0) return false;
+	if (nonEmptyLines.length === 1 && WHOLE_SHAKEN_LINE_RE.test(nonEmptyLines[0]!)) {
+		return true;
+	}
+	if (nonEmptyLines.length < 2 || !COMPACTED_FOOTER_RE.test(nonEmptyLines[nonEmptyLines.length - 1]!)) {
+		return false;
+	}
+	const recLines = recorded.split("\n");
+	let recIdx = 0;
+	for (let i = 0; i < nonEmptyLines.length - 1; i++) {
+		const target = nonEmptyLines[i]!;
+		while (recIdx < recLines.length && recLines[recIdx] !== target) {
+			recIdx++;
+		}
+		if (recIdx >= recLines.length) return false;
+		recIdx++;
+	}
+	return true;
 }
 
 // OMP rewrites short wire aliases (`$$SEC14$$`) to persistent 12-char keyed placeholders
@@ -365,33 +403,32 @@ function stripImageOmissionMarkers(parts: readonly NormalizedPart[]): {
 	parts: readonly NormalizedPart[];
 	omitted: number | "all";
 } {
-	let start = 0;
-	let end = parts.length;
-	const last = parts[end - 1];
+	const last = parts[parts.length - 1];
 	if (
 		last?.type === "text" &&
-		last.text === OMITTED_ALL_IMAGES_MARKER &&
+		(last.text === OMITTED_ALL_IMAGES_MARKER || last.text === IMAGE_REMOVED_MARKER) &&
 		!parts.some(p => p.type === "image")
 	) {
 		return { parts: parts.slice(0, -1), omitted: "all" };
 	}
 	let omitted = 0;
-	while (end > start) {
-		const item = parts[end - 1]!;
-		const count = item.type === "text" ? parseOmittedImageCount(item.text) : undefined;
-		if (count === undefined) break;
-		omitted += count;
-		end--;
-	}
-	while (start < end) {
-		const item = parts[start]!;
-		const count = item.type === "text" ? parseOmittedImageCount(item.text) : undefined;
-		if (count === undefined) break;
-		omitted += count;
-		start++;
+	const filtered: NormalizedPart[] = [];
+	for (let i = 0; i < parts.length; i++) {
+		const item = parts[i]!;
+		if (item.type === "text") {
+			const count = parseOmittedImageCount(item.text);
+			const isInlineMarker =
+				OMITTED_UNDECODABLE_IMAGE_RE.test(item.text) ||
+				OMITTED_SNAPCOMPACT_MIDDLE_RE.test(item.text);
+			if (count !== undefined && (i === 0 || i === parts.length - 1 || isInlineMarker)) {
+				omitted += count;
+				continue;
+			}
+		}
+		filtered.push(item);
 	}
 	return {
-		parts: start === 0 && end === parts.length ? parts : parts.slice(start, end),
+		parts: filtered.length === parts.length ? parts : filtered,
 		omitted,
 	};
 }
@@ -434,7 +471,7 @@ function toolCallArgsMatch(
 function matchParts(
 	candidate: readonly NormalizedPart[],
 	recorded: readonly NormalizedPart[],
-	options: { allowTextElision: boolean; allowImageOmission: boolean },
+	options: { allowTextElision: boolean; allowWholeProseShake?: boolean; allowImageOmission: boolean },
 ): number | undefined {
 	const candidateHasNoThinking = !candidate.some(p => p.type === "thinking");
 	let idx = 0;
@@ -443,7 +480,12 @@ function matchParts(
 		const cur = candidate[idx];
 		if (rec.type === "text") {
 			if (cur?.type !== "text") return undefined;
-			if (cur.text !== rec.text && (!options.allowTextElision || !isTextElisionMatch(rec.text, cur.text))) {
+			if (
+				cur.text !== rec.text &&
+				(!options.allowTextElision ||
+					(!isTextElisionMatch(rec.text, cur.text) &&
+						(!options.allowWholeProseShake || !isWholeProseShakenMatch(rec.text, cur.text))))
+			) {
 				return undefined;
 			}
 		} else if (rec.type === "toolCall") {
@@ -472,6 +514,7 @@ function matchParts(
 
 export function entryMatchesMessage(entry: SyncedMessageEntry, msg: Message): boolean {
 	if (entry.role !== msg.role) return false;
+	let allowCompactedToolResultText = false;
 	if (msg.role === "toolResult") {
 		const rec = entry.toolResult;
 		if (!rec || msg.toolCallId !== rec.id) return false;
@@ -483,9 +526,17 @@ export function entryMatchesMessage(entry: SyncedMessageEntry, msg: Message): bo
 			return false;
 		}
 		if (entry.digest === computeTranscriptDigest([msg])) return true;
-		// OMP's read-dedup and line-compacting shake rewrite tool results in-place without `prunedAt`.
-		if (isSupersededToolResult(msg) || (!entry.parts && !hasMedia(msg) && isShakenOrCompactedToolResult(msg))) {
+		// OMP's read-dedup and line-compacting shake (`compactedAt`) rewrite tool result text in-place
+		// while preserving `toolName`, `isError`, and any non-text media blocks.
+		const compactedToolText = isShakenOrCompactedToolResult(msg);
+		if (isSupersededToolResult(msg) || (!entry.parts && !hasMedia(msg) && compactedToolText)) {
 			return true;
+		}
+		if (
+			compactedToolText &&
+			(msg as ToolResultMessage & { compactedAt?: unknown }).compactedAt !== undefined
+		) {
+			allowCompactedToolResultText = true;
 		}
 	}
 	if (entry.digest === computeTranscriptDigest([msg])) return true;
@@ -493,7 +544,10 @@ export function entryMatchesMessage(entry: SyncedMessageEntry, msg: Message): bo
 
 	const currentParts = extractNormalizedParts(msg);
 	const allowTextElision = true;
-	if (matchParts(currentParts, entry.parts, { allowTextElision, allowImageOmission: false }) === 0) {
+	const allowWholeProseShake =
+		allowCompactedToolResultText ||
+		("shakeRewriteAt" in msg && typeof (msg as { shakeRewriteAt?: unknown }).shakeRewriteAt === "number");
+	if (matchParts(currentParts, entry.parts, { allowTextElision, allowWholeProseShake, allowImageOmission: false }) === 0) {
 		return true;
 	}
 	if (!entry.parts.some(p => p.type === "image")) return false;
@@ -502,11 +556,23 @@ export function entryMatchesMessage(entry: SyncedMessageEntry, msg: Message): bo
 	const currentStripped = stripImageOmissionMarkers(currentParts);
 	const newlyOmitted = matchParts(currentStripped.parts, recordedStripped.parts, {
 		allowTextElision,
+		allowWholeProseShake,
 		allowImageOmission: true,
 	});
 	if (newlyOmitted === undefined || newlyOmitted === 0) return false;
 	if (currentStripped.omitted === "all") {
 		return !currentStripped.parts.some(p => p.type === "image");
+	}
+	// OMP `/drop-images` (`shake("images")`) strips all image blocks without inserting ANY omission marker
+	// (`omitted === 0`) whenever sibling text blocks remain on the message (and stamps `shakeRewriteAt`).
+	if (
+		"shakeRewriteAt" in msg &&
+		typeof (msg as { shakeRewriteAt?: unknown }).shakeRewriteAt === "number" &&
+		currentStripped.omitted === 0 &&
+		recordedStripped.omitted === 0 &&
+		!currentStripped.parts.some(p => p.type === "image")
+	) {
+		return true;
 	}
 	return (
 		typeof recordedStripped.omitted === "number" &&
@@ -590,6 +656,23 @@ export function snapshotSyncedHistory(
 	return { entries, pendingToolCallIds, digest: transcript.digest("hex"), structureDigest: structure?.digest("hex") };
 }
 
+export interface ReconcileConversationOptions {
+	allowTrailingToolResults?: boolean;
+	allowPartialTrailingToolResults?: boolean;
+	allowDetachedToolContinuation?: boolean;
+	isAnchorUsable?: (candidate: {
+		conversationId: string;
+		digest: string;
+		forkMessageId?: string;
+		prefix: readonly Message[];
+		accountHash?: string;
+		ownerSessionId?: string;
+		hasDetachedToolResults: boolean;
+		hasIntermediateTurns: boolean;
+	}) => boolean;
+	onFallback?: (reason: string) => void;
+}
+
 export function reconcileConversation(
 	messages: readonly Message[],
 	synced: SyncedHistoryState | undefined,
@@ -599,7 +682,7 @@ export function reconcileConversation(
 		forkMessageId?: string,
 		prefixLength?: number,
 	) => SyncedHistoryState | undefined,
-	options?: { allowTrailingToolResults?: boolean; onFallback?: (reason: string) => void },
+	options?: ReconcileConversationOptions,
 ): ReconcilePlan {
 	if (
 		synced &&
@@ -620,46 +703,111 @@ export function reconcileConversation(
 		}
 	}
 
-	const lastResponse = messages.findLastIndex(msg =>
-		options?.allowTrailingToolResults
+	const strictLastResponse = messages.findLastIndex(msg =>
+		options?.allowTrailingToolResults ||
+		options?.allowPartialTrailingToolResults ||
+		options?.allowDetachedToolContinuation
 			? !isUserOrDeveloperMessage(msg) && msg.role !== "toolResult"
 			: !isUserOrDeveloperMessage(msg),
 	);
-	const payload = lastResponse >= 0 && readAgyProviderPayload(messages[lastResponse]!);
-	if (payload && lastResponse + 1 < messages.length) {
-		const tail = messages.slice(lastResponse + 1);
-		let tailValid = true;
-		let expectedToolCount = 0;
-		let seenToolCount = 0;
-		if (options?.allowTrailingToolResults) {
-			const anchor = messages[lastResponse]!;
-			const expectedIds = new Set<string>();
-			if (anchor.role === "assistant" && Array.isArray(anchor.content)) {
-				for (const block of anchor.content) {
-					if (block.type === "toolCall" && typeof block.id === "string") expectedIds.add(block.id);
-				}
-			}
-			const seenIds = new Set<string>();
-			for (const msg of tail) {
-				if (msg.role === "toolResult") {
-					if (!expectedIds.has(msg.toolCallId) || seenIds.has(msg.toolCallId)) {
-						tailValid = false;
-						break;
-					}
-					seenIds.add(msg.toolCallId);
-				}
-			}
-			expectedToolCount = expectedIds.size;
-			seenToolCount = seenIds.size;
-			if (expectedIds.size > 0 && seenIds.size !== expectedIds.size) {
-				tailValid = false;
-			}
-		}
-		if (!tailValid) {
-			options?.onFallback?.(`tail_invalid(expected=n${expectedToolCount},seen=n${seenToolCount},tail=n${tail.length})`);
+	if (strictLastResponse >= 0 && strictLastResponse === messages.length - 1) {
+		const trailingPayload = readAgyProviderPayload(messages[strictLastResponse]!);
+		if (trailingPayload) {
+			options?.onFallback?.(`empty_tail(lastResponse=n${strictLastResponse},msgs=n${messages.length})`);
 			return { kind: "fresh", replay: [...messages] };
 		}
-		const prefix = messages.slice(0, lastResponse + 1);
+	}
+
+	let firstFailureReason: string | undefined;
+	const recordFailure = (reason: string) => {
+		if (!firstFailureReason) firstFailureReason = reason;
+	};
+
+	// Scan backward across assistant messages to locate the latest matching AgyProviderPayload anchor.
+	// This recovers native ACP sessions across `/btw` follow-ups, `branchFromBtw`, temporary
+	// `modelFallback` turns on foreign providers, mid-stream `streamMessage` projections,
+	// `/tree` tool-boundary rewinds, and cross-restart interrupted tool continuations.
+	let seenLaterAssistant = false;
+	for (let idx = messages.length - 1; idx >= 0; idx--) {
+		const candidateMsg = messages[idx]!;
+		if (isUserOrDeveloperMessage(candidateMsg) || candidateMsg.role === "toolResult") {
+			continue;
+		}
+		const payload = readAgyProviderPayload(candidateMsg);
+		if (!payload) {
+			seenLaterAssistant = true;
+			continue;
+		}
+		if (idx + 1 >= messages.length) {
+			recordFailure(`empty_tail(lastResponse=n${idx},msgs=n${messages.length})`);
+			seenLaterAssistant = true;
+			continue;
+		}
+
+		const tail = messages.slice(idx + 1);
+		const expectedIds = new Set<string>();
+		if (candidateMsg.role === "assistant" && Array.isArray(candidateMsg.content)) {
+			for (const block of candidateMsg.content) {
+				if (block.type === "toolCall" && typeof block.id === "string") expectedIds.add(block.id);
+			}
+		}
+
+		const leadingToolResults: ToolResultMessage[] = [];
+		const seenIds = new Set<string>();
+		let tailValid = true;
+		let scanPos = 0;
+		while (scanPos < tail.length && tail[scanPos]!.role === "toolResult") {
+			const tr = tail[scanPos]! as ToolResultMessage;
+			if (!expectedIds.has(tr.toolCallId) || seenIds.has(tr.toolCallId)) {
+				tailValid = false;
+				break;
+			}
+			seenIds.add(tr.toolCallId);
+			leadingToolResults.push(tr);
+			scanPos++;
+		}
+
+		const remainder = tail.slice(scanPos);
+		const remainderHasNonUser = remainder.some(m => !isUserOrDeveloperMessage(m));
+		let detachedToolResults: ToolResultMessage[] | undefined;
+		let hasIntermediateTurns = seenLaterAssistant || remainderHasNonUser;
+		let planInput: Message[] = tail;
+
+		if (tailValid) {
+			if (!hasIntermediateTurns) {
+				if (expectedIds.size > 0) {
+					if (options?.allowPartialTrailingToolResults) {
+						// Mid-tool fork-only side turn (`:side:` / `aside` / `/btw` / `title-fork`):
+						// `0..expectedIds.size` completed toolResults are valid.
+						planInput = tail;
+					} else if (options?.allowTrailingToolResults && seenIds.size === expectedIds.size) {
+						planInput = tail;
+					} else if (options?.allowDetachedToolContinuation && seenIds.size === expectedIds.size) {
+						detachedToolResults = leadingToolResults;
+						planInput = remainder;
+					} else {
+						tailValid = false;
+					}
+				}
+			} else {
+				// Anchor is followed by intermediate turns (e.g. /btw synthetic turn or foreign fallback turn).
+				if (
+					expectedIds.size > 0 &&
+					!options?.allowPartialTrailingToolResults &&
+					seenIds.size !== expectedIds.size
+				) {
+					tailValid = false;
+				}
+			}
+		}
+
+		if (!tailValid) {
+			recordFailure(`tail_invalid(expected=n${expectedIds.size},seen=n${seenIds.size},tail=n${tail.length})`);
+			seenLaterAssistant = true;
+			continue;
+		}
+
+		const prefix = messages.slice(0, idx + 1);
 		const exactMatch = computeTranscriptDigest(prefix) === payload.digest;
 		const trackedSynced = !exactMatch
 			? lookupSynced?.(payload.conversationId, payload.digest, payload.forkMessageId, prefix.length)
@@ -668,8 +816,6 @@ export function reconcileConversation(
 			trackedSynced !== undefined &&
 			prefix.length === trackedSynced.entries.length &&
 			trackedSynced.entries.every((entry, i) => entryMatchesMessage(entry, prefix[i]!));
-		// A structural digest deliberately omits tool bodies and images. It cannot
-		// prove that a still-visible value is unchanged, nor overrule a live ledger.
 		const structuralMatch =
 			!exactMatch &&
 			trackedSynced === undefined &&
@@ -686,21 +832,40 @@ export function reconcileConversation(
 				return !Array.isArray(msg.content) || !msg.content.some(part => part.type === "image");
 			}) &&
 			computeStructuralTranscriptDigest(prefix) === payload.structureDigest;
-		if (exactMatch || trackedSyncedMatch || structuralMatch) return {
-			kind: "resume_session",
-			conversationId: payload.conversationId,
-			digest: payload.digest,
-			prefixLength: prefix.length,
-			...(payload.forkMessageId ? { forkMessageId: payload.forkMessageId } : {}),
-			...(payload.accountHash ? { accountHash: payload.accountHash } : {}),
-			...(payload.ownerSessionId ? { ownerSessionId: payload.ownerSessionId } : {}),
-			input: tail,
-		};
-		if (options?.onFallback) {
+
+		if (exactMatch || trackedSyncedMatch || structuralMatch) {
+			const usable = options?.isAnchorUsable
+				? options.isAnchorUsable({
+						conversationId: payload.conversationId,
+						digest: payload.digest,
+						forkMessageId: payload.forkMessageId,
+						prefix,
+						accountHash: payload.accountHash,
+						ownerSessionId: payload.ownerSessionId,
+						hasDetachedToolResults: Boolean(detachedToolResults?.length),
+						hasIntermediateTurns,
+					})
+				: true;
+			if (usable) {
+				return {
+					kind: "resume_session",
+					conversationId: payload.conversationId,
+					digest: payload.digest,
+					prefixLength: prefix.length,
+					...(payload.forkMessageId ? { forkMessageId: payload.forkMessageId } : {}),
+					...(payload.accountHash ? { accountHash: payload.accountHash } : {}),
+					...(payload.ownerSessionId ? { ownerSessionId: payload.ownerSessionId } : {}),
+					...(hasIntermediateTurns ? { hasIntermediateTurns: true } : {}),
+					...(detachedToolResults?.length ? { detachedToolResults } : {}),
+					input: planInput,
+				};
+			}
+			recordFailure(`anchor_unusable(idx=n${idx},prefix=n${prefix.length})`);
+		} else {
 			if (trackedSynced === undefined) {
-				options.onFallback(`no_tracked_synced(prefix=n${prefix.length})`);
+				recordFailure(`no_tracked_synced(prefix=n${prefix.length})`);
 			} else if (prefix.length !== trackedSynced.entries.length) {
-				options.onFallback(`prefix_len_mismatch(prefix=n${prefix.length},synced=n${trackedSynced.entries.length})`);
+				recordFailure(`prefix_len_mismatch(prefix=n${prefix.length},synced=n${trackedSynced.entries.length})`);
 			} else {
 				const mismatchIdx = trackedSynced.entries.findIndex((entry, i) => !entryMatchesMessage(entry, prefix[i]!));
 				const entry = mismatchIdx >= 0 ? trackedSynced.entries[mismatchIdx] : undefined;
@@ -709,17 +874,21 @@ export function reconcileConversation(
 					cur?.role === "toolResult"
 						? `,idMatch=${entry?.toolResult?.id === cur.toolCallId},shaken=${isShakenOrCompactedToolResult(cur)},hasMedia=${hasMedia(cur)}`
 						: "";
-				options.onFallback(
+				recordFailure(
 					`entry_mismatch(idx=n${mismatchIdx},prefix=n${prefix.length},recRole=${entry?.role ?? "none"},curRole=${cur?.role ?? "none"},recParts=n${entry?.parts?.length ?? 0}${toolDetail})`,
 				);
 			}
 		}
-	} else if (options?.onFallback) {
-		if (payload) {
-			options.onFallback(`empty_tail(lastResponse=n${lastResponse},msgs=n${messages.length})`);
+
+		seenLaterAssistant = true;
+	}
+
+	if (options?.onFallback) {
+		if (firstFailureReason) {
+			options.onFallback(firstFailureReason);
 		} else {
-			const lastRole = lastResponse >= 0 ? messages[lastResponse]!.role : "none";
-			options.onFallback(`no_payload(lastResponse=n${lastResponse},msgs=n${messages.length},lastRole=${lastRole})`);
+			const lastRole = strictLastResponse >= 0 ? messages[strictLastResponse]!.role : "none";
+			options.onFallback(`no_payload(lastResponse=n${strictLastResponse},msgs=n${messages.length},lastRole=${lastRole})`);
 		}
 	}
 
@@ -935,8 +1104,8 @@ export function assertPromptBudget(blocks: readonly AcpPromptBlock[], maxBytes =
 	}
 }
 
-function contextTooLarge(bytes: number, limit: number): Error {
-	return new Error(`ACP context too large: ${bytes} UTF-8 bytes exceed the ${limit}-byte prompt budget. Reduce the context in OMP before retrying.`);
+function contextTooLarge(bytes: number, limit: number): ContextOverflowError {
+	return new ContextOverflowError(`ACP context too large: ${bytes} UTF-8 bytes exceed the ${limit}-byte prompt budget (prompt is too long). Reduce the context in OMP before retrying.`);
 }
 
 const CHECKPOINT_HEADER =

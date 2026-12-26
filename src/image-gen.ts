@@ -47,7 +47,7 @@ function loadProviderHttpErrorCtor(): Promise<ProviderHttpErrorCtor | undefined>
 	return cachedProviderHttpErrorCtor;
 }
 
-async function wrapAsImageProviderError(error: unknown, signal?: AbortSignal): Promise<Error> {
+export async function wrapAsImageProviderError(error: unknown, signal?: AbortSignal): Promise<Error> {
 	if (signal?.aborted || isAbortError(error)) {
 		return error instanceof Error ? error : new Error(String(error));
 	}

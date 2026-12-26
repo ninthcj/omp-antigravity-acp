@@ -78,12 +78,13 @@ Start OMP normally for model-only mode. Run `PI_AGY_MODE=full omp` to enable the
 
 ## Architecture
 
-- `index.ts` — registers the `antigravity-acp` provider (`streamSimple`, `usage`, `rules`, `webSearch`, `generateImage`, dynamic discovery) via OMP's public `pi.registerProvider` API.
-- `src/models.ts` — parses `agy models` output, groups effort-suffixed entries, and declares `PROVIDER_RULES`.
+- `index.ts` — registers the `antigravity-acp` provider (`streamSimple`, `usage`, `rules`, `optionalRules`, `webSearch`, `generateImage`, dynamic discovery) via OMP's public `pi.registerProvider` API on the main thread.
+- `src/models.ts` — parses `agy models` output, groups effort-suffixed entries, and declares `PROVIDER_RULES` and `OPTIONAL_PROVIDER_RULES`.
 - `src/acp-client.ts` — negotiates `agy acp` capabilities over OMP's ACP transport. Startup excludes default customizations and does not auto-approve native tools.
 - `src/mcp-bridge.ts` — loopback Streamable HTTP MCP server (with token auth and SSE progress keepalives) that parks tool calls across OMP turns.
-- `src/reconcile.ts` — conversation reconciliation, pruning/read-supersede-resilient `session/resume` matching, and bounded `USER_INPUT` `<conversation-checkpoint>` cold replay (keeping untrusted history out of `systemPrompt`).
-- `src/host.ts` — warm ACP session lifecycle (`AGY_CLI_MODEL_API_MAX_RETRIES=0` so OMP owns retries without silent stalls), tool-call parking/resuming, usage/thinking/text streaming.
+- `src/reconcile.ts` — backward-anchor conversation reconciliation, OMP shake/pruning/image-omission-resilient `session/resume` & `session/fork` matching, and bounded `USER_INPUT` `<conversation-checkpoint>` replay (keeping untrusted history out of `systemPrompt`).
+- `src/db-shake.ts` — Copy-on-Write SQLite trajectory compaction, persisted fail-closed sidecar ledgers, and disposable ephemeral `.db` cleanup.
+- `src/host.ts` — warm ACP session lifecycle (`AGY_CLI_MODEL_API_MAX_RETRIES=0` so OMP owns retries without silent stalls), tool-call parking/resuming, per-step `turnUsage` delta accounting, and live thinking/text streaming.
 - `src/usage.ts` — OMP `UsageProvider` backed by `agy usage --json`.
 - `src/isolated-agent.ts` — shared warm-reused, session-isolated `agy acp` runner for single-tool native capability agents.
 - `src/web-search.ts` — OMP `webSearch` hook using isolated `search_web` agent with structured extraction and Vertex grounding redirect unwrapping.

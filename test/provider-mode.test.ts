@@ -34,7 +34,12 @@ test("registers only chat capabilities unless full mode is explicitly enabled", 
 				for (const hook of ["usage", "webSearch", "generateImage"]) assert.equal(hook in provider, full);
 				for (const rule of ["web-search", "web-search-model", "image-model"]) assert.equal(rule in provider.rules, full);
 				assert.equal(provider.rules["preserves-max-output-tokens"], false);
-				assert.equal("optionalRules" in provider, false);
+				assert.deepEqual(provider.optionalRules, {
+					"omit-max-output-tokens": true,
+					"stops-output-at-context-window": true,
+					"image-count-budget": 32,
+				});
+				assert.equal("side-turn-cache" in provider.optionalRules, false);
 				assert.deepEqual(provider.models.map(m => m.id), full ? ["agy-image"] : []);
 				assert.deepEqual((await provider.fetchDynamicModels()).map(m => m.id), ["chat"]);
 				const binary = process.env.PI_AGY_PATH;
@@ -103,7 +108,103 @@ test("registers only chat capabilities unless full mode is explicitly enabled", 
 					assert.equal(handoff2.stopReason, "stop", handoff2.errorMessage);
 					const afterRebindEvents = (await Bun.file(process.env.HOME+"/acp-events").text()).trim().split("\\n").map(s=>JSON.parse(s));
 					assert.ok(afterRebindEvents.some(e => e.method === "session/fork" && e.sessionId === mainWithTool.providerPayload.conversationId));
+
+					// 1) Main soft-compaction summarizer (cursorRole="fork", main sessionId + main Map, no tools) MUST NOT clobber main host OR parked toolOwners!
+					const parkedMain = await named("parked-main", [{ role: "user", content: "test-orphan-tool" }]);
+					assert.equal(parkedMain.stopReason, "toolUse", parkedMain.errorMessage);
+					const savedMainConvId = mainWithTool.providerPayload.conversationId;
+					const softSummary = await provider.streamSimple(
+						model,
+						{ messages: [{ role: "user", content: "<conversation>summarize</conversation>" }] },
+						{ sessionId: "parked-main", providerSessionState: state, cursorRole: "fork" },
+					).result();
+					assert.equal(softSummary.stopReason, "stop", softSummary.errorMessage);
+					assert.equal(softSummary.providerPayload, undefined);
+					assert.equal(state.get("omp-antigravity-acp").get("main").conversationId, savedMainConvId);
+					// Verify toolOwners.get("parked-main") survived softSummary so agent_end still abandons the parked tool!
+					await Bun.write(process.env.HOME + "/orphan-ended", "reset");
+					hooks.get("agent_end")({}, { sessionManager: { getSessionId: () => "parked-main" } });
+					await new Promise(r => setTimeout(r, 20));
+					assert.equal(await Bun.file(process.env.HOME + "/orphan-ended").text(), "true");
+
+					// 3) Tool-less Worker subagent (no providerSessionState, parentSessionId set, tools=[]) keeps persistent conversationId across Turn 1 -> Turn 2!
+					const w1 = await provider.streamSimple(
+						model,
+						{ messages: [{ role: "user", content: "worker turn 1" }], tools: [] },
+						{ sessionId: "worker-toolless", parentSessionId: "main" },
+					).result();
+					assert.equal(w1.stopReason, "stop", w1.errorMessage);
+					assert.ok(w1.providerPayload?.conversationId);
+					const w2 = await provider.streamSimple(
+						model,
+						{ messages: [{ role: "user", content: "worker turn 1" }, w1, { role: "user", content: "worker turn 2" }], tools: [] },
+						{ sessionId: "worker-toolless", parentSessionId: "main" },
+					).result();
+					assert.equal(w2.stopReason, "stop", w2.errorMessage);
+					assert.equal(w2.providerPayload?.conversationId, w1.providerPayload.conversationId);
+
+					// 2) Multi-round :side:<n> (runEphemeralTurn with readTools) retains parked host across Round 0 -> Round 1 instead of self-destructing!
+					const sideToolId = "main:side:99";
+					const sideR0 = await provider.streamSimple(
+						model,
+						{ messages: [{ role: "user", content: "test-orphan-tool" }], tools },
+						{ sessionId: sideToolId, providerSessionState: state, parentSessionId: "main", cursorRole: "fork" },
+					).result();
+					assert.equal(sideR0.stopReason, "toolUse", sideR0.errorMessage);
+					assert.equal(sideR0.providerPayload, undefined);
+					assert.equal(Boolean(state.get("omp-antigravity-acp").get(sideToolId)), true);
+					const sideCall = sideR0.content.find(b => b.type === "toolCall");
+					const sideR1 = await provider.streamSimple(
+						model,
+						{
+							messages: [
+								{ role: "user", content: "test-orphan-tool" },
+								sideR0,
+								{ role: "toolResult", toolCallId: sideCall.id, toolName: "read", content: [{ type: "text", text: "ok-read" }], isError: false },
+							],
+							tools,
+						},
+						{ sessionId: sideToolId, providerSessionState: state, parentSessionId: "main", cursorRole: "fork" },
+					).result();
+					assert.equal(sideR1.stopReason, "stop", sideR1.errorMessage);
+					assert.notEqual(await Bun.file(process.env.HOME + "/orphan-ended").text(), "true");
+					await new Promise(r => setTimeout(r, 0));
+					assert.equal(state.get("omp-antigravity-acp").get(sideToolId), undefined);
+
 					for (const entry of state.values()) entry.close();
+
+					// Worker-thread load (!isMainThread) must be a clean no-op without writing duplicate .omp-acp-peers files
+					const peersDir = process.env.HOME + "/.gemini/.omp-acp-peers";
+					const { readdirSync, existsSync, writeFileSync } = await import("node:fs");
+					const peersBefore = existsSync(peersDir) ? readdirSync(peersDir).filter(f => f.endsWith(".json")) : [];
+					const workerScript = process.env.HOME + "/worker-probe.ts";
+					writeFileSync(workerScript, [
+						'import { mock } from "bun:test";',
+						'mock.module("@oh-my-pi/pi-ai", () => ({ createAssistantMessageEventStream: () => ({}) }));',
+						'mock.module("@oh-my-pi/pi-ai/providers/vision-guard", () => ({ flattenFallbackMediaBlocks: v => v, NON_VISION_IMAGE_PLACEHOLDER: "[image omitted]" }));',
+						'mock.module("@oh-my-pi/pi-ai/providers/assistant-stream", () => ({}));',
+						'mock.module("@oh-my-pi/pi-ai/error", () => ({ finalize: async e => e }));',
+						'mock.module("@oh-my-pi/pi-utils/shake-text", () => ({ matchesShakenText: (a, b) => a === b }));',
+						'const { default: register } = await import(' + JSON.stringify(process.cwd() + "/index.ts") + ');',
+						'let registered = false;',
+						'register({ registerProvider() { registered = true; }, registerCommand() { registered = true; }, on() { registered = true; }, sendMessage() {} });',
+						'postMessage({ registered });',
+					].join("\\n"));
+					const workerDone = Promise.withResolvers();
+					const worker = new Worker(workerScript);
+					worker.onmessage = ev => {
+						try {
+							assert.equal(ev.data.registered, false);
+							workerDone.resolve();
+						} catch (err) {
+							workerDone.reject(err);
+						}
+					};
+					worker.onerror = err => workerDone.reject(err);
+					await workerDone.promise;
+					worker.terminate();
+					const peersAfter = existsSync(peersDir) ? readdirSync(peersDir).filter(f => f.endsWith(".json")) : [];
+					assert.deepEqual(peersAfter, peersBefore);
 				}
 				shutdown({});
 			}

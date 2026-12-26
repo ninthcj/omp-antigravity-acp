@@ -107,6 +107,24 @@ export class RateLimitError extends Error {
 	}
 }
 
+export class ContextOverflowError extends Error {
+	readonly requiresCompaction = true;
+
+	constructor(message: string) {
+		super(message);
+		this.name = "ContextOverflowError";
+	}
+}
+
+export class ProviderRefusalError extends Error {
+	readonly isRefusal = true;
+
+	constructor(message: string) {
+		super(message);
+		this.name = "ProviderRefusalError";
+	}
+}
+
 // OMP classifies HTTP 403 as non-retryable AuthFailed.
 export class AccountBlockedError extends Error {
 	readonly status = 403;
@@ -134,7 +152,11 @@ export class AccountAvailability {
 
 	observe(accountId: string | undefined, error: unknown): void {
 		if (!accountId || this.#suspensions.has(accountId) || !(error instanceof Error)) return;
-		if (/\bthis service has been disabled in this account\b|\b(?:account_disabled|workspace_tos_violation|tos_violation_contact_support)\b/i.test(error.message)) {
+		if (
+			/\bthis service has been disabled in this account\b|violation of terms of service|antigravity\.google\.com\/appeal|\b(?:account_disabled|workspace_tos_violation|tos_violation(?:_contact_support)?|restricted_dasher_user)\b|account (?:has been |is )?(?:suspended|disabled)/i.test(
+				error.message,
+			)
+		) {
 			this.#suspensions.set(accountId, new AccountBlockedError(`Request not sent. Previous account suspension: ${error.message}\nAfter reinstatement, run /agy-recheck.`));
 		}
 	}
@@ -213,7 +235,10 @@ export function toAgyProviderError(detail: string): Error {
 		return new AccountBlockedError(msg);
 	}
 	if (RATE_LIMIT_RE.test(clean)) {
-		return new RateLimitError(`Antigravity CLI rate limited (429): ${clean}`);
+		// Avoid the literal phrase "rate limit" in the wrapper prefix: OMP's rate-limit
+		// classifier checks `includes("rate limit")` (30s RPM cooldown) before `includes("quota")`
+		// / `includes("exhausted")` (30m QUOTA_EXHAUSTED + usage-limit fallback chain).
+		return new RateLimitError(`Antigravity CLI HTTP 429: ${clean}`);
 	}
 	return new Error(`Antigravity CLI error: ${clean}`);
 }

@@ -443,7 +443,7 @@ describe("agy generateImage hook", () => {
 		const { RateLimitError } = await import("../src/utils.ts");
 		const handle = createAgyImageGenerator({
 			runTurn: async () => {
-				throw new RateLimitError("Antigravity CLI rate limited (429): RESOURCE_EXHAUSTED");
+				throw new RateLimitError("Antigravity CLI HTTP 429: RESOURCE_EXHAUSTED");
 			},
 		});
 		let caught: unknown;
@@ -485,7 +485,7 @@ describe("agy generateImage hook", () => {
 describe("provider rules & image model metadata", () => {
 	test("exposes valid PROVIDER_RULES and dedicated image-kind catalog model", () => {
 		expect(PROVIDER_RULES).toEqual({ "preserves-max-output-tokens": false });
-		expect(FULL_PROVIDER_RULES["web-search"]).toBe("openrouter");
+		expect(FULL_PROVIDER_RULES["web-search"]).toBe("gemini");
 		expect(FULL_PROVIDER_RULES["web-search-model"]).toBe(`${PROVIDER_ID}/gemini-4-hydrogen`);
 		expect(FULL_PROVIDER_RULES["image-model"]).toBe(`${PROVIDER_ID}/${IMAGE_MODEL_ID}`);
 		expect(IMAGE_GENERATION_MODEL.id).toBe(IMAGE_MODEL_ID);

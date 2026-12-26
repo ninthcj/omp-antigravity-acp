@@ -78,12 +78,13 @@ edit:
 
 ## 架构说明
 
-- `index.ts` —— 通过 OMP 公开的 `pi.registerProvider` API 注册 `antigravity-acp` 供应商（`streamSimple`、`usage`、`rules`、`webSearch`、`generateImage` 与动态模型发现），并管理会话级 host 与能力池生命周期。
-- `src/models.ts` —— 解析 `agy models` 输出、按推理强度分组并声明 `PROVIDER_RULES`。
+- `index.ts` —— 在主线程通过 OMP 公开的 `pi.registerProvider` API 注册 `antigravity-acp` 供应商（`streamSimple`、`usage`、`rules`、`optionalRules`、`webSearch`、`generateImage` 与动态模型发现），并管理会话级 host 与能力池生命周期。
+- `src/models.ts` —— 解析 `agy models` 输出、按推理强度分组并声明 `PROVIDER_RULES` 与 `OPTIONAL_PROVIDER_RULES`。
 - `src/acp-client.ts` —— 复用 OMP 的 ACP 通信库，与 `agy acp` 协商能力。启动时关闭默认自定义内容，不自动批准原生工具请求。
 - `src/mcp-bridge.ts` —— 回环 Streamable HTTP MCP 服务（带随机 token 鉴权与 SSE 进度保活），跨 OMP 回合挂起/恢复工具调用。
-- `src/reconcile.ts` —— 会话历史对账、兼容裁剪/重复读取替换的 `session/resume` 结构指纹续传，以及限定在 `USER_INPUT` 内的 `<conversation-checkpoint>` 冷重放构建（绝不将不可信历史写入 `systemPrompt`）。
-- `src/host.ts` —— 热 ACP 会话生命周期（默认注入 `AGY_CLI_MODEL_API_MAX_RETRIES=0`，由 OMP 统一掌控重试与状态展示）、工具调用挂起/续传、思维链/文本/用量流式转发。
+- `src/reconcile.ts` —— 逆向锚点会话历史对账、兼容 OMP shake/裁剪/图片省略的 `session/resume` 与 `session/fork` 续传匹配，以及限定在 `USER_INPUT` 内的 `<conversation-checkpoint>` 重放构建（绝不将不可信历史写入 `systemPrompt`）。
+- `src/db-shake.ts` —— Copy-on-Write SQLite 轨迹瘦身、跨重启 fail-closed 同步账本持久化与一次性分叉临时 `.db` 回收。
+- `src/host.ts` —— 热 ACP 会话生命周期（默认注入 `AGY_CLI_MODEL_API_MAX_RETRIES=0`，由 OMP 统一掌控重试与状态展示）、工具调用挂起/续传、单步 `turnUsage` 差分计费与思维链/文本流式转发。
 - `src/usage.ts` —— 基于 `agy usage --json` 的 OMP `UsageProvider` 实现。
 - `src/isolated-agent.ts` —— 面向单工具原生能力 agent 的热复用、按请求隔离会话的 `agy acp` 执行池。
 - `src/web-search.ts` —— 基于隔离 `search_web` agent 的 OMP `webSearch` 钩子，支持结构化结果解析与 Vertex Grounding 跳转链接解包。

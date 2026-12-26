@@ -12,7 +12,9 @@ if (process.argv.includes("--dangerously-skip-permissions") ||
 	throw new Error("Unexpected ACP startup policy");
 }
 
-const sessions = new Map<string, { url: string; headers: { name: string; value: string }[] }>();
+const sessions = new Map<string, { url: string; headers: { name: string; value: string }[] } | undefined>();
+const historyFile = (sid: string) => `${process.env.HOME}/session-${sid}.txt`;
+const readHistory = (sid: string) => (existsSync(historyFile(sid)) ? readFileSync(historyFile(sid), "utf8") : "");
 const send = (packet: object) => console.log(JSON.stringify({ jsonrpc: "2.0", ...packet }));
 for await (const line of createInterface({ input: process.stdin })) {
 	const { id, method, params } = JSON.parse(line);
@@ -31,7 +33,14 @@ for await (const line of createInterface({ input: process.stdin })) {
 	if (method === "session/new" || method === "session/fork") {
 		const sessionId = crypto.randomUUID();
 		sessions.set(sessionId, params.mcpServers?.[0]);
+		if (process.env.OMP_TEST_WORKFLOW && method === "session/fork" && typeof params?.sessionId === "string") {
+			appendFileSync(historyFile(sessionId), readHistory(params.sessionId));
+		}
 		result = { sessionId, configOptions: [{ id: "model", currentValue: "chat-high", options: [{ value: "chat-high" }] }] };
+	}
+	if ((method === "session/resume" || method === "session/load") && typeof params?.sessionId === "string") {
+		sessions.set(params.sessionId, params.mcpServers?.[0]);
+		result = { sessionId: params.sessionId, configOptions: [{ id: "model", currentValue: "chat-high", options: [{ value: "chat-high" }] }] };
 	}
 	if (method === "initialize" && existsSync(`${process.env.HOME}/recorded`)) {
 		const history = readFileSync(`${process.env.HOME}/acp-events`, "utf8").trim().split("\n").map(line => JSON.parse(line));
@@ -67,9 +76,11 @@ for await (const line of createInterface({ input: process.stdin })) {
 			};
 			const tools = (await rpc("tools/list"))?.tools.map((t: { name: string }) => t.name) ?? [];
 			const text = prompt.map((block: { text: string }) => block.text).join("\n");
+			appendFileSync(historyFile(sessionId), `${text}\n`);
+			const combinedText = readHistory(sessionId);
 			const isHandoff = text.includes("HANDOFF_SENTINEL");
 			appendFileSync(`${process.env.HOME}/workflow`, JSON.stringify({ sessionId, tools, isHandoff,
-				hasTask: text.includes("TASK_SENTINEL"), hasSummary: text.includes("SUMMARY_SENTINEL"),
+				hasTask: combinedText.includes("TASK_SENTINEL"), hasSummary: combinedText.includes("SUMMARY_SENTINEL"),
 			}) + "\n");
 			if (tools.includes("record_deltas")) {
 				const name = "record_deltas";

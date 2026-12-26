@@ -52,7 +52,7 @@ import {
 	type McpToolDefinition,
 	type McpToolOutput,
 } from "./mcp-bridge.ts";
-import { AgySessionConfig, resolveAgyBinary } from "./models.ts";
+import { AgySessionConfig, resolveAgyBinary, resolveMinimizedEffort } from "./models.ts";
 export { resolveAgyModelValue } from "./models.ts";
 import {
 	type AcpPromptBlock,
@@ -67,6 +67,7 @@ import {
 	entryMatchesMessage,
 	messageToPromptBlocks,
 	PROVIDER_PAYLOAD_TYPE,
+	type ReconcileConversationOptions,
 	reconcileConversation,
 	snapshotSyncedHistory,
 	type SyncedHistoryState,
@@ -76,6 +77,8 @@ import {
 	ACCOUNT_SWITCH_RESET_MESSAGE,
 	AccountAvailability,
 	API_ERROR_RE,
+	ContextOverflowError,
+	ProviderRefusalError,
 	canonicalJson,
 	createAbortError,
 	defaultGeminiDir,
@@ -109,6 +112,7 @@ excludeDefaultComponents: true
 export const DEFAULT_STARTUP_TIMEOUT_MS = 60_000;
 const DEFAULT_ANNOUNCEMENT_TIMEOUT_MS = 2_000;
 const DEFAULT_HOLD_LIMIT_MS = 165_000;
+const YIELD_WORKER_HOLD_MS = 5_000;
 const DEFAULT_CANCEL_TIMEOUT_MS = 5_000;
 const DEFAULT_IDLE_STOP_MS = 10 * 60_000;
 const AGY_MCP_HARD_DEADLINE_MS = 180_000;
@@ -180,6 +184,8 @@ export interface AgyAcpHostOptions {
 	startupTimeoutMs?: number;
 	idleStopMs?: number;
 	onIdleStop?: () => void;
+	onParkedDetached?: () => void;
+	workerFallback?: boolean;
 	maxReplayBytes?: number;
 	schedule?: TimerScheduler;
 	startTransport?: StartTransportFn;
@@ -504,6 +510,7 @@ interface PromptAccountedUsage {
 	cachedReadTokens: number;
 	cachedWriteTokens: number;
 	thoughtTokens: number;
+	hasThoughtCounter?: boolean;
 }
 
 interface ActivePrompt {
@@ -599,17 +606,40 @@ export function isForcedToolChoice(toolChoice: unknown): boolean {
 
 export function isEphemeralRequest(
 	context: Context,
-	options: Pick<SimpleStreamOptions, "sessionId" | "providerSessionState" | "toolChoice"> | undefined,
+	options:
+		| (Pick<SimpleStreamOptions, "sessionId" | "providerSessionState" | "toolChoice"> & {
+				oneOff?: boolean;
+				cursorRole?: unknown;
+				parentSessionId?: string;
+		  })
+		| undefined,
 ): boolean {
+	if (options?.oneOff === true) return true;
 	const sessionId = options?.sessionId;
 	if (options?.toolChoice === "none") return true;
 	if (typeof sessionId === "string" && /:side:(?!conversation:)/.test(sessionId)) return true;
+	if (
+		options?.cursorRole === "fork" &&
+		!(typeof sessionId === "string" && sessionId.includes(":side:conversation:"))
+	) {
+		return true;
+	}
 
 	if (options?.providerSessionState instanceof Map) return false;
 	if (!sessionId) return true;
 
 	// Without a retained provider state, a forced tool is the result of a one-shot request.
 	if (isForcedToolChoice(options?.toolChoice)) return true;
+
+	// Worker-thread subagents lose `providerSessionState` across RPC mirroring,
+	// but carry `parentSessionId` on their non-side main turns.
+	if (
+		typeof options?.parentSessionId === "string" &&
+		options.parentSessionId.length > 0 &&
+		!(typeof sessionId === "string" && sessionId.includes(":side:"))
+	) {
+		return false;
+	}
 
 	const hasTools = (context.tools?.length ?? 0) > 0;
 	const hasAssistantHistory = context.messages.some(m => m.role === "assistant");
@@ -775,7 +805,7 @@ export function applyAcpUsageToOutput(
 ): void {
 	if (!usage || typeof usage !== "object") return;
 	const { used, input, output, cacheRead, cacheWrite, thought } = usageCounters(usage);
-	if (used !== undefined) target.contextTokens = used;
+	if (used !== undefined && used > 0) target.contextTokens = used;
 	if (input !== undefined) target.input = input;
 	if (output !== undefined) target.output = output;
 	if (cacheRead !== undefined) target.cacheRead = cacheRead;
@@ -784,7 +814,7 @@ export function applyAcpUsageToOutput(
 
 	target.totalTokens = target.input + target.output + target.cacheRead + target.cacheWrite;
 	if (
-		target.contextTokens === undefined &&
+		(target.contextTokens === undefined || target.contextTokens === 0) &&
 		target.input + target.cacheRead + target.cacheWrite > 0
 	) {
 		target.contextTokens = target.input + target.cacheRead + target.cacheWrite;
@@ -797,8 +827,10 @@ export function applyAcpUsageToOutput(
 
 export class StepWriter {
 	static lifecycle?: typeof import("@oh-my-pi/pi-ai/providers/assistant-stream");
-	readonly #started = performance.now();
+	#started = performance.now();
 	#firstToken?: number;
+	#estimatedThinkingChars = 0;
+	#hasAuthoritativeThought = false;
 	readonly output: AssistantMessage;
 	readonly #stream: AssistantMessageEventStream;
 	readonly #model: Model<Api>;
@@ -846,6 +878,12 @@ export class StepWriter {
 		return this.output.content.some(b => b.type === "text" || b.type === "toolCall");
 	}
 
+	markPromptDispatched(): void {
+		if (this.#firstToken !== undefined || this.#ended) return;
+		this.#started = performance.now();
+		this.output.timestamp = Date.now();
+	}
+
 	thinking(delta: string): void {
 		if (this.#hideThinking || !delta || this.#ended) return;
 		this.#firstToken ??= performance.now();
@@ -862,6 +900,11 @@ export class StepWriter {
 		const block = this.output.content[this.#thinkingIndex];
 		if (block?.type !== "thinking") return;
 		block.thinking += delta;
+		this.#estimatedThinkingChars += delta.length;
+		if (!this.#hasAuthoritativeThought) {
+			(this.output.usage as AssistantMessage["usage"] & { reasoningTokens?: number }).reasoningTokens =
+				Math.max(1, Math.ceil(this.#estimatedThinkingChars / 4));
+		}
 		this.#stream.push({
 			type: "thinking_delta",
 			contentIndex: this.#thinkingIndex,
@@ -912,6 +955,14 @@ export class StepWriter {
 	}
 
 	applyUsage(usage: AcpPromptResponse["usage"] | Record<string, unknown> | undefined): void {
+		if (usage && typeof usage === "object") {
+			const { thought } = usageCounters(usage);
+			if (thought !== undefined) {
+				this.#hasAuthoritativeThought = true;
+			} else if (this.#estimatedThinkingChars > 0 && !this.#hasAuthoritativeThought) {
+				delete (this.output.usage as AssistantMessage["usage"] & { reasoningTokens?: number }).reasoningTokens;
+			}
+		}
 		applyAcpUsageToOutput(
 			this.output.usage as AssistantMessage["usage"] & {
 				contextTokens?: number;
@@ -928,6 +979,9 @@ export class StepWriter {
 		this.#ended = true;
 		this.#closeThinking();
 		this.#closeText();
+		if (!this.#hasAuthoritativeThought && this.#estimatedThinkingChars > 0) {
+			delete (this.output.usage as AssistantMessage["usage"] & { reasoningTokens?: number }).reasoningTokens;
+		}
 		this.output.stopReason = reason;
 		if (providerPayload) {
 			// OMP serializes external provider state but its static union lists only bundled providers.
@@ -954,9 +1008,26 @@ export class StepWriter {
 		const normalized = status === undefined ? cause : Object.assign(new Error(fallback, { cause }), { status });
 		const result = await StepWriter.finalize?.(normalized, { api, provider, model, signal }).catch(() => undefined);
 		if (this.done) return;
+		if (!this.#hasAuthoritativeThought && this.#estimatedThinkingChars > 0) {
+			delete (this.output.usage as AssistantMessage["usage"] & { reasoningTokens?: number }).reasoningTokens;
+		}
+		if (
+			!aborted &&
+			(cause instanceof ContextOverflowError ||
+				(cause instanceof Error && cause.message.startsWith("ACP context too large:")))
+		) {
+			(this.output as AssistantMessage & { errorRequiresCompaction?: boolean }).errorRequiresCompaction = true;
+		}
+		if (!aborted && cause instanceof ProviderRefusalError) {
+			(this.output as AssistantMessage & { stopDetails?: { type: string } }).stopDetails = { type: "refusal" };
+		}
 		if (result) {
 			this.output.errorId = result.id;
 			if (result.modelScoped) this.output.errorModelScoped = true;
+		}
+		if (!aborted && cause instanceof ProviderRefusalError) {
+			// OMP ErrorFlag.Class (4096) | ErrorFlag.ContentBlocked (32768)
+			this.output.errorId = ((this.output.errorId ?? 0) | 4096 | 32768) >>> 0;
 		}
 		const reason = aborted || signal?.aborted ? "aborted" : result?.stopReason ?? "error";
 		const message = result?.message ?? fallback;
@@ -1177,6 +1248,8 @@ export class AgyAcpHost {
 	readonly #startupTimeoutMs: number;
 	readonly #idleStopMs: number;
 	readonly #onIdleStop: (() => void) | undefined;
+	readonly #onParkedDetached: (() => void) | undefined;
+	readonly #workerFallback: boolean;
 	readonly #maxReplayBytes: number;
 	readonly #schedule: TimerScheduler;
 	readonly #startTransport: StartTransportFn;
@@ -1214,7 +1287,9 @@ export class AgyAcpHost {
 	readonly #announcements = new Map<string | symbol, string | null>();
 	readonly #announcementWaiters = new Set<AnnouncementWaiter>();
 	readonly #poisonedSessionIds = new Set<string>();
+	readonly #ownedEphemeralSessionIds = new Set<string>();
 	#lastUsedAt = Date.now();
+	#hadTools = false;
 	#disposed = false;
 
 	constructor(options: AgyAcpHostOptions = {}) {
@@ -1227,6 +1302,8 @@ export class AgyAcpHost {
 		this.#startupTimeoutMs = options.startupTimeoutMs ?? DEFAULT_STARTUP_TIMEOUT_MS;
 		this.#idleStopMs = options.idleStopMs ?? DEFAULT_IDLE_STOP_MS;
 		this.#onIdleStop = options.onIdleStop;
+		this.#onParkedDetached = options.onParkedDetached;
+		this.#workerFallback = options.workerFallback ?? false;
 		this.#maxReplayBytes = options.maxReplayBytes ?? DEFAULT_MAX_REPLAY_BYTES;
 		this.#schedule = options.schedule ?? defaultScheduler;
 		this.#startTransport = options.startTransport ?? defaultStartTransport;
@@ -1277,22 +1354,30 @@ export class AgyAcpHost {
 		return this.#session?.id;
 	}
 
+	get isEphemeral(): boolean {
+		return this.#ephemeral;
+	}
+
 	get hasPendingTurn(): boolean {
 		return (
 			this.#activePrompt !== undefined ||
-			this.#parked !== undefined ||
+			(this.#parked !== undefined && this.#parked.state !== "detached") ||
 			this.#activeRequest !== undefined
 		);
 	}
 
-	get pendingToolIds(): readonly string[] | undefined { return this.#parked?.calls.map(item => item.call.id); }
+	get pendingToolIds(): readonly string[] | undefined {
+		return this.#parked && this.#parked.state !== "detached"
+			? this.#parked.calls.map(item => item.call.id)
+			: undefined;
+	}
 
 	get isBusy(): boolean {
 		return this.#activeRequest !== undefined;
 	}
 
 	get hasTools(): boolean {
-		return (this.#transport?.tools.size ?? 0) > 0;
+		return this.#hadTools || (this.#transport?.tools.size ?? 0) > 0;
 	}
 
 	get isAlive(): boolean {
@@ -1361,14 +1446,27 @@ export class AgyAcpHost {
 			await (hostHelpers ??= loadSchemaHelpers());
 
 			const opts = options as
-				| (SimpleStreamOptions & { cwd?: string; toolChoice?: unknown; parentSessionId?: string })
+				| (SimpleStreamOptions & {
+						cwd?: string;
+						toolChoice?: unknown;
+						parentSessionId?: string;
+						minimizeEffort?: boolean;
+				  })
 				| undefined;
 			const cwd = opts?.cwd ?? process.cwd();
 			const toolChoice = opts?.toolChoice;
 			const requestSessionId = opts?.sessionId;
 			const parentSessionId = opts?.parentSessionId;
-			const reasoning = options?.disableReasoning || options?.forceReasoningOff ? null : options?.reasoning;
+			const reasoning =
+				options?.disableReasoning || options?.forceReasoningOff
+					? null
+					: opts?.minimizeEffort
+						? resolveMinimizedEffort(model)
+						: options?.reasoning;
 			const tools = normalizeTools(context, toolChoice);
+			if (!this.#ephemeral && tools.length > 0) {
+				this.#hadTools = true;
+			}
 			const toolsKey = canonicalJson(tools);
 			const rawSystemPrompt = Array.isArray(context.systemPrompt)
 				? context.systemPrompt.join("\n\n")
@@ -1376,10 +1474,10 @@ export class AgyAcpHost {
 			const systemPrompt = resolveEffectiveSystemPrompt(rawSystemPrompt, toolChoice, tools);
 			const systemKey = systemPrompt;
 
-			const allowParkedFork = toolChoice === "none";
+			const isSideSession = typeof requestSessionId === "string" && requestSessionId.includes(":side:");
+			const allowParkedFork = this.#ephemeral || toolChoice === "none" || isSideSession;
 			const diagnosticFork = this.#ephemeral || allowParkedFork;
 			let forkSkipReason: string | undefined;
-			const baseForkCheckOpts = { allowParked: allowParkedFork, geminiDir: this.#geminiDir };
 			const lookupCommittedSynced = (
 				convId: string,
 				digest: string,
@@ -1387,12 +1485,20 @@ export class AgyAcpHost {
 				prefixLength?: number,
 			) =>
 				this.#conversationTailTracker.getCommittedSynced(convId, digest, {
-					...baseForkCheckOpts,
+					// Also allow reading persisted `parked` ledgers for cross-restart tool recovery (`detachedToolResults`);
+					// `resolveForkEligibility` still enforces whether `parked` is valid for the chosen plan mode.
+					allowParked: true,
+					geminiDir: this.#geminiDir,
 					forkMessageId,
 					prefixLength,
 				});
-			const reconcileOpts = {
-				...(allowParkedFork ? { allowTrailingToolResults: true } : {}),
+			const reconcileOpts: ReconcileConversationOptions = {
+				...(allowParkedFork
+					? {
+							allowTrailingToolResults: true,
+							...(toolChoice !== "none" || isSideSession ? { allowPartialTrailingToolResults: true } : {}),
+						}
+					: { allowDetachedToolContinuation: true }),
 				...(diagnosticFork ? { onFallback: (reason: string) => { forkSkipReason = reason; } } : {}),
 			};
 			let plan = reconcileConversation(context.messages, this.#synced, lookupCommittedSynced, reconcileOpts);
@@ -1455,50 +1561,100 @@ export class AgyAcpHost {
 						: undefined,
 			});
 			if (plan.kind === "resume_session") {
-				const differentOwner =
-					plan.ownerSessionId !== undefined &&
-					requestSessionId !== undefined &&
-					plan.ownerSessionId !== requestSessionId;
-				const legacySideOrParent =
-					plan.ownerSessionId === undefined &&
-					(parentSessionId !== undefined ||
-						(typeof requestSessionId === "string" && requestSessionId.includes(":side:")));
-				const baseShouldFork =
-					this.#ephemeral || toolChoice === "none" || differentOwner || legacySideOrParent;
-				const preEligibility = this.#conversationTailTracker.resolveForkEligibility(
-					plan.conversationId,
-					plan.digest,
-					buildPlanForkOpts(plan, baseShouldFork ? allowParkedFork : false),
-				);
-				const hardReasons: string[] = [];
-				if (credentialChanged) hardReasons.push("credentialChanged");
-				if (this.#poisonedSessionIds.has(plan.conversationId)) hardReasons.push("poisoned");
-				if (
-					this.#synced !== undefined &&
-					this.#session?.id === plan.conversationId &&
-					preEligibility !== "historical"
-				) {
-					hardReasons.push("sameLiveSession");
-				}
-				if (
-					plan.accountHash !== undefined &&
-					currentAccountHash !== undefined &&
-					plan.accountHash !== currentAccountHash
-				) {
-					hardReasons.push("accountHashMismatch");
-				}
-				if (hardReasons.length > 0) {
-					if (diagnosticFork) forkSkipReason = `hard_disqualified(${hardReasons.join(",")})`;
-					plan = { kind: "fresh", replay: [...context.messages] };
-				} else if (!preEligibility) {
-					if (diagnosticFork) {
-						forkSkipReason = `canForkAt_false(${this.#conversationTailTracker.describeState(plan.conversationId, plan.digest)},allowParked=${allowParkedFork})`;
+				const evaluateResumeSessionPlan = (
+					candidate: Extract<typeof plan, { kind: "resume_session" }>,
+				): { ok: true; shouldFork: boolean; forkMsgId?: string } | { ok: false; reason?: string } => {
+					const differentOwner =
+						candidate.ownerSessionId !== undefined &&
+						requestSessionId !== undefined &&
+						candidate.ownerSessionId !== requestSessionId;
+					const legacySideOrParent =
+						candidate.ownerSessionId === undefined &&
+						(parentSessionId !== undefined || isSideSession);
+					const baseShouldFork =
+						this.#ephemeral || toolChoice === "none" || isSideSession || differentOwner || legacySideOrParent;
+					const allowParked = baseShouldFork
+						? allowParkedFork
+						: Boolean(candidate.detachedToolResults?.length);
+					const preEligibility = this.#conversationTailTracker.resolveForkEligibility(
+						candidate.conversationId,
+						candidate.digest,
+						buildPlanForkOpts(candidate, allowParked),
+					);
+					const hardReasons: string[] = [];
+					if (credentialChanged) hardReasons.push("credentialChanged");
+					if (this.#poisonedSessionIds.has(candidate.conversationId)) hardReasons.push("poisoned");
+					if (
+						this.#synced !== undefined &&
+						this.#session?.id === candidate.conversationId &&
+						preEligibility !== "historical"
+					) {
+						hardReasons.push("sameLiveSession");
 					}
-					plan = { kind: "fresh", replay: [...context.messages] };
+					if (
+						candidate.accountHash !== undefined &&
+						currentAccountHash !== undefined &&
+						candidate.accountHash !== currentAccountHash
+					) {
+						hardReasons.push("accountHashMismatch");
+					}
+					if (hardReasons.length > 0) {
+						return { ok: false, reason: `hard_disqualified(${hardReasons.join(",")})` };
+					}
+					if (!preEligibility) {
+						return {
+							ok: false,
+							reason: `canForkAt_false(${this.#conversationTailTracker.describeState(candidate.conversationId, candidate.digest)},allowParked=${allowParked})`,
+						};
+					}
+					return {
+						ok: true,
+						shouldFork: baseShouldFork || preEligibility === "historical",
+						forkMsgId: preEligibility === "historical" ? candidate.forkMessageId : undefined,
+					};
+				};
+
+				const firstEval = evaluateResumeSessionPlan(plan);
+				if (firstEval.ok) {
+					shouldForkSession = firstEval.shouldFork;
+					forkMessageIdToUse = firstEval.forkMsgId;
 				} else {
-					shouldForkSession = baseShouldFork || preEligibility === "historical";
-					if (preEligibility === "historical") {
-						forkMessageIdToUse = plan.forkMessageId;
+					if (diagnosticFork && firstEval.reason) forkSkipReason = firstEval.reason;
+					// Try scanning backward past this disqualified anchor (e.g. an earlier clean conversation
+					// before an aborted/foreign/switched turn) while preserving `forkSkipReason` if none exists.
+					const rejectedConvId = plan.conversationId;
+					const rejectedDigest = plan.digest;
+					const fallbackPlan = reconcileConversation(context.messages, undefined, lookupCommittedSynced, {
+						...reconcileOpts,
+						onFallback: undefined,
+						isAnchorUsable: cand => {
+							if (cand.conversationId === rejectedConvId && cand.digest === rejectedDigest) return false;
+							const probePlan: Extract<typeof plan, { kind: "resume_session" }> = {
+								kind: "resume_session",
+								conversationId: cand.conversationId,
+								digest: cand.digest,
+								prefixLength: cand.prefix.length,
+								...(cand.forkMessageId ? { forkMessageId: cand.forkMessageId } : {}),
+								...(cand.accountHash ? { accountHash: cand.accountHash } : {}),
+								...(cand.ownerSessionId ? { ownerSessionId: cand.ownerSessionId } : {}),
+								...(cand.hasIntermediateTurns ? { hasIntermediateTurns: true } : {}),
+								input: [],
+							};
+							return evaluateResumeSessionPlan(probePlan).ok;
+						},
+					});
+					if (fallbackPlan.kind === "resume_session") {
+						const secondEval = evaluateResumeSessionPlan(fallbackPlan);
+						if (secondEval.ok) {
+							plan = fallbackPlan;
+							shouldForkSession = secondEval.shouldFork;
+							forkMessageIdToUse = secondEval.forkMsgId;
+							forkSkipReason = undefined;
+						} else {
+							plan = { kind: "fresh", replay: [...context.messages] };
+						}
+					} else {
+						plan = { kind: "fresh", replay: [...context.messages] };
 					}
 				}
 			}
@@ -1521,19 +1677,35 @@ export class AgyAcpHost {
 			}
 
 			let cowShakenSessionId: string | undefined;
+			const baselineForCowShake =
+				plan.kind === "resume"
+					? this.#synced
+					: plan.kind === "resume_session" && !shouldForkSession && !this.#ephemeral
+						? lookupCommittedSynced(
+								plan.conversationId,
+								plan.digest,
+								plan.forkMessageId,
+								plan.prefixLength,
+							)
+						: undefined;
+			const sourceConvForCowShake =
+				plan.kind === "resume"
+					? this.#session?.id
+					: plan.kind === "resume_session" && !shouldForkSession && !this.#ephemeral
+						? plan.conversationId
+						: undefined;
 			if (
-				plan.kind === "resume" &&
 				!this.#ephemeral &&
-				this.#session &&
-				this.#synced &&
-				resolveConversationDbPath(this.#geminiDir, this.#session.id)
+				sourceConvForCowShake &&
+				baselineForCowShake &&
+				resolveConversationDbPath(this.#geminiDir, sourceConvForCowShake)
 			) {
-				const shaken = collectShakenToolReplacements(this.#synced, context.messages);
+				const shaken = collectShakenToolReplacements(baselineForCowShake, context.messages);
 				if (
 					shaken.savedBytes >= MIN_DB_SHAKE_SAVED_BYTES &&
 					canShakeConversationDb({
 						geminiDir: this.#geminiDir,
-						sourceConversationId: this.#session.id,
+						sourceConversationId: sourceConvForCowShake,
 						replacements: shaken.replacements,
 						inlineFifoBySha256: shaken.inlineFifoBySha256,
 					})
@@ -1545,7 +1717,7 @@ export class AgyAcpHost {
 					}
 					cowShakenSessionId = cloneShakenConversationDb({
 						geminiDir: this.#geminiDir,
-						sourceConversationId: this.#session.id,
+						sourceConversationId: sourceConvForCowShake,
 						replacements: shaken.replacements,
 						inlineFifoBySha256: shaken.inlineFifoBySha256,
 					});
@@ -1554,12 +1726,14 @@ export class AgyAcpHost {
 			if (plan.kind === "resume" && this.#synced && !cowShakenSessionId) {
 				req.preserveDbBaselineFrom = this.#synced;
 			} else if (plan.kind === "resume_session" && !this.#ephemeral && !cowShakenSessionId) {
-				req.preserveDbBaselineFrom = lookupCommittedSynced(
-					plan.conversationId,
-					plan.digest,
-					plan.forkMessageId,
-					plan.prefixLength,
-				);
+				req.preserveDbBaselineFrom =
+					baselineForCowShake ??
+					lookupCommittedSynced(
+						plan.conversationId,
+						plan.digest,
+						plan.forkMessageId,
+						plan.prefixLength,
+					);
 			}
 
 			let sessionIdToLoad: string | undefined;
@@ -1573,26 +1747,37 @@ export class AgyAcpHost {
 					sessionIdToLoad = session.id;
 				}
 			} else if (plan.kind === "resume_session") {
+				const allowParked = shouldForkSession
+					? allowParkedFork
+					: Boolean(plan.detachedToolResults?.length);
 				const eligibility = this.#conversationTailTracker.resolveForkEligibility(
 					plan.conversationId,
 					plan.digest,
-					buildPlanForkOpts(plan, shouldForkSession ? allowParkedFork : false),
+					buildPlanForkOpts(plan, allowParked),
 				);
 				if (!eligibility) {
 					if (diagnosticFork) {
-						forkSkipReason = `canForkAt_false(${this.#conversationTailTracker.describeState(plan.conversationId, plan.digest)},allowParked=${allowParkedFork})`;
+						forkSkipReason = `canForkAt_false(${this.#conversationTailTracker.describeState(plan.conversationId, plan.digest)},allowParked=${allowParked})`;
+					}
+					if (cowShakenSessionId) {
+						removeConversationDb(this.#geminiDir, cowShakenSessionId);
+						cowShakenSessionId = undefined;
 					}
 					req.preserveDbBaselineFrom = undefined;
 					plan = { kind: "fresh", replay: [...context.messages] };
 				} else {
 					if (eligibility === "historical") {
+						if (cowShakenSessionId) {
+							removeConversationDb(this.#geminiDir, cowShakenSessionId);
+							cowShakenSessionId = undefined;
+						}
 						shouldForkSession = true;
 						forkMessageIdToUse = plan.forkMessageId;
 					}
 					if (shouldForkSession) {
 						sessionIdToFork = plan.conversationId;
 					} else {
-						sessionIdToLoad = plan.conversationId;
+						sessionIdToLoad = cowShakenSessionId ?? plan.conversationId;
 					}
 				}
 			}
@@ -1612,11 +1797,14 @@ export class AgyAcpHost {
 							sessionIdToFork ? forkMessageIdToUse : undefined,
 						),
 					);
-					if (plan.kind === "resume_session") {
+					if (plan.kind === "resume_session" && !cowShakenSessionId) {
+						const postAllowParked = sessionIdToFork
+							? allowParkedFork
+							: Boolean(plan.detachedToolResults?.length);
 						const postEligibility = this.#conversationTailTracker.resolveForkEligibility(
 							attachId,
 							plan.digest,
-							buildPlanForkOpts(plan, sessionIdToFork ? allowParkedFork : false),
+							buildPlanForkOpts(plan, postAllowParked),
 						);
 						const anchoredHistoricalFork = Boolean(sessionIdToFork && forkMessageIdToUse);
 						const postValid = anchoredHistoricalFork
@@ -1624,7 +1812,7 @@ export class AgyAcpHost {
 							: postEligibility === "tail" || postEligibility === "unknown";
 						if (!postValid) {
 							if (diagnosticFork) {
-								forkSkipReason = `canForkAt_post_attach(${this.#conversationTailTracker.describeState(attachId, plan.digest)},allowParked=${allowParkedFork})`;
+								forkSkipReason = `canForkAt_post_attach(${this.#conversationTailTracker.describeState(attachId, plan.digest)},allowParked=${postAllowParked})`;
 							}
 							req.preserveDbBaselineFrom = undefined;
 							plan = { kind: "fresh", replay: [...context.messages] };
@@ -1660,7 +1848,11 @@ export class AgyAcpHost {
 			let freshPromptBlocks: AcpPromptBlock[] | undefined;
 
 			if (plan.kind === "fresh") {
-				if (diagnosticFork && forkSkipReason) {
+				if (
+					diagnosticFork &&
+					forkSkipReason &&
+					context.messages.some(m => m.role === "assistant" || m.role === "toolResult")
+				) {
 					console.warn(`[antigravity-acp] Fork skipped (${forkSkipReason}); falling back to cold replay.`);
 				}
 				// A replay is conversation history, never a system instruction.
@@ -1672,7 +1864,7 @@ export class AgyAcpHost {
 					});
 				} catch (error) {
 					if (diagnosticFork && forkSkipReason && error instanceof Error && error.message.startsWith("ACP context too large:")) {
-						throw new Error(`${error.message} [fork skipped: ${forkSkipReason}]`);
+						throw new ContextOverflowError(`${error.message} [fork skipped: ${forkSkipReason}]`);
 					}
 					throw error;
 				}
@@ -1680,19 +1872,42 @@ export class AgyAcpHost {
 				freshPromptBlocks = replay.blocks;
 				const activeTransport = this.#requireTransport();
 				await this.#awaitSetup(this.#closeCurrentSession());
-				const created = await this.#awaitSetup(
-					activeTransport.transport.client.newSession({
-						cwd,
-						systemPrompt: systemPrompt || undefined,
-						mcpServers: activeTransport.transport.mcpServers,
-						additionalDirectories: activeTransport.transport.additionalDirectories,
-					}),
+				const newSessionPromise = activeTransport.transport.client.newSession({
+					cwd,
+					systemPrompt: systemPrompt || undefined,
+					mcpServers: activeTransport.transport.mcpServers,
+					additionalDirectories: activeTransport.transport.additionalDirectories,
+				});
+				void newSessionPromise.then(
+					info => {
+						if (
+							this.#disposed ||
+							this.#transport !== activeTransport ||
+							this.#activeRequest !== req ||
+							req.controller.signal.aborted
+						) {
+							void activeTransport.transport.client
+								.closeSession({ sessionId: info.sessionId })
+								.catch(() => undefined)
+								.finally(() => {
+									if (this.#ephemeral && info.sessionId) {
+										removeConversationDb(this.#geminiDir, info.sessionId);
+									}
+								});
+						}
+					},
+					() => undefined,
 				);
+				const created = await this.#awaitSetup(newSessionPromise);
+				if (this.#ephemeral && created.sessionId) {
+					this.#ownedEphemeralSessionIds.add(created.sessionId);
+				}
 				this.#adoptSession(created, systemKey);
 			}
 
 			await this.#awaitSetup(this.#applyModelConfig(model, reasoning));
 			req.controller.signal.throwIfAborted();
+			req.writer.markPromptDispatched();
 
 			if (plan.kind === "resume") {
 				const parked = this.#parked;
@@ -1734,7 +1949,23 @@ export class AgyAcpHost {
 					}
 				}
 			} else if (plan.kind === "resume_session") {
-				const inputBlocks = plan.input.flatMap(m => messageToPromptBlocks(m, media));
+				let inputBlocks: AcpPromptBlock[];
+				if (plan.detachedToolResults?.length) {
+					inputBlocks = buildToolContinuation(plan.detachedToolResults, plan.input, true, media).prompt;
+				} else if (plan.hasIntermediateTurns) {
+					const deltaReplay = buildReplayPromptBlocks(plan.input, this.#maxReplayBytes, {
+						requireFullHistory: this.#ephemeral || toolChoice === "none",
+						media,
+					});
+					if (deltaReplay.omittedBytes > 0) {
+						console.warn(
+							`[antigravity-acp] Delta replay omitted ${deltaReplay.omittedBytes} bytes to fit the ACP input budget. The local transcript is unchanged.`,
+						);
+					}
+					inputBlocks = deltaReplay.blocks;
+				} else {
+					inputBlocks = plan.input.flatMap(m => messageToPromptBlocks(m, media));
+				}
 				if (inputBlocks.length === 0) {
 					throw new Error("Antigravity CLI has nothing new to send for this request");
 				}
@@ -1800,6 +2031,7 @@ export class AgyAcpHost {
 		this.#fail(new Error("Antigravity CLI session closed"));
 		this.#session = undefined;
 		this.#synced = undefined;
+		this.#cleanupOwnedEphemeralDbs();
 		this.#unsubscribeAccount?.();
 		this.#unsubscribeAccount = undefined;
 	}
@@ -1996,8 +2228,20 @@ export class AgyAcpHost {
 			} else {
 				info = client.resumeSession ? await client.resumeSession(params) : await client.loadSession(params);
 			}
+			if (this.#ephemeral && mode === "fork" && info.sessionId && info.sessionId !== sessionId) {
+				this.#ownedEphemeralSessionIds.add(info.sessionId);
+			}
 			if (this.#transport !== transport || this.#activeRequest !== req || req?.controller.signal.aborted) {
-				if (mode === "fork") void client.closeSession({ sessionId: info.sessionId }).catch(() => undefined);
+				if (mode === "fork") {
+					void client
+						.closeSession({ sessionId: info.sessionId })
+						.catch(() => undefined)
+						.finally(() => {
+							if (this.#ownedEphemeralSessionIds.delete(info.sessionId)) {
+								removeConversationDb(this.#geminiDir, info.sessionId);
+							}
+						});
+				}
 				throw new Error(`Antigravity CLI session/${mode} was interrupted`);
 			}
 			this.#adoptSession(info, systemPrompt);
@@ -2006,14 +2250,34 @@ export class AgyAcpHost {
 		}
 	}
 
+	#cleanupOwnedEphemeralDbs(onlySessionId?: string): void {
+		if (!this.#ephemeral || this.#ownedEphemeralSessionIds.size === 0) return;
+		if (onlySessionId) {
+			if (this.#ownedEphemeralSessionIds.delete(onlySessionId)) {
+				removeConversationDb(this.#geminiDir, onlySessionId);
+			}
+			return;
+		}
+		for (const id of [...this.#ownedEphemeralSessionIds]) {
+			this.#ownedEphemeralSessionIds.delete(id);
+			removeConversationDb(this.#geminiDir, id);
+		}
+	}
+
 	async #closeCurrentSession(): Promise<void> {
 		const session = this.#session;
 		this.#session = undefined;
-		if (!session?.loaded || !this.#transport) return;
+		if (!session) return;
+		if (!session.loaded || !this.#transport) {
+			this.#cleanupOwnedEphemeralDbs(session.id);
+			return;
+		}
 		try {
 			await this.#transport.transport.client.closeSession({ sessionId: session.id });
 		} catch {
 			// Best effort — older agy builds or already-closed sessions may reject session/close.
+		} finally {
+			this.#cleanupOwnedEphemeralDbs(session.id);
 		}
 	}
 
@@ -2044,7 +2308,12 @@ export class AgyAcpHost {
 	}
 
 	#adoptSession(info: AcpSessionInfo, systemKey: string): void {
-		this.#session = { id: info.sessionId, systemKey, loaded: true, config: new AgySessionConfig(info.configOptions) };
+		this.#session = {
+			id: info.sessionId,
+			systemKey,
+			loaded: true,
+			config: new AgySessionConfig(info.configOptions),
+		};
 		this.#lastUsedContextTokens = undefined;
 		this.#stepMeasuredContextTokens = undefined;
 	}
@@ -2136,6 +2405,9 @@ export class AgyAcpHost {
 			cachedWriteTokens: 0,
 			thoughtTokens: 0,
 		});
+		if (u.thought !== undefined) {
+			acc.hasThoughtCounter = true;
+		}
 		const nextInput = u.input !== undefined ? Math.max(acc.inputTokens, u.input) : acc.inputTokens;
 		const nextOutput = u.output !== undefined ? Math.max(acc.outputTokens, u.output) : acc.outputTokens;
 		const nextCacheRead =
@@ -2173,12 +2445,14 @@ export class AgyAcpHost {
 			return;
 		}
 		const prev = session.unreported;
+		const includeThought =
+			acc.hasThoughtCounter === true || prev?.thoughtTokens !== undefined;
 		session.unreported = {
 			inputTokens: (prev?.inputTokens ?? 0) + dInput,
 			outputTokens: (prev?.outputTokens ?? 0) + dOutput,
 			cachedReadTokens: (prev?.cachedReadTokens ?? 0) + dCacheRead,
 			cachedWriteTokens: (prev?.cachedWriteTokens ?? 0) + dCacheWrite,
-			thoughtTokens: (prev?.thoughtTokens ?? 0) + dThought,
+			...(includeThought ? { thoughtTokens: (prev?.thoughtTokens ?? 0) + dThought } : {}),
 		};
 	}
 
@@ -2195,11 +2469,13 @@ export class AgyAcpHost {
 		const used =
 			stepMeasured !== undefined && (stepMeasured > 0 || !stepEst)
 				? stepMeasured
-				: (stepEst ?? this.#lastUsedContextTokens ?? (current ? 0 : undefined));
+				: stepEst;
 		if (used !== undefined && used > 0) {
 			this.#lastUsedContextTokens = used;
 		}
-		if (usage || used !== undefined) writer.applyUsage({ ...usage, used: used ?? 0 });
+		if (usage || used !== undefined) {
+			writer.applyUsage({ ...usage, ...(used !== undefined ? { used } : {}) });
+		}
 	}
 
 	#takeParked(output?: McpToolOutput): void {
@@ -2242,6 +2518,10 @@ export class AgyAcpHost {
 			for (const item of parked.calls) item.settle(output);
 			if (detachToken && sessionId && synced && this.#session?.id === sessionId && this.#synced === synced) {
 				this.#conversationTailTracker.restoreParkedAfterDetach(sessionId, synced.digest, synced, detachToken, ledgerDir);
+			}
+			this.#onParkedDetached?.();
+			if (!this.#activeRequest) {
+				this.#scheduleIdleStop();
 			}
 		});
 		parked.drain.catch(err => this.#fail(err));
@@ -2338,6 +2618,10 @@ export class AgyAcpHost {
 		const validatedArgs = args as Record<string, unknown>;
 
 		const reply = Promise.withResolvers<McpToolOutput>();
+		const holdMs =
+			this.#workerFallback && name === "yield"
+				? Math.min(this.#holdLimitMs, YIELD_WORKER_HOLD_MS)
+				: this.#holdLimitMs;
 		const parked: ParkedToolCall = {
 			call: {
 				type: "toolCall",
@@ -2346,7 +2630,7 @@ export class AgyAcpHost {
 				arguments: validatedArgs,
 			},
 			settle: reply.resolve,
-			expiry: this.#schedule(this.#holdLimitMs, () => {
+			expiry: this.#schedule(holdMs, () => {
 				if (this.#parked?.calls.includes(parked)) this.#detachParked(this.#parked);
 				else {
 					const index = this.#queuedCalls.indexOf(parked);
@@ -2391,6 +2675,10 @@ export class AgyAcpHost {
 			!this.#ephemeral ? snapshot : undefined,
 			this.#ephemeral ? undefined : this.#geminiDir,
 		);
+		this.#synced = snapshot;
+		if (!this.#ephemeral && this.#activeRequest === req) {
+			this.#activeRequest = undefined;
+		}
 		req.writer.finish(
 			"toolUse",
 			!this.#ephemeral
@@ -2404,7 +2692,6 @@ export class AgyAcpHost {
 					}
 				: undefined,
 		);
-		this.#synced = snapshot;
 		req.done.resolve();
 	}
 
@@ -2600,10 +2887,17 @@ export class AgyAcpHost {
 		}
 		this.#settleUsage(req.writer, res.usage, prompt);
 		if (res.stopReason !== "end_turn" && res.stopReason !== "max_tokens") {
-			const reason = res.stopReason === "refusal" ? "refusal: the agent did not retain this turn"
-				: res.stopReason === "max_turn_requests" ? "max_turn_requests: agent request limit reached"
-				: res.stopReason === "cancelled" ? "cancelled the request" : `unexpected stop reason: ${res.stopReason}`;
 			this.#poisonSession(prompt.conversationId);
+			if (res.stopReason === "refusal") {
+				this.#fail(new ProviderRefusalError("Antigravity CLI refusal: the agent did not retain this turn"));
+				return;
+			}
+			const reason =
+				res.stopReason === "max_turn_requests"
+					? "max_turn_requests: agent request limit reached"
+					: res.stopReason === "cancelled"
+						? "cancelled the request"
+						: `unexpected stop reason: ${res.stopReason}`;
 			this.#fail(new Error(`Antigravity CLI ${reason}`));
 			return;
 		}
@@ -2650,6 +2944,10 @@ export class AgyAcpHost {
 				this.#ephemeral ? undefined : this.#geminiDir,
 			);
 		}
+		this.#synced = snapshot;
+		if (!this.#ephemeral && this.#activeRequest === req) {
+			this.#activeRequest = undefined;
+		}
 		req.writer.finish(
 			stopReason,
 			!this.#ephemeral && sessionId
@@ -2664,7 +2962,6 @@ export class AgyAcpHost {
 					}
 				: undefined,
 		);
-		this.#synced = snapshot;
 		req.done.resolve();
 	}
 
