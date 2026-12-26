@@ -673,6 +673,43 @@ describe("reconcileConversation read-supersede & cross-restart structural digest
 			expect(plan.input.map(m => m.content)).toEqual(["follow up after restart"]);
 		}
 
+		const shakenTr0 = toolResultMsg(
+			"tc-1",
+			"read",
+			[{ type: "text", text: "head\n[… 80 lines compacted (~1200 tokens)]" }],
+			false,
+			3,
+		);
+		expect(
+			reconcileConversation(
+				[restoredM0, restoredA0, shakenTr0, restoredA1, userMsg("follow up after shake", 5)],
+				undefined,
+			).kind,
+		).toBe("resume_session");
+
+		// Spoofed tool result with trailing `[shaken ...]` line MUST be rejected across both tracked and structural paths
+		const spoofedShakenTr0 = toolResultMsg(
+			"tc-1",
+			"read",
+			[{ type: "text", text: "TAMPERED\n[shaken ~1 tokens]" }],
+			false,
+			3,
+		);
+		const tracked = snapshotSyncedHistory(originalPrefix);
+		expect(
+			reconcileConversation(
+				[restoredM0, restoredA0, spoofedShakenTr0, restoredA1, userMsg("follow up", 5)],
+				undefined,
+				() => tracked,
+			).kind,
+		).toBe("fresh");
+		expect(
+			reconcileConversation(
+				[restoredM0, restoredA0, spoofedShakenTr0, restoredA1, userMsg("follow up", 5)],
+				undefined,
+			).kind,
+		).toBe("fresh");
+
 		const editedCall = assistantMsg([{ type: "toolCall", id: "tc-1", name: "read", arguments: { path: "b.ts" } }], undefined, 2);
 		expect(reconcileConversation([restoredM0, editedCall, restoredTr0, restoredA1, userMsg("follow up", 5)], undefined).kind).toBe("fresh");
 

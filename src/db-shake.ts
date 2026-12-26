@@ -1,9 +1,10 @@
 import { Database } from "bun:sqlite";
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, rmSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import type { Message, ToolResultMessage } from "@oh-my-pi/pi-ai";
-import { extractToolResultPlainText, type SyncedHistoryState } from "./reconcile.ts";
+import { extractToolResultPlainText, type SyncedHistoryState, type SyncedMessageEntry } from "./reconcile.ts";
+import { isPlainObject } from "./utils.ts";
 
 /**
  * Minimum cumulative UTF-8 byte reduction across historical tool results before
@@ -20,6 +21,23 @@ const STEP_TYPE_MCP_TOOL = 132;
 const UUID_BYTE_LENGTH = 36;
 const MAX_VARINT_BYTES = 10;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const MAX_PERSISTED_SYNCED_LEDGERS = 64;
+const MAX_PERSISTED_TOMBSTONES = 1024;
+const SYNCED_LEDGER_DIR_NAME = "omp-synced-ledgers";
+
+export type PersistedSyncedLedger =
+	| {
+			version: 1;
+			conversationId: string;
+			state: "committed" | "parked";
+			digest: string;
+			synced: SyncedHistoryState;
+	  }
+	| {
+			version: 1;
+			conversationId: string;
+			state: "inflight" | "dirty";
+	  };
 const TOOL_RESULT_OPEN_TAG_RE = /<tool_result id="((?:\\.|[^"\\])*)" name="((?:\\.|[^"\\])*)"(?: error="(?:true|false)")?>/g;
 const TOOL_RESULT_CLOSE_TAG = "</tool_result>";
 
@@ -47,6 +65,7 @@ export function resolveConversationDbPath(geminiDir: string, conversationId: str
 }
 
 export function removeConversationDb(geminiDir: string, conversationId: string): void {
+	removePersistedSyncedLedger(geminiDir, conversationId);
 	const dbPath = resolveConversationDbPath(geminiDir, conversationId);
 	if (!dbPath) return;
 	for (const suffix of ["", "-wal", "-shm"]) {
@@ -55,6 +74,201 @@ export function removeConversationDb(geminiDir: string, conversationId: string):
 		} catch {
 			// Best-effort cleanup of abandoned COW clone.
 		}
+	}
+}
+
+function resolveSyncedLedgerPathForExistingDb(geminiDir: string, conversationId: string): string | undefined {
+	const dbPath = resolveConversationDbPath(geminiDir, conversationId);
+	if (!dbPath) return undefined;
+	return path.join(path.dirname(path.dirname(dbPath)), SYNCED_LEDGER_DIR_NAME, `${conversationId}.json`);
+}
+
+export function removePersistedSyncedLedger(geminiDir: string, conversationId: string): void {
+	if (!geminiDir || !UUID_RE.test(conversationId)) return;
+	for (const subdir of ["antigravity-cli", "antigravity"]) {
+		const candidate = path.join(geminiDir, subdir, SYNCED_LEDGER_DIR_NAME, `${conversationId}.json`);
+		try {
+			rmSync(candidate, { force: true });
+		} catch {
+			// Best-effort cleanup.
+		}
+	}
+}
+
+function writePersistedLedgerAtomically(
+	geminiDir: string,
+	conversationId: string,
+	payload: PersistedSyncedLedger,
+): void {
+	const filePath = resolveSyncedLedgerPathForExistingDb(geminiDir, conversationId);
+	if (!filePath) return;
+	const dir = path.dirname(filePath);
+	const tmpPath = `${filePath}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
+	try {
+		mkdirSync(dir, { recursive: true, mode: 0o700 });
+		writeFileSync(tmpPath, JSON.stringify(payload), { encoding: "utf8", mode: 0o600 });
+		try {
+			chmodSync(tmpPath, 0o600);
+		} catch {
+			// Ignore chmod failures on filesystems without POSIX permissions.
+		}
+		renameSync(tmpPath, filePath);
+	} catch {
+		try {
+			rmSync(tmpPath, { force: true });
+		} catch {
+			// Ignore temp cleanup failure.
+		}
+		if (payload.state === "inflight" || payload.state === "dirty") {
+			try {
+				rmSync(filePath, { force: true });
+			} catch {
+				// Never leave a stale committed ledger behind on invalidation failure.
+			}
+		}
+		return;
+	}
+
+	try {
+		const files = readdirSync(dir).filter(name => name.endsWith(".json"));
+		if (files.length <= MAX_PERSISTED_SYNCED_LEDGERS) return;
+		const snapshotEntries: Array<{ full: string; mtimeMs: number }> = [];
+		const tombstoneEntries: Array<{ full: string; mtimeMs: number }> = [];
+		for (const name of files) {
+			const full = path.join(dir, name);
+			try {
+				const st = statSync(full);
+				// Tombstones (`{"version":1,"conversationId":"...","state":"dirty"}`) are < 160 bytes; never evict them under the 64-snapshot cap.
+				if (st.size < 256) {
+					const raw = readFileSync(full, "utf8");
+					if (raw.includes('"state":"inflight"') || raw.includes('"state":"dirty"')) {
+						tombstoneEntries.push({ full, mtimeMs: st.mtimeMs });
+						continue;
+					}
+				}
+				snapshotEntries.push({ full, mtimeMs: st.mtimeMs });
+			} catch {
+				// Ignore concurrent removal.
+			}
+		}
+		if (snapshotEntries.length > MAX_PERSISTED_SYNCED_LEDGERS) {
+			snapshotEntries.sort((a, b) => a.mtimeMs - b.mtimeMs);
+			const excess = snapshotEntries.length - MAX_PERSISTED_SYNCED_LEDGERS;
+			for (let i = 0; i < excess; i++) {
+				try {
+					rmSync(snapshotEntries[i]!.full, { force: true });
+				} catch {
+					// Best-effort eviction.
+				}
+			}
+		}
+		if (tombstoneEntries.length > MAX_PERSISTED_TOMBSTONES) {
+			tombstoneEntries.sort((a, b) => a.mtimeMs - b.mtimeMs);
+			const excess = tombstoneEntries.length - MAX_PERSISTED_TOMBSTONES;
+			for (let i = 0; i < excess; i++) {
+				try {
+					rmSync(tombstoneEntries[i]!.full, { force: true });
+				} catch {
+					// Best-effort eviction.
+				}
+			}
+		}
+	} catch {
+		// Ignore directory pruning errors.
+	}
+}
+
+export function savePersistedLedgerState(
+	geminiDir: string,
+	conversationId: string,
+	state: "inflight" | "dirty",
+): void {
+	writePersistedLedgerAtomically(geminiDir, conversationId, {
+		version: 1,
+		conversationId,
+		state,
+	});
+}
+
+export function savePersistedSyncedLedger(
+	geminiDir: string,
+	conversationId: string,
+	state: "committed" | "parked",
+	digest: string,
+	synced: SyncedHistoryState,
+): void {
+	if (!digest || synced.digest !== digest) return;
+	writePersistedLedgerAtomically(geminiDir, conversationId, {
+		version: 1,
+		conversationId,
+		state,
+		digest,
+		synced,
+	});
+}
+
+function isValidPersistedPart(part: unknown): boolean {
+	if (!isPlainObject(part) || typeof part.type !== "string") return false;
+	switch (part.type) {
+		case "text":
+			return typeof part.text === "string";
+		case "thinking":
+		case "image":
+		case "audio":
+		case "video":
+			return typeof part.value === "string";
+		case "toolCall":
+			return typeof part.id === "string" && typeof part.name === "string" && typeof part.value === "string";
+		default:
+			return false;
+	}
+}
+
+function isValidSyncedEntry(entry: unknown): entry is SyncedMessageEntry {
+	if (!isPlainObject(entry)) return false;
+	if (typeof entry.digest !== "string" || typeof entry.role !== "string") return false;
+	if (entry.parts !== undefined) {
+		if (!Array.isArray(entry.parts) || !entry.parts.every(isValidPersistedPart)) return false;
+	}
+	if (entry.toolResult !== undefined) {
+		const tr = entry.toolResult;
+		if (!isPlainObject(tr)) return false;
+		if (typeof tr.id !== "string" || typeof tr.name !== "string" || typeof tr.isError !== "boolean") return false;
+		if (tr.textBytes !== undefined && (typeof tr.textBytes !== "number" || !Number.isFinite(tr.textBytes))) {
+			return false;
+		}
+		if (tr.textSha256 !== undefined && typeof tr.textSha256 !== "string") return false;
+	}
+	return true;
+}
+
+export function loadPersistedSyncedLedger(
+	geminiDir: string,
+	conversationId: string,
+): PersistedSyncedLedger | undefined {
+	const filePath = resolveSyncedLedgerPathForExistingDb(geminiDir, conversationId);
+	if (!filePath || !existsSync(filePath)) return undefined;
+	try {
+		const parsed: unknown = JSON.parse(readFileSync(filePath, "utf8"));
+		if (!isPlainObject(parsed) || parsed.version !== 1) return undefined;
+		if (parsed.conversationId !== conversationId) return undefined;
+		if (parsed.state === "inflight" || parsed.state === "dirty") {
+			return { version: 1, conversationId, state: parsed.state };
+		}
+		if (parsed.state !== "committed" && parsed.state !== "parked") return undefined;
+		if (typeof parsed.digest !== "string" || !parsed.digest) return undefined;
+		const synced = parsed.synced;
+		if (!isPlainObject(synced) || synced.digest !== parsed.digest || !Array.isArray(synced.entries)) {
+			return undefined;
+		}
+		if (!synced.entries.every(isValidSyncedEntry)) return undefined;
+		if (!Array.isArray(synced.pendingToolCallIds) || !synced.pendingToolCallIds.every(id => typeof id === "string")) {
+			return undefined;
+		}
+		if (synced.structureDigest !== undefined && typeof synced.structureDigest !== "string") return undefined;
+		return parsed as unknown as PersistedSyncedLedger;
+	} catch {
+		return undefined;
 	}
 }
 

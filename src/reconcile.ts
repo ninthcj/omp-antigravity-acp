@@ -133,13 +133,12 @@ function isShakenOrCompactedToolResult(msg: ToolResultMessage): boolean {
 		text = textBlocks.join("\n");
 	}
 	if (!text) return false;
-	const lines = text.split("\n");
-	for (let i = lines.length - 1; i >= 0; i--) {
-		const line = lines[i]!;
-		if (line.length === 0) continue;
-		return WHOLE_SHAKEN_LINE_RE.test(line) || COMPACTED_FOOTER_RE.test(line);
+	const nonEmptyLines = text.split("\n").filter(line => line.length > 0);
+	if (nonEmptyLines.length === 0) return false;
+	if (nonEmptyLines.length === 1 && WHOLE_SHAKEN_LINE_RE.test(nonEmptyLines[0]!)) {
+		return true;
 	}
-	return false;
+	return nonEmptyLines.length >= 2 && COMPACTED_FOOTER_RE.test(nonEmptyLines[nonEmptyLines.length - 1]!);
 }
 
 function parseOmittedImageCount(text: string): number | undefined {
@@ -479,6 +478,7 @@ function entryMatchesMessage(entry: SyncedMessageEntry, msg: Message): boolean {
 		if (msg.toolName !== rec.name || Boolean(msg.isError) !== rec.isError) {
 			return false;
 		}
+		if (entry.digest === computeTranscriptDigest([msg])) return true;
 		// OMP's read-dedup and line-compacting shake rewrite tool results in-place without `prunedAt`.
 		if (isSupersededToolResult(msg) || (!entry.parts && !hasMedia(msg) && isShakenOrCompactedToolResult(msg))) {
 			return true;
@@ -648,11 +648,17 @@ export function reconcileConversation(
 		// prove that a still-visible value is unchanged, nor overrule a live ledger.
 		const structuralMatch =
 			!exactMatch &&
-			!trackedSyncedMatch &&
+			trackedSynced === undefined &&
 			payload.structureDigest !== undefined &&
 			(!synced || synced.digest !== payload.digest) &&
 			prefix.every(msg => {
-				if (msg.role === "toolResult") return ("prunedAt" in msg && msg.prunedAt !== undefined) || isSupersededToolResult(msg);
+				if (msg.role === "toolResult") {
+					return (
+						("prunedAt" in msg && msg.prunedAt !== undefined) ||
+						isSupersededToolResult(msg) ||
+						(!hasMedia(msg) && isShakenOrCompactedToolResult(msg))
+					);
+				}
 				return !Array.isArray(msg.content) || !msg.content.some(part => part.type === "image");
 			}) &&
 			computeStructuralTranscriptDigest(prefix) === payload.structureDigest;

@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 import { describe, expect, test } from "bun:test";
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import type {
@@ -1707,6 +1707,287 @@ describe("AgyAcpHost integration suite (8 failure modes)", () => {
 			await mainHost.dispose();
 			await handoffHost.dispose();
 			await tamperedHost.dispose();
+		}
+	});
+
+	test("12e. cross-restart handoff forks and main session resumes via persisted synced ledger on >180KB mixed shaken+unshaken history, while rejecting tampered unshaken toolResult and clearing ledger on in-flight turns", async () => {
+		const tempGemini = await mkdtemp(path.join(tmpdir(), "agy-persisted-ledger-"));
+		const convDir = path.join(tempGemini, "antigravity-cli", "conversations");
+		await mkdir(convDir, { recursive: true });
+		// Pre-create DB file for first mock session UUID so ledger persistence activates cleanly in isolated temp dir
+		const expectedConvId = "11111111-1111-4111-8111-000000000001";
+		await Bun.write(path.join(convDir, `${expectedConvId}.db`), "sqlite-placeholder");
+
+		const clock = new VirtualClock();
+		const trackerBeforeRestart = new ConversationTailTracker();
+		let promptCount = 0;
+		let holdNextPrompt = false;
+		let holdInFlightPrompt: MockPromptCall | undefined;
+		const { startTransport, transports } = createMockTransportFactory({
+			async onPrompt(transport, call) {
+				promptCount++;
+				if (holdNextPrompt) {
+					holdInFlightPrompt = call;
+					return;
+				}
+				if (promptCount === 1) {
+					transport.emitUpdate(call.sessionId, {
+						sessionUpdate: "tool_call",
+						title: "mcp_omp_read",
+					});
+					await transport.callTool("read", { path: "old.txt" }, call.sessionId);
+					transport.emitUpdate(call.sessionId, {
+						sessionUpdate: "tool_call",
+						title: "mcp_omp_read",
+					});
+					await transport.callTool("read", { path: "recent.txt" }, call.sessionId);
+					transport.emitUpdate(call.sessionId, {
+						sessionUpdate: "agent_message_chunk",
+						content: { type: "text", text: "Read old.txt and recent.txt" },
+					});
+					call.resolve({ stopReason: "end_turn" });
+					return;
+				}
+				transport.emitUpdate(call.sessionId, {
+					sessionUpdate: "agent_message_chunk",
+					content: { type: "text", text: "## Goal\nCross-restart handoff succeeded." },
+				});
+				call.resolve({ stopReason: "end_turn" });
+			},
+		});
+
+		const mainHost1 = new AgyAcpHost({
+			geminiDir: tempGemini,
+			startTransport,
+			schedule: clock.schedule,
+			disableAccountWatch: true,
+			conversationTailTracker: trackerBeforeRestart,
+		});
+
+		// Simulate fresh OMP process after restart: brand-new empty ConversationTailTracker!
+		const trackerAfterRestart = new ConversationTailTracker();
+		const restartedHandoffHost = new AgyAcpHost({
+			geminiDir: tempGemini,
+			startTransport,
+			schedule: clock.schedule,
+			disableAccountWatch: true,
+			ephemeral: true,
+			conversationTailTracker: trackerAfterRestart,
+		});
+		const restartedTamperedHost = new AgyAcpHost({
+			geminiDir: tempGemini,
+			startTransport,
+			schedule: clock.schedule,
+			disableAccountWatch: true,
+			ephemeral: true,
+			conversationTailTracker: new ConversationTailTracker(),
+		});
+		const restartedMainHost = new AgyAcpHost({
+			geminiDir: tempGemini,
+			startTransport,
+			schedule: clock.schedule,
+			disableAccountWatch: true,
+			conversationTailTracker: trackerAfterRestart,
+		});
+
+		try {
+			const readTool = { name: "read", description: "read", parameters: { type: "object" } as never };
+			const u1 = userMsg("Read old.txt", 1);
+			const aTool1 = await runStep(
+				mainHost1,
+				{ systemPrompt: ["main sys"], messages: [u1], tools: [readTool] },
+				{ sessionId: "omp-main" },
+			);
+			const tc1 = aTool1.content.find(c => c.type === "toolCall")!;
+			const tr1: ToolResultMessage = {
+				role: "toolResult",
+				toolCallId: tc1.id,
+				toolName: "read",
+				content: [{ type: "text", text: "old-tool-body-".repeat(300) }],
+				isError: false,
+				timestamp: 2,
+			};
+			const aTool2 = await runStep(
+				mainHost1,
+				{ systemPrompt: ["main sys"], messages: [u1, aTool1, tr1], tools: [readTool] },
+				{ sessionId: "omp-main" },
+			);
+			const tc2 = aTool2.content.find(c => c.type === "toolCall")!;
+			const tr2Unshaken: ToolResultMessage = {
+				role: "toolResult",
+				toolCallId: tc2.id,
+				toolName: "read",
+				content: [{ type: "text", text: "recent-unshaken-tool-body-".repeat(200) }],
+				isError: false,
+				timestamp: 3,
+			};
+			const a2 = await runStep(
+				mainHost1,
+				{ systemPrompt: ["main sys"], messages: [u1, aTool1, tr1, aTool2, tr2Unshaken], tools: [readTool] },
+				{ sessionId: "omp-main" },
+			);
+			expect(a2.stopReason).toBe("stop");
+			const u2 = userMsg("Large turn A " + "a".repeat(95_000), 4);
+			const a3 = await runStep(
+				mainHost1,
+				{ systemPrompt: ["main sys"], messages: [u1, aTool1, tr1, aTool2, tr2Unshaken, a2, u2], tools: [readTool] },
+				{ sessionId: "omp-main" },
+			);
+			const u3 = userMsg("Large turn B " + "b".repeat(95_000), 5);
+			const a4 = await runStep(
+				mainHost1,
+				{ systemPrompt: ["main sys"], messages: [u1, aTool1, tr1, aTool2, tr2Unshaken, a2, u2, a3, u3], tools: [readTool] },
+				{ sessionId: "omp-main" },
+			);
+			expect(a4.stopReason).toBe("stop");
+			expect(mainHost1.conversationId).toBe(expectedConvId);
+
+			const ledgerFile = path.join(tempGemini, "antigravity-cli", "omp-synced-ledgers", `${expectedConvId}.json`);
+			expect(await Bun.file(ledgerFile).exists()).toBe(true);
+			expect((await stat(ledgerFile)).mode & 0o777).toBe(0o600);
+
+			// Simulate `omp --resume` restart where pre-prompt shake pruned `tr1` ONLY, leaving `tr2Unshaken` intact!
+			const shakenTr1: ToolResultMessage = {
+				...tr1,
+				content: [{ type: "text", text: "[shaken ~2100 tokens]" }],
+			};
+			const mixedPrefix = [u1, aTool1, shakenTr1, aTool2, tr2Unshaken, a2, u2, a3, u3, a4];
+			const handoffPrompt = userMsg("Generate handoff after restart.", 6);
+
+			// Malformed persisted ledger entries (e.g. `[null]`) never throw and return undefined; restore valid ledger afterwards
+			const savedLedgerText = await Bun.file(ledgerFile).text();
+			const corrupted = JSON.parse(savedLedgerText) as Record<string, unknown>;
+			(corrupted.synced as Record<string, unknown>).entries = [null];
+			await Bun.write(ledgerFile, JSON.stringify(corrupted));
+			const malformedTracker = new ConversationTailTracker();
+			let malformedResult: unknown = "sentinel";
+			expect(() => {
+				malformedResult = malformedTracker.getCommittedSynced(
+					expectedConvId,
+					(a4 as unknown as { providerPayload: { digest: string } }).providerPayload.digest,
+					{ allowParked: true, geminiDir: tempGemini },
+				);
+			}).not.toThrow();
+			expect(malformedResult).toBeUndefined();
+			await Bun.write(ledgerFile, savedLedgerText);
+
+			// 1) Cross-restart handoff forks cleanly instead of failing with >180KB `no_tracked_synced`!
+			const handoffRes = await runStep(
+				restartedHandoffHost,
+				{ systemPrompt: ["main sys"], messages: [...mixedPrefix, handoffPrompt], tools: [readTool] },
+				{ sessionId: "omp-main:side:restart-1", toolChoice: "none" } as Parameters<AgyAcpHost["step"]>[2],
+			);
+			expect(handoffRes.stopReason).toBe("stop");
+			expect(transports[1]?.forkSessionCalls.length).toBe(1);
+			expect(transports[1]?.forkSessionCalls[0]?.sessionId).toBe(expectedConvId);
+			expect(transports[1]?.newSessionCalls.length).toBe(0);
+
+			// 2) Tampering with the UNSHAKEN toolResult `tr2Unshaken` across restart is caught and rejected!
+			const tamperedTr2: ToolResultMessage = {
+				...tr2Unshaken,
+				content: [{ type: "text", text: "TAMPERED-UNSHAKEN-BODY" }],
+			};
+			const tamperedRes = await runStep(
+				restartedTamperedHost,
+				{
+					systemPrompt: ["main sys"],
+					messages: [u1, aTool1, shakenTr1, aTool2, tamperedTr2, a2, u2, a3, u3, a4, handoffPrompt],
+					tools: [readTool],
+				},
+				{ sessionId: "omp-main:side:restart-tampered", toolChoice: "none" } as Parameters<AgyAcpHost["step"]>[2],
+			);
+			expect(tamperedRes.stopReason).toBe("error");
+			expect(tamperedRes.errorMessage).toMatch(/context too large/i);
+			expect(transports[2]?.forkSessionCalls.length ?? 0).toBe(0);
+
+			// 3) Restarted main session resumes via session/load (zero cold replay!) on the mixed shaken+unshaken transcript
+			const u4 = userMsg("Continue main session after restart", 7);
+			const a5 = await runStep(
+				restartedMainHost,
+				{ systemPrompt: ["main sys"], messages: [...mixedPrefix, u4], tools: [readTool] },
+				{ sessionId: "omp-main" },
+			);
+			expect(a5.stopReason).toBe("stop");
+			expect(transports[3]?.loadSessionCalls.length).toBe(1);
+			expect(transports[3]?.loadSessionCalls[0]?.sessionId).toBe(expectedConvId);
+			expect(transports[3]?.newSessionCalls.length).toBe(0);
+			expect(await Bun.file(ledgerFile).exists()).toBe(true);
+
+			// 3b) Rewound transcript trying to fork OR main-session load at old `a4` digest after `a5` advanced the DB MUST fail closed!
+			const rewoundProbeTracker = new ConversationTailTracker();
+			const a4Digest = (a4 as unknown as { providerPayload: { digest: string } }).providerPayload.digest;
+			const a5Digest = (a5 as unknown as { providerPayload: { digest: string } }).providerPayload.digest;
+			expect(rewoundProbeTracker.canForkAt(expectedConvId, a4Digest, { allowParked: true, geminiDir: tempGemini })).toBe(false);
+			expect(rewoundProbeTracker.canForkAt(expectedConvId, a5Digest, { allowParked: true, geminiDir: tempGemini })).toBe(true);
+			const rewoundMainHost = new AgyAcpHost({
+				geminiDir: tempGemini,
+				startTransport,
+				schedule: clock.schedule,
+				disableAccountWatch: true,
+				conversationTailTracker: new ConversationTailTracker(),
+			});
+			try {
+				const aRewound = await runStep(
+					rewoundMainHost,
+					{ systemPrompt: ["main sys"], messages: [u1, aTool1, tr1, aTool2, tr2Unshaken, a2, u2, a3, u3, a4, userMsg("Rewound turn", 9)], tools: [readTool] },
+					{ sessionId: "omp-main" },
+				);
+				expect(aRewound.stopReason).toBe("stop");
+				expect(transports[4]?.loadSessionCalls.length).toBe(0);
+				expect(transports[4]?.newSessionCalls.length).toBe(1);
+			} finally {
+				await rewoundMainHost.dispose();
+			}
+
+			// 4) Once an in-flight turn starts mutating the live conversation, the persisted ledger records fail-closed `"inflight"`,
+			// recovers cleanly for peer trackers if committed, and records `"dirty"` on abort!
+			holdNextPrompt = true;
+			const firstInFlightPromise = runStep(
+				restartedMainHost,
+				{ systemPrompt: ["main sys"], messages: [...mixedPrefix, u4, a5, userMsg("In-flight turn A", 8)], tools: [readTool] },
+				{ sessionId: "omp-main" },
+			);
+			while (!holdInFlightPrompt) {
+				await flushMicrotasks();
+			}
+			expect(JSON.parse(await Bun.file(ledgerFile).text()).state).toBe("inflight");
+			// Both an already-hydrated peer tracker (`rewoundProbeTracker`) and a fresh post-crash tracker reject forking while inflight!
+			expect(rewoundProbeTracker.canForkAt(expectedConvId, a5Digest, { allowParked: true, geminiDir: tempGemini })).toBe(false);
+			expect(new ConversationTailTracker().canForkAt(expectedConvId, a5Digest, { allowParked: true, geminiDir: tempGemini })).toBe(false);
+
+			// Finish turn A cleanly and verify the peer tracker recovers from its observed non-local inflight state!
+			transports[3]!.emitUpdate(expectedConvId, {
+				sessionUpdate: "agent_message_chunk",
+				content: { type: "text", text: "Turn A committed." },
+			});
+			holdInFlightPrompt.resolve({ stopReason: "end_turn" });
+			const a6 = await firstInFlightPromise;
+			expect(a6.stopReason).toBe("stop");
+			const a6Digest = (a6 as unknown as { providerPayload: { digest: string } }).providerPayload.digest;
+			expect(rewoundProbeTracker.canForkAt(expectedConvId, a6Digest, { allowParked: true, geminiDir: tempGemini })).toBe(true);
+
+			// Start turn B and abort mid-flight -> persisted tombstone becomes `"dirty"`
+			holdInFlightPrompt = undefined;
+			const inFlightController = new AbortController();
+			const secondInFlightPromise = runStep(
+				restartedMainHost,
+				{ systemPrompt: ["main sys"], messages: [...mixedPrefix, u4, a5, userMsg("In-flight turn A", 8), a6, userMsg("Aborted turn B", 10)], tools: [readTool] },
+				{ sessionId: "omp-main", signal: inFlightController.signal },
+			);
+			while (!holdInFlightPrompt) {
+				await flushMicrotasks();
+			}
+			inFlightController.abort(new Error("abort in-flight"));
+			await secondInFlightPromise;
+			expect(JSON.parse(await Bun.file(ledgerFile).text()).state).toBe("dirty");
+			expect(rewoundProbeTracker.canForkAt(expectedConvId, a6Digest, { allowParked: true, geminiDir: tempGemini })).toBe(false);
+			expect(new ConversationTailTracker().canForkAt(expectedConvId, a6Digest, { allowParked: true, geminiDir: tempGemini })).toBe(false);
+		} finally {
+			await mainHost1.dispose();
+			await restartedHandoffHost.dispose();
+			await restartedTamperedHost.dispose();
+			await restartedMainHost.dispose();
+			await rm(tempGemini, { recursive: true, force: true });
 		}
 	});
 

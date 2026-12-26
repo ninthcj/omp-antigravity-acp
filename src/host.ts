@@ -28,9 +28,12 @@ import {
 	canShakeConversationDb,
 	cloneShakenConversationDb,
 	collectShakenToolReplacements,
+	loadPersistedSyncedLedger,
 	MIN_DB_SHAKE_SAVED_BYTES,
 	removeConversationDb,
 	resolveConversationDbPath,
+	savePersistedLedgerState,
+	savePersistedSyncedLedger,
 } from "./db-shake.ts";
 import {
 	type AccountFingerprintReader,
@@ -206,8 +209,8 @@ const MAX_TRACKED_CONVERSATION_TAILS = 512;
 const MAX_TRACKED_SYNCED_SNAPSHOTS = 64;
 
 type ConversationTailState =
-	| { state: "inflight" }
-	| { state: "dirty"; detachToken?: symbol }
+	| { state: "inflight"; local?: boolean }
+	| { state: "dirty"; detachToken?: symbol; local?: boolean }
 	| { state: "parked"; digest: string; synced?: SyncedHistoryState }
 	| { state: "committed"; digest: string; synced?: SyncedHistoryState };
 
@@ -222,20 +225,21 @@ export class ConversationTailTracker {
 	readonly #entries = new Map<string, ConversationTailState>();
 	readonly #syncedOrder: string[] = [];
 
-	markInFlight(conversationId: string): void {
+	markInFlight(conversationId: string, geminiDir?: string): void {
 		if (!conversationId) return;
 		this.#dropSyncedRef(conversationId);
-		this.#set(conversationId, { state: "inflight" });
+		this.#set(conversationId, { state: "inflight", local: true });
+		if (geminiDir) savePersistedLedgerState(geminiDir, conversationId, "inflight");
 	}
 
-	markParked(conversationId: string, digest: string, synced?: SyncedHistoryState): void {
+	markParked(conversationId: string, digest: string, synced?: SyncedHistoryState, geminiDir?: string): void {
 		if (!conversationId || !digest) return;
-		this.#storeTail(conversationId, "parked", digest, synced);
+		this.#storeTail(conversationId, "parked", digest, synced, geminiDir);
 	}
 
-	markCommitted(conversationId: string, digest: string, synced?: SyncedHistoryState): void {
+	markCommitted(conversationId: string, digest: string, synced?: SyncedHistoryState, geminiDir?: string): void {
 		if (!conversationId || !digest) return;
-		this.#storeTail(conversationId, "committed", digest, synced);
+		this.#storeTail(conversationId, "committed", digest, synced, geminiDir);
 	}
 
 	#storeTail(
@@ -243,10 +247,14 @@ export class ConversationTailTracker {
 		state: "committed" | "parked",
 		digest: string,
 		synced?: SyncedHistoryState,
+		persistToGeminiDir?: string,
 	): void {
 		this.#dropSyncedRef(conversationId);
 		this.#set(conversationId, { state, digest, ...(synced ? { synced } : {}) });
 		if (synced) {
+			if (persistToGeminiDir) {
+				savePersistedSyncedLedger(persistToGeminiDir, conversationId, state, digest, synced);
+			}
 			this.#syncedOrder.push(conversationId);
 			while (this.#syncedOrder.length > MAX_TRACKED_SYNCED_SNAPSHOTS) {
 				const oldestId = this.#syncedOrder.shift();
@@ -259,10 +267,11 @@ export class ConversationTailTracker {
 		}
 	}
 
-	markDirty(conversationId: string): void {
+	markDirty(conversationId: string, geminiDir?: string): void {
 		if (!conversationId) return;
 		this.#dropSyncedRef(conversationId);
-		this.#set(conversationId, { state: "dirty" });
+		this.#set(conversationId, { state: "dirty", local: true });
+		if (geminiDir) savePersistedLedgerState(geminiDir, conversationId, "dirty");
 	}
 
 	/**
@@ -271,13 +280,14 @@ export class ConversationTailTracker {
 	 * when the tracker positively holds `state === "parked"` at `digest` (never for missing,
 	 * evicted, in-flight, or already-dirty entries).
 	 */
-	beginControlledDetach(conversationId: string, digest: string): symbol | undefined {
+	beginControlledDetach(conversationId: string, digest: string, geminiDir?: string): symbol | undefined {
 		if (!conversationId || !digest) return undefined;
 		const entry = this.#entries.get(conversationId);
 		if (entry?.state !== "parked" || entry.digest !== digest) return undefined;
 		const detachToken = Symbol("detach");
 		this.#dropSyncedRef(conversationId);
-		this.#set(conversationId, { state: "dirty", detachToken });
+		this.#set(conversationId, { state: "dirty", detachToken, local: true });
+		if (geminiDir) savePersistedLedgerState(geminiDir, conversationId, "dirty");
 		return detachToken;
 	}
 
@@ -291,22 +301,46 @@ export class ConversationTailTracker {
 		digest: string,
 		synced: SyncedHistoryState,
 		detachToken: symbol,
+		geminiDir?: string,
 	): boolean {
 		const entry = this.#entries.get(conversationId);
 		if (entry?.state !== "dirty" || entry.detachToken !== detachToken) return false;
-		this.#storeTail(conversationId, "parked", digest, synced);
+		this.#storeTail(conversationId, "parked", digest, synced, geminiDir);
 		return true;
 	}
 
 	/**
 	 * Returns true if `conversationId` can safely be forked at `digest`:
-	 * - Unknown to this process (e.g. persisted from a previous process before restart) -> true.
+	 * - Unknown to this process (e.g. persisted from a previous process before restart) -> verified against persisted ledger if present, otherwise true.
 	 * - Known and cleanly committed at this exact `digest` -> true.
 	 * - Known and parked mid-tool at this exact `digest` when `allowParked` is true -> true.
 	 * - Known and currently streaming in-flight, dirty, or at a different digest -> false.
 	 */
-	canForkAt(conversationId: string, digest: string, options?: { allowParked?: boolean }): boolean {
+	canForkAt(
+		conversationId: string,
+		digest: string,
+		options?: { allowParked?: boolean; geminiDir?: string },
+	): boolean {
 		const entry = this.#entries.get(conversationId);
+		if (entry && (entry.state === "inflight" || entry.state === "dirty") && entry.local) {
+			return false;
+		}
+		if (options?.geminiDir) {
+			const persisted = loadPersistedSyncedLedger(options.geminiDir, conversationId);
+			if (persisted) {
+				if (persisted.state === "inflight" || persisted.state === "dirty") {
+					this.#dropSyncedRef(conversationId);
+					this.#set(conversationId, { state: persisted.state, local: false });
+					return false;
+				}
+				if (!entry || entry.state !== persisted.state || entry.digest !== persisted.digest) {
+					this.#storeTail(conversationId, persisted.state, persisted.digest, persisted.synced);
+				}
+				if (persisted.state === "committed") return persisted.digest === digest;
+				if (options.allowParked && persisted.state === "parked") return persisted.digest === digest;
+				return false;
+			}
+		}
 		if (!entry) return true;
 		if (entry.state === "committed") return entry.digest === digest;
 		if (options?.allowParked && entry.state === "parked") return entry.digest === digest;
@@ -316,13 +350,33 @@ export class ConversationTailTracker {
 	getCommittedSynced(
 		conversationId: string,
 		digest: string,
-		options?: { allowParked?: boolean },
+		options?: { allowParked?: boolean; geminiDir?: string },
 	): SyncedHistoryState | undefined {
 		const entry = this.#entries.get(conversationId);
+		if (entry && (entry.state === "inflight" || entry.state === "dirty") && entry.local) {
+			return undefined;
+		}
+		if (options?.geminiDir) {
+			const persisted = loadPersistedSyncedLedger(options.geminiDir, conversationId);
+			if (persisted) {
+				if (persisted.state === "inflight" || persisted.state === "dirty") {
+					this.#dropSyncedRef(conversationId);
+					this.#set(conversationId, { state: persisted.state, local: false });
+					return undefined;
+				}
+				if (!entry || entry.state !== persisted.state || entry.digest !== persisted.digest || !entry.synced) {
+					this.#storeTail(conversationId, persisted.state, persisted.digest, persisted.synced);
+				}
+				if (persisted.digest !== digest) return undefined;
+				if (persisted.state === "committed") return persisted.synced;
+				if (options.allowParked && persisted.state === "parked") return persisted.synced;
+				return undefined;
+			}
+		}
 		if (!entry) return undefined;
-		if (entry.state === "committed") return entry.digest === digest ? entry.synced : undefined;
-		if (options?.allowParked && entry.state === "parked") return entry.digest === digest ? entry.synced : undefined;
-		return undefined;
+		const eligible =
+			entry.state === "committed" || (Boolean(options?.allowParked) && entry.state === "parked");
+		return eligible && entry.digest === digest ? entry.synced : undefined;
 	}
 
 	describeState(conversationId: string, digest: string): string {
@@ -1244,8 +1298,9 @@ export class AgyAcpHost {
 			const allowParkedFork = toolChoice === "none";
 			const diagnosticFork = this.#ephemeral || allowParkedFork;
 			let forkSkipReason: string | undefined;
+			const forkCheckOpts = { allowParked: allowParkedFork, geminiDir: this.#geminiDir };
 			const lookupCommittedSynced = (convId: string, digest: string) =>
-				this.#conversationTailTracker.getCommittedSynced(convId, digest, { allowParked: allowParkedFork });
+				this.#conversationTailTracker.getCommittedSynced(convId, digest, forkCheckOpts);
 			const reconcileOpts = {
 				...(allowParkedFork ? { allowTrailingToolResults: true } : {}),
 				...(diagnosticFork ? { onFallback: (reason: string) => { forkSkipReason = reason; } } : {}),
@@ -1322,10 +1377,10 @@ export class AgyAcpHost {
 							(typeof requestSessionId === "string" && requestSessionId.includes(":side:")));
 					shouldForkSession =
 						this.#ephemeral || toolChoice === "none" || differentOwner || legacySideOrParent;
-					if (
-						shouldForkSession &&
-						!this.#conversationTailTracker.canForkAt(plan.conversationId, plan.digest, { allowParked: allowParkedFork })
-					) {
+					const requiredTailOpts = shouldForkSession
+						? forkCheckOpts
+						: { allowParked: false, geminiDir: this.#geminiDir };
+					if (!this.#conversationTailTracker.canForkAt(plan.conversationId, plan.digest, requiredTailOpts)) {
 						if (diagnosticFork) {
 							forkSkipReason = `canForkAt_false(${this.#conversationTailTracker.describeState(plan.conversationId, plan.digest)},allowParked=${allowParkedFork})`;
 						}
@@ -1385,6 +1440,8 @@ export class AgyAcpHost {
 			}
 			if (plan.kind === "resume" && this.#synced && !cowShakenSessionId) {
 				req.preserveDbBaselineFrom = this.#synced;
+			} else if (plan.kind === "resume_session" && !shouldForkSession && !this.#ephemeral && !cowShakenSessionId) {
+				req.preserveDbBaselineFrom = lookupCommittedSynced(plan.conversationId, plan.digest);
 			}
 
 			let sessionIdToLoad: string | undefined;
@@ -1398,15 +1455,17 @@ export class AgyAcpHost {
 					sessionIdToLoad = session.id;
 				}
 			} else if (plan.kind === "resume_session") {
-				if (shouldForkSession) {
-					if (!this.#conversationTailTracker.canForkAt(plan.conversationId, plan.digest, { allowParked: allowParkedFork })) {
-						if (diagnosticFork) {
-							forkSkipReason = `canForkAt_false(${this.#conversationTailTracker.describeState(plan.conversationId, plan.digest)},allowParked=${allowParkedFork})`;
-						}
-						plan = { kind: "fresh", replay: [...context.messages] };
-					} else {
-						sessionIdToFork = plan.conversationId;
+				const requiredTailOpts = shouldForkSession
+					? forkCheckOpts
+					: { allowParked: false, geminiDir: this.#geminiDir };
+				if (!this.#conversationTailTracker.canForkAt(plan.conversationId, plan.digest, requiredTailOpts)) {
+					if (diagnosticFork) {
+						forkSkipReason = `canForkAt_false(${this.#conversationTailTracker.describeState(plan.conversationId, plan.digest)},allowParked=${allowParkedFork})`;
 					}
+					req.preserveDbBaselineFrom = undefined;
+					plan = { kind: "fresh", replay: [...context.messages] };
+				} else if (shouldForkSession) {
+					sessionIdToFork = plan.conversationId;
 				} else {
 					sessionIdToLoad = plan.conversationId;
 				}
@@ -1419,14 +1478,17 @@ export class AgyAcpHost {
 						await this.#awaitSetup(this.#closeCurrentSession());
 					}
 					await this.#awaitSetup(this.#attachSession(attachId, sessionIdToFork ? "fork" : "resume", systemPrompt, cwd));
+					const postAttachOpts = sessionIdToFork
+						? forkCheckOpts
+						: { allowParked: false, geminiDir: this.#geminiDir };
 					if (
-						sessionIdToFork &&
 						plan.kind === "resume_session" &&
-						!this.#conversationTailTracker.canForkAt(sessionIdToFork, plan.digest, { allowParked: allowParkedFork })
+						!this.#conversationTailTracker.canForkAt(attachId, plan.digest, postAttachOpts)
 					) {
 						if (diagnosticFork) {
-							forkSkipReason = `canForkAt_post_attach(${this.#conversationTailTracker.describeState(sessionIdToFork, plan.digest)},allowParked=${allowParkedFork})`;
+							forkSkipReason = `canForkAt_post_attach(${this.#conversationTailTracker.describeState(attachId, plan.digest)},allowParked=${allowParkedFork})`;
 						}
+						req.preserveDbBaselineFrom = undefined;
 						plan = { kind: "fresh", replay: [...context.messages] };
 					}
 				} catch (error) {
@@ -1434,6 +1496,7 @@ export class AgyAcpHost {
 						removeConversationDb(this.#geminiDir, cowShakenSessionId);
 						cowShakenSessionId = undefined;
 					}
+					req.preserveDbBaselineFrom = undefined;
 					if (req.controller.signal.aborted || !this.#transport || !unavailableSession(error) || isQuotaOrAuthError(error)) throw error;
 					if (diagnosticFork) {
 						forkSkipReason = "attach_unavailable";
@@ -1515,7 +1578,7 @@ export class AgyAcpHost {
 							throw new Error("Antigravity CLI tool continuation was interrupted");
 						}
 						if (this.#session?.id) {
-							this.#conversationTailTracker.markInFlight(this.#session.id);
+							this.#conversationTailTracker.markInFlight(this.#session.id, this.#ephemeral ? undefined : this.#geminiDir);
 						}
 						this.#takeParked();
 						for (const item of parked.calls) item.settle(replies.get(item.call.id)!);
@@ -1846,7 +1909,7 @@ export class AgyAcpHost {
 		this.#announcements.clear();
 		this.#activePrompt = prompt;
 		this.#promptsInFlight.add(prompt);
-		this.#conversationTailTracker.markInFlight(session.id);
+		this.#conversationTailTracker.markInFlight(session.id, this.#ephemeral ? undefined : this.#geminiDir);
 
 		prompt.response.promise
 			.then(
@@ -1919,9 +1982,10 @@ export class AgyAcpHost {
 		const hadQueued = this.#queuedCalls.length > 0;
 		const sessionId = this.#session?.id;
 		const synced = this.#synced;
+		const ledgerDir = this.#ephemeral ? undefined : this.#geminiDir;
 		const detachToken =
 			!this.#ephemeral && !hadQueued && sessionId && synced
-				? this.#conversationTailTracker.beginControlledDetach(sessionId, synced.digest)
+				? this.#conversationTailTracker.beginControlledDetach(sessionId, synced.digest, ledgerDir)
 				: undefined;
 		for (const item of parked.calls) item.expiry.cancel();
 		this.#settleQueued(
@@ -1936,7 +2000,7 @@ export class AgyAcpHost {
 			const output = makeMcpErrorOutput("Tool transport cancelled while the host continues execution; the actual result will follow in a new turn.");
 			for (const item of parked.calls) item.settle(output);
 			if (detachToken && sessionId && synced && this.#session?.id === sessionId && this.#synced === synced) {
-				this.#conversationTailTracker.restoreParkedAfterDetach(sessionId, synced.digest, synced, detachToken);
+				this.#conversationTailTracker.restoreParkedAfterDetach(sessionId, synced.digest, synced, detachToken, ledgerDir);
 			}
 		});
 		parked.drain.catch(err => this.#fail(err));
@@ -1948,7 +2012,7 @@ export class AgyAcpHost {
 		if (prompt.cancellation) return prompt.cancellation;
 		prompt.cancelling = true;
 		if (preserveDetachForConversationId !== prompt.conversationId) {
-			this.#conversationTailTracker.markDirty(prompt.conversationId);
+			this.#conversationTailTracker.markDirty(prompt.conversationId, this.#ephemeral ? undefined : this.#geminiDir);
 		}
 		prompt.cancellation = (async () => {
 			const client = this.#requireTransport().transport.client;
@@ -2053,7 +2117,7 @@ export class AgyAcpHost {
 
 		this.#queuedCalls.push(parked);
 		if (this.#parked && this.#session?.id) {
-			this.#conversationTailTracker.markInFlight(this.#session.id);
+			this.#conversationTailTracker.markInFlight(this.#session.id, this.#ephemeral ? undefined : this.#geminiDir);
 		}
 		if (liveReq && !this.#parked && this.#queuedCalls.length === 1) {
 			queueMicrotask(() => {
@@ -2079,7 +2143,12 @@ export class AgyAcpHost {
 		);
 		const { digest, structureDigest } = snapshot;
 		const accountHash = this.#currentAccountHash();
-		this.#conversationTailTracker.markParked(sessionId, digest, !this.#ephemeral ? snapshot : undefined);
+		this.#conversationTailTracker.markParked(
+			sessionId,
+			digest,
+			!this.#ephemeral ? snapshot : undefined,
+			this.#ephemeral ? undefined : this.#geminiDir,
+		);
 		req.writer.finish(
 			"toolUse",
 			!this.#ephemeral
@@ -2297,7 +2366,12 @@ export class AgyAcpHost {
 		const stopReason = res.stopReason === "max_tokens" ? "length" : "stop";
 		const accountHash = this.#currentAccountHash();
 		if (sessionId) {
-			this.#conversationTailTracker.markCommitted(sessionId, digest, !this.#ephemeral ? snapshot : undefined);
+			this.#conversationTailTracker.markCommitted(
+				sessionId,
+				digest,
+				!this.#ephemeral ? snapshot : undefined,
+				this.#ephemeral ? undefined : this.#geminiDir,
+			);
 		}
 		req.writer.finish(
 			stopReason,
@@ -2345,7 +2419,7 @@ export class AgyAcpHost {
 
 	#poisonSession(sessionId: string | undefined): void {
 		if (!sessionId) return;
-		this.#conversationTailTracker.markDirty(sessionId);
+		this.#conversationTailTracker.markDirty(sessionId, this.#ephemeral ? undefined : this.#geminiDir);
 		this.#poisonedSessionIds.add(sessionId);
 		while (this.#poisonedSessionIds.size > MAX_POISONED_SESSION_IDS) {
 			const oldest = this.#poisonedSessionIds.values().next().value;
@@ -2359,7 +2433,7 @@ export class AgyAcpHost {
 		const req = this.#activeRequest;
 		if (this.#activePrompt || this.#parked) {
 			const sid = this.#activePrompt?.conversationId ?? this.#session?.id;
-			if (sid) this.#conversationTailTracker.markDirty(sid);
+			if (sid) this.#conversationTailTracker.markDirty(sid, this.#ephemeral ? undefined : this.#geminiDir);
 		}
 		if (req && this.#session?.unreported) this.#settleUsage(req.writer);
 		// A settled refusal with no output or tools leaves the last committed prefix usable.
