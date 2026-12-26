@@ -230,6 +230,9 @@ function isValidSyncedEntry(entry: unknown): entry is SyncedMessageEntry {
 	if (entry.parts !== undefined) {
 		if (!Array.isArray(entry.parts) || !entry.parts.every(isValidPersistedPart)) return false;
 	}
+	if (entry.forkMessageId !== undefined) {
+		if (typeof entry.forkMessageId !== "string" || entry.forkMessageId.length === 0) return false;
+	}
 	if (entry.toolResult !== undefined) {
 		const tr = entry.toolResult;
 		if (!isPlainObject(tr)) return false;

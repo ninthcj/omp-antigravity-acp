@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 import { describe, expect, test } from "bun:test";
-import { mkdir, mkdtemp, rm, stat } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import type {
@@ -15,11 +15,12 @@ import type {
 	ToolResultMessage,
 } from "@oh-my-pi/pi-ai";
 import { AgyAccountMonitor } from "../src/account-switch.ts";
-import type {
-	AcpConfigOption,
-	AcpPromptResponse,
-	AcpSessionInfo,
-	AcpSessionUpdate,
+import {
+	type AcpConfigOption,
+	type AcpPromptResponse,
+	type AcpSessionInfo,
+	type AcpSessionUpdate,
+	SessionUnavailableError,
 } from "../src/acp-client.ts";
 import {
 	AgyAcpHost,
@@ -95,7 +96,7 @@ interface MockTransportRecord {
 	readonly params: StartTransportParams;
 	readonly newSessionCalls: Array<{ cwd: string; systemPrompt?: string }>;
 	readonly loadSessionCalls: Array<{ sessionId: string; cwd: string; systemPrompt?: string }>;
-	readonly forkSessionCalls: Array<{ sessionId: string; cwd: string; systemPrompt?: string }>;
+	readonly forkSessionCalls: Array<{ sessionId: string; cwd: string; systemPrompt?: string; forkMessageId?: string }>;
 	readonly closeSessionCalls: string[];
 	readonly cancelCalls: string[];
 	readonly setConfigCalls: Array<{ sessionId: string; configId: string; value: string }>;
@@ -113,6 +114,7 @@ interface MockHarnessOptions {
 	forkError?: Error;
 	omitForkSession?: boolean;
 	forkReturnsSameId?: boolean;
+	sessionIdPrefix?: string;
 	hangInitialize?: boolean;
 	onStartTransportEnter?: () => void;
 	onPrompt?: (
@@ -204,7 +206,8 @@ function createMockTransportFactory(options: MockHarnessOptions = {}) {
 			async newSession(req): Promise<AcpSessionInfo> {
 				record.newSessionCalls.push(req);
 				sessionCounter++;
-				const sessionId = `11111111-1111-4111-8111-${String(sessionCounter).padStart(12, "0")}`;
+				const prefix = options.sessionIdPrefix ?? "11111111-1111-4111-8111";
+				const sessionId = `${prefix}-${String(sessionCounter).padStart(12, "0")}`;
 				return { sessionId, configOptions: options.configOptions ?? DEFAULT_CONFIG_OPTIONS };
 			},
 			async loadSession(req): Promise<AcpSessionInfo> {
@@ -219,6 +222,7 @@ function createMockTransportFactory(options: MockHarnessOptions = {}) {
 							sessionId: string;
 							cwd: string;
 							systemPrompt?: string;
+							forkMessageId?: string;
 						}): Promise<AcpSessionInfo> {
 							expect(this).toBe(client);
 							record.forkSessionCalls.push(req);
@@ -2802,6 +2806,631 @@ describe("AgyAcpHost integration suite (8 failure modes)", () => {
 			expect(continuationPrompt).not.toContain("Search something");
 		} finally {
 			await host.dispose();
+		}
+	});
+
+	test("25. _meta.antigravity.turnUsage attributes per-step deltas across inline and detached tool calls without double-counting res.usage", async () => {
+		const clock = new VirtualClock();
+		let promptNum = 0;
+		let prompt4Call: MockPromptCall | undefined;
+		let steering5Call: MockPromptCall | undefined;
+		const { startTransport } = createMockTransportFactory({
+			async onPrompt(transport, call) {
+				promptNum++;
+				if (promptNum === 1) {
+					// Initial session occupancy update (used: 0) followed by step 1 cumulative turnUsage
+					transport.emitUpdate(call.sessionId, {
+						sessionUpdate: "usage_update",
+						used: 0,
+					});
+					transport.emitUpdate(call.sessionId, {
+						sessionUpdate: "agent_thought_chunk",
+						messageId: "step-2",
+						content: { type: "text", text: "Checking step 1" },
+					});
+					transport.emitUpdate(call.sessionId, {
+						sessionUpdate: "usage_update",
+						used: 20957,
+						_meta: {
+							antigravity: {
+								turnUsage: {
+									inputTokens: 20866,
+									outputTokens: 91,
+									cachedReadTokens: 0,
+									cachedWriteTokens: 100,
+									thoughtTokens: 65,
+									totalTokens: 21057,
+								},
+							},
+						},
+					});
+					transport.emitUpdate(call.sessionId, {
+						sessionUpdate: "tool_call",
+						title: "mcp_omp_ping",
+					});
+					const mcpOut = await transport.callTool("ping", {}, call.sessionId);
+					expect(mcpOut.isError).toBeFalsy();
+
+					// Step 2 inline continuation emits two incremental cumulative turnUsage updates WITHOUT `used`
+					// to verify stepEst accumulates within one step and overrides stale step 1 occupancy
+					transport.emitUpdate(call.sessionId, {
+						sessionUpdate: "agent_message_chunk",
+						messageId: "step-4",
+						content: { type: "text", text: "Inline done." },
+					});
+					transport.emitUpdate(call.sessionId, {
+						sessionUpdate: "usage_update",
+						_meta: {
+							antigravity: {
+								turnUsage: {
+									inputTokens: 22000,
+									outputTokens: 100,
+									cachedReadTokens: 10000,
+									cachedWriteTokens: 150,
+									thoughtTokens: 70,
+								},
+							},
+						},
+					});
+					transport.emitUpdate(call.sessionId, {
+						sessionUpdate: "usage_update",
+						_meta: {
+							antigravity: {
+								turnUsage: {
+									inputTokens: 23044,
+									outputTokens: 109,
+									cachedReadTokens: 18809,
+									cachedWriteTokens: 250,
+									thoughtTokens: 81,
+									totalTokens: 42212,
+								},
+							},
+						},
+					});
+					call.resolve({
+						stopReason: "end_turn",
+						usage: {
+							inputTokens: 23044,
+							outputTokens: 109,
+							cachedReadTokens: 18809,
+							cachedWriteTokens: 250,
+							thoughtTokens: 81,
+							totalTokens: 42212,
+						},
+					});
+					return;
+				}
+				if (promptNum === 2) {
+					// Step 1 of turn 2 emits a mid-turn messageId ("step-6"), parks on tool call, then detaches
+					transport.emitUpdate(call.sessionId, {
+						sessionUpdate: "agent_thought_chunk",
+						messageId: "step-6",
+						content: { type: "text", text: "Thinking before detach" },
+					});
+					transport.emitUpdate(call.sessionId, {
+						sessionUpdate: "usage_update",
+						used: 22000,
+						_meta: {
+							antigravity: {
+								turnUsage: {
+									inputTokens: 1500,
+									outputTokens: 50,
+									cachedReadTokens: 20450,
+									cachedWriteTokens: 0,
+									thoughtTokens: 20,
+								},
+							},
+						},
+					});
+					transport.emitUpdate(call.sessionId, {
+						sessionUpdate: "tool_call",
+						title: "mcp_omp_ping",
+					});
+					await transport.callTool("ping", {}, call.sessionId);
+					return;
+				}
+				if (promptNum === 3) {
+					// Prompt 3 after #detachParked cancel
+					transport.emitUpdate(call.sessionId, {
+						sessionUpdate: "agent_message_chunk",
+						messageId: "step-8",
+						content: { type: "text", text: "Detached done." },
+					});
+					transport.emitUpdate(call.sessionId, {
+						sessionUpdate: "usage_update",
+						used: 25000,
+						_meta: {
+							antigravity: {
+								turnUsage: {
+									inputTokens: 3100,
+									outputTokens: 40,
+									cachedReadTokens: 21860,
+									cachedWriteTokens: 0,
+									thoughtTokens: 10,
+								},
+							},
+						},
+					});
+					call.resolve({
+						stopReason: "end_turn",
+						usage: {
+							inputTokens: 3100,
+							outputTokens: 40,
+							cachedReadTokens: 21860,
+							cachedWriteTokens: 0,
+							thoughtTokens: 10,
+						},
+					});
+					return;
+				}
+				if (promptNum === 4) {
+					prompt4Call = call;
+					// Step 1 of turn 3 emits a mid-turn messageId ("step-10"), parks on tool call, and final step omits messageId
+					// to prove #parkAndYield cleared the stale mid-turn messageId!
+					transport.emitUpdate(call.sessionId, {
+						sessionUpdate: "agent_thought_chunk",
+						messageId: "step-10",
+						content: { type: "text", text: "Mid-turn thought" },
+					});
+					transport.emitUpdate(call.sessionId, {
+						sessionUpdate: "usage_update",
+						used: 26000,
+						_meta: {
+							antigravity: {
+								turnUsage: {
+									inputTokens: 1200,
+									outputTokens: 30,
+									cachedReadTokens: 24770,
+									cachedWriteTokens: 0,
+									thoughtTokens: 12,
+								},
+							},
+						},
+					});
+					transport.emitUpdate(call.sessionId, {
+						sessionUpdate: "tool_call",
+						title: "mcp_omp_ping",
+					});
+					await transport.callTool("ping", {}, call.sessionId);
+					const active = steering5Call ?? call;
+					transport.emitUpdate(call.sessionId, {
+						sessionUpdate: "agent_message_chunk",
+						content: { type: "text", text: "Steered done." },
+					});
+					// Omit `used` on prompt 5 so stepEst (4000 + 24940 = 28940) proves late prompt 4 `used: 12345` was ignored!
+					transport.emitUpdate(call.sessionId, {
+						sessionUpdate: "usage_update",
+						_meta: {
+							antigravity: {
+								turnUsage: {
+									inputTokens: 4000,
+									outputTokens: 60,
+									cachedReadTokens: 24940,
+									cachedWriteTokens: 0,
+									thoughtTokens: 15,
+								},
+							},
+						},
+					});
+					active.resolve({
+						stopReason: "end_turn",
+						usage: {
+							inputTokens: 4000,
+							outputTokens: 60,
+							cachedReadTokens: 24940,
+							cachedWriteTokens: 0,
+							thoughtTokens: 15,
+						},
+					});
+					return;
+				}
+				// Prompt 5 (>8KB steering supersedes prompt 4; emit a late duplicate turnUsage WITH stale `used: 12345` BEFORE prompt 4 resolves!)
+				if (promptNum === 5) {
+					steering5Call = call;
+					transport.emitUpdate(call.sessionId, {
+						sessionUpdate: "usage_update",
+						used: 12345,
+						_meta: {
+							antigravity: {
+								turnUsage: {
+									inputTokens: 1200,
+									outputTokens: 30,
+									cachedReadTokens: 24770,
+									cachedWriteTokens: 0,
+									thoughtTokens: 12,
+								},
+							},
+						},
+					});
+					prompt4Call?.resolve({
+						stopReason: "end_turn",
+						usage: {
+							inputTokens: 1200,
+							outputTokens: 30,
+							cachedReadTokens: 24770,
+							cachedWriteTokens: 0,
+							thoughtTokens: 12,
+						},
+					});
+					return;
+				}
+				// Prompt 6: inline <=8KB tool call on a SINGLE ActivePrompt where step 1 emits messageId ("step-14")
+				// and step 2 omits messageId — proving #parkAndYield cleared lastMessageId on the same ActivePrompt!
+				transport.emitUpdate(call.sessionId, {
+					sessionUpdate: "agent_thought_chunk",
+					messageId: "step-14",
+					content: { type: "text", text: "Pre-tool thought" },
+				});
+				transport.emitUpdate(call.sessionId, {
+					sessionUpdate: "tool_call",
+					title: "mcp_omp_ping",
+				});
+				await transport.callTool("ping", {}, call.sessionId);
+				transport.emitUpdate(call.sessionId, {
+					sessionUpdate: "agent_message_chunk",
+					content: { type: "text", text: "Final without messageId." },
+				});
+				call.resolve({ stopReason: "end_turn" });
+			},
+			cancelUsage: {
+				// Cancelled prompt 2 echoes its cumulative step 1 usage on cancel completion
+				inputTokens: 1500,
+				outputTokens: 50,
+				cachedReadTokens: 20450,
+				cachedWriteTokens: 0,
+				thoughtTokens: 20,
+			},
+		});
+
+		const pingTools: Context["tools"] = [
+			{
+				name: "ping",
+				description: "Ping",
+				parameters: { type: "object", properties: {} } as never,
+			},
+		];
+		const host = new AgyAcpHost({
+			startTransport,
+			schedule: clock.schedule,
+			disableAccountWatch: true,
+		});
+
+		try {
+			const u1 = userMsg("Run ping", 1);
+			const a1Tool = await runStep(host, { messages: [u1], tools: pingTools });
+			expect(a1Tool.stopReason).toBe("toolUse");
+			// Step 1 immediately reports its own tokens and context occupancy, with NO forkMessageId on mid-turn toolUse
+			expect(a1Tool.usage.input).toBe(20866);
+			expect(a1Tool.usage.output).toBe(91);
+			expect(a1Tool.usage.cacheRead).toBe(0);
+			expect(a1Tool.usage.cacheWrite).toBe(100);
+			expect((a1Tool.usage as { contextTokens?: number }).contextTokens).toBe(20957);
+			expect((a1Tool.usage as { reasoningTokens?: number }).reasoningTokens).toBe(65);
+			expect(a1Tool.usage.totalTokens).toBe(21057);
+			expect((a1Tool as { providerPayload?: { forkMessageId?: string } }).providerPayload?.forkMessageId).toBeUndefined();
+
+			const tc1 = a1Tool.content.find(b => b.type === "toolCall") as { id: string };
+			const tr1 = toolResultMsg(tc1.id, "ping", [{ type: "text", text: "pong" }], false, 2);
+			const a1End = await runStep(host, { messages: [u1, a1Tool, tr1], tools: pingTools });
+			expect(a1End.stopReason).toBe("stop");
+			// Step 2 reports ONLY step 2's delta (2178, 18, 18809, cacheWrite 250-100=150, thought 16)
+			// and uses stepEst (2178 + 18809 + 150 = 21137) instead of stale step 1 occupancy (20957)!
+			expect(a1End.usage.input).toBe(2178);
+			expect(a1End.usage.output).toBe(18);
+			expect(a1End.usage.cacheRead).toBe(18809);
+			expect(a1End.usage.cacheWrite).toBe(150);
+			expect((a1End.usage as { contextTokens?: number }).contextTokens).toBe(21137);
+			expect((a1End.usage as { reasoningTokens?: number }).reasoningTokens).toBe(16);
+			expect(a1End.usage.totalTokens).toBe(21155);
+			expect((a1End as { providerPayload?: { forkMessageId?: string } }).providerPayload?.forkMessageId).toBe("step-4");
+
+			// Turn 2: systemPrompt update while parked forces #detachParked cancel after step 1 already emitted turnUsage
+			const u2 = userMsg("Run detached ping", 3);
+			const a2Tool = await runStep(host, {
+				systemPrompt: ["sys-v1"],
+				messages: [u1, a1Tool, tr1, a1End, u2],
+				tools: pingTools,
+			});
+			expect(a2Tool.stopReason).toBe("toolUse");
+			expect(a2Tool.usage.input).toBe(1500);
+			expect(a2Tool.usage.output).toBe(50);
+			expect(a2Tool.usage.cacheRead).toBe(20450);
+			expect((a2Tool.usage as { contextTokens?: number }).contextTokens).toBe(22000);
+
+			const tc2 = a2Tool.content.find(b => b.type === "toolCall") as { id: string };
+			const tr2 = toolResultMsg(tc2.id, "ping", [{ type: "text", text: "detached-pong" }], false, 4);
+			const a2End = await runStep(host, {
+				systemPrompt: ["sys-v2"],
+				messages: [u1, a1Tool, tr1, a1End, u2, a2Tool, tr2],
+				tools: pingTools,
+			});
+			expect(a2End.stopReason).toBe("stop");
+			// Cancelled prompt 2's res.usage is NOT double-counted into prompt 3!
+			expect(a2End.usage.input).toBe(3100);
+			expect(a2End.usage.output).toBe(40);
+			expect(a2End.usage.cacheRead).toBe(21860);
+			expect((a2End.usage as { contextTokens?: number }).contextTokens).toBe(25000);
+			expect((a2End as { providerPayload?: { forkMessageId?: string } }).providerPayload?.forkMessageId).toBe("step-8");
+
+			// Turn 3: >8KB tool output triggers steering prompt superseding parked prompt 4
+			const u3 = userMsg("Run steered ping", 5);
+			const a3Tool = await runStep(host, {
+				systemPrompt: ["sys-v2"],
+				messages: [u1, a1Tool, tr1, a1End, u2, a2Tool, tr2, a2End, u3],
+				tools: pingTools,
+			});
+			expect(a3Tool.stopReason).toBe("toolUse");
+			expect(a3Tool.usage.input).toBe(1200);
+			expect(a3Tool.usage.output).toBe(30);
+			expect(a3Tool.usage.cacheRead).toBe(24770);
+			expect((a3Tool.usage as { contextTokens?: number }).contextTokens).toBe(26000);
+
+			const tc3 = a3Tool.content.find(b => b.type === "toolCall") as { id: string };
+			const bigText = "X".repeat(MCP_INLINE_TOOL_RESULT_BYTES + 256);
+			const tr3 = toolResultMsg(tc3.id, "ping", [{ type: "text", text: bigText }], false, 6);
+			const a3End = await runStep(host, {
+				systemPrompt: ["sys-v2"],
+				messages: [u1, a1Tool, tr1, a1End, u2, a2Tool, tr2, a2End, u3, a3Tool, tr3],
+				tools: pingTools,
+			});
+			expect(a3End.stopReason).toBe("stop");
+			// Superseded prompt 4's res.usage, late `used: 12345`, and parked mid-turn `messageId` ("step-10") are NOT inherited!
+			expect(a3End.usage.input).toBe(4000);
+			expect(a3End.usage.output).toBe(60);
+			expect(a3End.usage.cacheRead).toBe(24940);
+			expect((a3End.usage as { contextTokens?: number }).contextTokens).toBe(28940);
+			expect((a3End as { providerPayload?: { forkMessageId?: string } }).providerPayload?.forkMessageId).toBeUndefined();
+
+			// Turn 4: inline <=8KB continuation on the SAME ActivePrompt clears step 1's mid-turn messageId ("step-14")
+			const u4 = userMsg("Run inline without final messageId", 7);
+			const a4Tool = await runStep(host, {
+				systemPrompt: ["sys-v2"],
+				messages: [u1, a1Tool, tr1, a1End, u2, a2Tool, tr2, a2End, u3, a3Tool, tr3, a3End, u4],
+				tools: pingTools,
+			});
+			expect(a4Tool.stopReason).toBe("toolUse");
+			const tc4 = a4Tool.content.find(b => b.type === "toolCall") as { id: string };
+			const tr4 = toolResultMsg(tc4.id, "ping", [{ type: "text", text: "inline-pong" }], false, 8);
+			const a4End = await runStep(host, {
+				systemPrompt: ["sys-v2"],
+				messages: [u1, a1Tool, tr1, a1End, u2, a2Tool, tr2, a2End, u3, a3Tool, tr3, a3End, u4, a4Tool, tr4],
+				tools: pingTools,
+			});
+			expect(a4End.stopReason).toBe("stop");
+			expect((a4End as { providerPayload?: { forkMessageId?: string } }).providerPayload?.forkMessageId).toBeUndefined();
+		} finally {
+			await host.dispose();
+		}
+	});
+
+	test("26. historical per-turn session/fork branches natively via forkMessageId across /fork and same-owner /tree rewind (including shaken prefixes and fail-closed fallback)", async () => {
+		const clock = new VirtualClock();
+		const tmpGeminiDir = await mkdtemp(path.join(tmpdir(), "agy-hist-fork-"));
+		const convDir = path.join(tmpGeminiDir, "antigravity-cli", "conversations");
+		await mkdir(convDir, { recursive: true });
+
+		let promptCount = 0;
+		const { startTransport, transports } = createMockTransportFactory({
+			async onPrompt(transport, call) {
+				promptCount++;
+				await writeFile(path.join(convDir, `${call.sessionId}.db`), "stub-db");
+				if (promptCount === 1) {
+					transport.emitUpdate(call.sessionId, {
+						sessionUpdate: "agent_thought_chunk",
+						messageId: "step-2",
+						content: { type: "text", text: "Calling read" },
+					});
+					transport.emitUpdate(call.sessionId, {
+						sessionUpdate: "tool_call",
+						title: "mcp_omp_read",
+					});
+					await transport.callTool("read", { path: "a.txt" }, call.sessionId);
+					transport.emitUpdate(call.sessionId, {
+						sessionUpdate: "agent_message_chunk",
+						messageId: "step-429",
+						content: { type: "text", text: "Turn 1 complete." },
+					});
+					call.resolve({ stopReason: "end_turn" });
+					return;
+				}
+				const stepId = `step-${promptCount * 2 + 2}`;
+				transport.emitUpdate(call.sessionId, {
+					sessionUpdate: "agent_message_chunk",
+					messageId: stepId,
+					content: { type: "text", text: `Reply #${promptCount}` },
+				});
+				call.resolve({ stopReason: "end_turn" });
+			},
+		});
+
+		const readTools: Context["tools"] = [
+			{
+				name: "read",
+				description: "Read file",
+				parameters: { type: "object", properties: { path: { type: "string" } } } as never,
+			},
+		];
+		const sharedTracker = new ConversationTailTracker();
+		const mainHost = new AgyAcpHost({
+			geminiDir: tmpGeminiDir,
+			startTransport,
+			schedule: clock.schedule,
+			disableAccountWatch: true,
+			conversationTailTracker: sharedTracker,
+		});
+		const forkPaneHost = new AgyAcpHost({
+			geminiDir: tmpGeminiDir,
+			startTransport,
+			schedule: clock.schedule,
+			disableAccountWatch: true,
+			conversationTailTracker: sharedTracker,
+		});
+
+		try {
+			// Turn 1 (with tool call -> turn-end forkMessageId = "step-4")
+			const u1 = userMsg("Read a.txt", 1);
+			const a1Tool = await runStep(
+				mainHost,
+				{ messages: [u1], tools: readTools },
+				{ sessionId: "omp-main" },
+			);
+			const tc1 = a1Tool.content.find(b => b.type === "toolCall") as { id: string };
+			const tr1Full = toolResultMsg(tc1.id, "read", [{ type: "text", text: "line1\nline2\nline3\nline4" }], false, 2);
+			const a1End = await runStep(
+				mainHost,
+				{ messages: [u1, a1Tool, tr1Full], tools: readTools },
+				{ sessionId: "omp-main" },
+			);
+			const origConvId = (a1End as { providerPayload?: { conversationId?: string; forkMessageId?: string } }).providerPayload!.conversationId!;
+			expect((a1End as { providerPayload?: { forkMessageId?: string } }).providerPayload?.forkMessageId).toBe("step-429");
+
+			// Turn 2 advances origConvId past Turn 1
+			const u2 = userMsg("Continue to turn 2", 3);
+			const a2End = await runStep(
+				mainHost,
+				{ messages: [u1, a1Tool, tr1Full, a1End, u2], tools: readTools },
+				{ sessionId: "omp-main" },
+			);
+			expect(a2End.stopReason).toBe("stop");
+			expect((a2End as { providerPayload?: { conversationId?: string } }).providerPayload?.conversationId).toBe(origConvId);
+
+			// Simulate OMP shaking Turn 1's toolResult AND process restart (clearing in-memory tracker so disk ledger is used)
+			const tr1Shaken = toolResultMsg(
+				tc1.id,
+				"read",
+				[{ type: "text", text: "[shaken ~12 tokens]" }],
+				false,
+				2,
+			);
+			sharedTracker.clear();
+
+			// (A) Cross-pane /fork from Turn 1's shaken historical prefix uses native session/fork with forkMessageId="step-4"
+			const uBranchPane = userMsg("Branch in new pane from turn 1", 4);
+			const aPane = await runStep(
+				forkPaneHost,
+				{ messages: [u1, a1Tool, tr1Shaken, a1End, uBranchPane], tools: readTools },
+				{ sessionId: "omp-fork-pane" },
+			);
+			expect(aPane.stopReason).toBe("stop");
+			expect(transports[1]?.newSessionCalls).toHaveLength(0);
+			expect(transports[1]?.forkSessionCalls).toHaveLength(1);
+			expect(transports[1]?.forkSessionCalls[0]?.sessionId).toBe(origConvId);
+			expect(transports[1]?.forkSessionCalls[0]?.forkMessageId).toBe("step-429");
+
+			// (B) Same-owner /tree rewind inside live mainHost back to Turn 1 branches via session/fork(forkMessageId="step-4")
+			// instead of failing sameLiveSession -> cold replay, while keeping origConvId's Turn 2 tail intact!
+			const uTreeRewind = userMsg("Rewind main session to turn 1", 5);
+			const aRewound = await runStep(
+				mainHost,
+				{ messages: [u1, a1Tool, tr1Shaken, a1End, uTreeRewind], tools: readTools },
+				{ sessionId: "omp-main" },
+			);
+			expect(aRewound.stopReason).toBe("stop");
+			const rewoundConvId = (aRewound as { providerPayload?: { conversationId?: string } }).providerPayload?.conversationId;
+			expect(rewoundConvId).toBeDefined();
+			expect(rewoundConvId).not.toBe(origConvId);
+			expect(transports[0]?.forkSessionCalls).toHaveLength(1);
+			expect(transports[0]?.forkSessionCalls[0]?.sessionId).toBe(origConvId);
+			expect(transports[0]?.forkSessionCalls[0]?.forkMessageId).toBe("step-429");
+
+			// (C) Mid-turn toolUse message has NO forkMessageId in the ledger; even if a payload forged forkMessageId onto a1Tool
+			// and toolChoice: "none" allowed trailing toolResults so reconcileConversation selected forgedTool,
+			// resolveForkEligibility rejects it fail-closed and falls back to fresh replay.
+			const forgedPayload = {
+				...(a1Tool as { providerPayload: { digest: string } }).providerPayload,
+				forkMessageId: "step-2",
+			};
+			const forgedTool = {
+				...a1Tool,
+				providerPayload: forgedPayload,
+			} as AssistantMessage;
+			expect(
+				sharedTracker.resolveForkEligibility(origConvId, forgedPayload.digest, {
+					allowParked: true,
+					geminiDir: tmpGeminiDir,
+					forkMessageId: "step-2",
+					prefix: [u1, forgedTool],
+				}),
+			).toBe(false);
+			const midToolHost = new AgyAcpHost({
+				geminiDir: tmpGeminiDir,
+				startTransport,
+				schedule: clock.schedule,
+				disableAccountWatch: true,
+				conversationTailTracker: sharedTracker,
+				ephemeral: true,
+			});
+			const aMidFallback = await runStep(
+				midToolHost,
+				{ messages: [u1, forgedTool, tr1Shaken, userMsg("Interrupt mid-turn", 6)], tools: [] },
+				{ sessionId: "omp-mid-branch", toolChoice: "none" } as SimpleStreamOptions,
+			);
+			expect(aMidFallback.stopReason).toBe("stop");
+			expect(transports[2]?.forkSessionCalls).toHaveLength(0);
+			expect(transports[2]?.newSessionCalls).toHaveLength(1);
+			await midToolHost.dispose();
+
+			// (D) Fail-closed: if agent rejects forkMessageId (even step-429 containing "429"!), host falls back cleanly to cold replay
+			const { startTransport: rejectingTransport, transports: rejectingTransports } = createMockTransportFactory({
+				sessionIdPrefix: "33333333-3333-4333-8333",
+				forkError: new SessionUnavailableError("ACP session/fork rejected historical fork target"),
+				async onPrompt(transport, call) {
+					await writeFile(path.join(convDir, `${call.sessionId}.db`), "stub-db");
+					transport.emitUpdate(call.sessionId, {
+						sessionUpdate: "agent_message_chunk",
+						content: { type: "text", text: "Recovered via fresh replay." },
+					});
+					call.resolve({ stopReason: "end_turn" });
+				},
+			});
+			const fallbackHost = new AgyAcpHost({
+				geminiDir: tmpGeminiDir,
+				startTransport: rejectingTransport,
+				schedule: clock.schedule,
+				disableAccountWatch: true,
+				conversationTailTracker: sharedTracker,
+			});
+			const aRecovered = await runStep(
+				fallbackHost,
+				{ messages: [u1, a1Tool, tr1Shaken, a1End, userMsg("Try rejected forkMessageId", 7)], tools: readTools },
+				{ sessionId: "omp-rejected-fork" },
+			);
+			expect(aRecovered.stopReason).toBe("stop");
+			expect(rejectingTransports[0]?.forkSessionCalls).toHaveLength(1);
+			expect(rejectingTransports[0]?.newSessionCalls).toHaveLength(1);
+			// Cold replay into a fresh `.db` must NOT import old `forkMessageId` ("step-429") onto its collapsed prefix!
+			const freshConvId = (aRecovered as { providerPayload?: { conversationId?: string } }).providerPayload!.conversationId!;
+			expect(
+				sharedTracker.resolveForkEligibility(freshConvId, (a1End as { providerPayload: { digest: string } }).providerPayload.digest, {
+					geminiDir: tmpGeminiDir,
+					forkMessageId: "step-429",
+					prefix: [u1, a1Tool, tr1Shaken, a1End],
+				}),
+			).toBe(false);
+			await fallbackHost.dispose();
+
+			// (E) Confirm origConvId is currently `"historical"`-eligible (and cached in sharedTracker), then delete its persisted ledger
+			// and verify rewinding with `forkMessageId` fails closed even with the warm in-memory tracker cache.
+			const turn1Digest = (a1End as { providerPayload: { digest: string } }).providerPayload.digest;
+			expect(
+				sharedTracker.resolveForkEligibility(origConvId, turn1Digest, {
+					geminiDir: tmpGeminiDir,
+					forkMessageId: "step-429",
+					prefix: [u1, a1Tool, tr1Shaken, a1End],
+				}),
+			).toBe("historical");
+			await rm(path.join(tmpGeminiDir, "antigravity-cli", "omp-synced-ledgers", `${origConvId}.json`), { force: true });
+			expect(
+				sharedTracker.resolveForkEligibility(origConvId, turn1Digest, {
+					geminiDir: tmpGeminiDir,
+					forkMessageId: "step-429",
+					prefix: [u1, a1Tool, tr1Shaken, a1End],
+				}),
+			).toBe(false);
+		} finally {
+			await mainHost.dispose();
+			await forkPaneHost.dispose();
+			await rm(tmpGeminiDir, { recursive: true, force: true });
 		}
 	});
 });

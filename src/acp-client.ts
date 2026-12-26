@@ -93,6 +93,7 @@ export interface AcpSessionParams {
 }
 
 export type ExistingSessionParams = AcpSessionParams & { sessionId: string };
+export type ForkSessionParams = ExistingSessionParams & { forkMessageId?: string };
 
 // Only unavailable sessions/methods justify replacing a conversation with a replay.
 export class SessionUnavailableError extends Error {}
@@ -201,11 +202,14 @@ export class AcpClient {
 		return res;
 	}
 
-	async #openSession(method: "new" | "resume" | "load" | "fork", params: AcpSessionParams & { sessionId?: string }): Promise<AcpSessionInfo> {
+	async #openSession(
+		method: "new" | "resume" | "load" | "fork",
+		params: AcpSessionParams & { sessionId?: string; forkMessageId?: string },
+	): Promise<AcpSessionInfo> {
 		if (method !== "new" && !this.#methods.has(method)) {
 			throw new SessionUnavailableError(`ACP session/${method} is not supported by this agent`);
 		}
-		const { sessionId, cwd, systemPrompt, mcpServers = [], additionalDirectories } = params;
+		const { sessionId, cwd, systemPrompt, mcpServers = [], additionalDirectories, forkMessageId } = params;
 		if (systemPrompt && !this.#appendSystemPrompt) {
 			if (method === "fork") throw new SessionUnavailableError("ACP session/fork cannot apply OMP instructions");
 			throw new Error("ACP agent does not support systemPrompt.append; cannot apply OMP instructions");
@@ -221,6 +225,11 @@ export class AcpClient {
 			if (mcpServers.length) {
 				antigravityMeta.eagerMcpServers = mcpServers.map(s => s.name);
 			}
+			const meta: Record<string, unknown> = {};
+			if (Object.keys(antigravityMeta).length) meta.antigravity = antigravityMeta;
+			if (method === "fork" && typeof forkMessageId === "string" && forkMessageId.length > 0) {
+				meta.jetbrains = { air: { fork: { messageId: forkMessageId } } };
+			}
 			res = await this.request(`session/${method}`, {
 				cwd, mcpServers,
 				...(sessionId !== undefined ? { sessionId } : {}),
@@ -228,12 +237,15 @@ export class AcpClient {
 				...(!systemPrompt || this.#appendSystemPrompt !== "standard"
 					? {}
 					: { systemPrompt: { mode: "append", content: [{ type: "text", text: systemPrompt }] } }),
-				...(Object.keys(antigravityMeta).length ? { _meta: { antigravity: antigravityMeta } } : {}),
+				...(Object.keys(meta).length ? { _meta: meta } : {}),
 			});
 		} catch (error) {
 			if (method !== "new" && isPlainObject(error) && error.code === -32601) {
 				this.#methods.delete(method);
 				if (method === "resume" && this.#methods.has("load")) return this.#openSession("load", params);
+			}
+			if (method === "fork" && forkMessageId && isPlainObject(error) && error.code === -32602) {
+				throw new SessionUnavailableError("ACP session/fork rejected historical fork target");
 			}
 			throw error;
 		}
@@ -256,7 +268,7 @@ export class AcpClient {
 		return this.#openSession("load", params);
 	}
 
-	forkSession(params: ExistingSessionParams): Promise<AcpSessionInfo> {
+	forkSession(params: ForkSessionParams): Promise<AcpSessionInfo> {
 		return this.#openSession("fork", params);
 	}
 

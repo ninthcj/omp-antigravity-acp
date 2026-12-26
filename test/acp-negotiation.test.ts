@@ -9,6 +9,7 @@ function peer(
 	agentCapabilities: Record<string, unknown>,
 	resumeError?: { code: number; message: string; data?: unknown },
 	options?: ConstructorParameters<typeof AcpClient>[3],
+	forkError?: { code: number; message: string; data?: unknown },
 ) {
 	const handshake = { protocolVersion: 1, agentInfo: { name: "Antigravity ACP Server" }, agentCapabilities };
 	const calls: Array<{ method: string; params: Record<string, unknown> }> = [];
@@ -24,7 +25,15 @@ function peer(
 				calls.push({ method, params });
 				const result = method === "initialize" ? handshake
 					: method === "session/new" || method === "session/fork" ? { sessionId: "created" } : {};
-				const reply = method === "session/resume" && resumeError ? { error: resumeError } : { result };
+				const hasJetbrainsFork =
+					method === "session/fork" &&
+					Boolean((params as { _meta?: { jetbrains?: unknown } })?._meta?.jetbrains);
+				const reply =
+					method === "session/resume" && resumeError
+						? { error: resumeError }
+						: hasJetbrainsFork && forkError
+							? { error: forkError }
+							: { result };
 				output.enqueue(new TextEncoder().encode(`${JSON.stringify({ jsonrpc: "2.0", id, ...reply })}\n`));
 				return line.length;
 			},
@@ -227,4 +236,48 @@ test("advertised session methods preserve append metadata, HTTP MCP, workspace r
 		{ method: "session/prompt", params: image },
 		{ method: "session/close", params: { sessionId: session.sessionId } },
 	]);
+});
+
+test("forkSession forwards _meta.jetbrains.air.fork alongside antigravity _meta and converts -32602 without disabling tail fork", async () => {
+	using p = peer(
+		{
+			sessionCapabilities: { fork: {}, additionalDirectories: {} },
+			mcpCapabilities: { http: true },
+			_meta: { antigravity: { systemPrompt: { append: true } } },
+		},
+		undefined,
+		undefined,
+		{ code: -32602, message: "invalid_argument: conversation has no step 999 to fork at" },
+	);
+	await p.client.initialize();
+	const mcpServers = [{ type: "http" as const, name: "omp", url: "http://localhost/mcp", headers: [] }];
+	await expect(
+		p.client.forkSession({
+			...session,
+			mcpServers,
+			systemPrompt: "Sys",
+			forkMessageId: "step-999",
+		}),
+	).rejects.toBeInstanceOf(SessionUnavailableError);
+	expect(p.calls[1]).toEqual({
+		method: "session/fork",
+		params: {
+			...session,
+			mcpServers,
+			_meta: {
+				antigravity: {
+					systemPrompt: { append: "Sys" },
+					eagerMcpServers: ["omp"],
+				},
+				jetbrains: {
+					air: {
+						fork: { messageId: "step-999" },
+					},
+				},
+			},
+		},
+	});
+	// Tail fork remains usable after a rejected historical forkMessageId.
+	const tailFork = await p.client.forkSession({ ...session, mcpServers });
+	expect(tailFork.sessionId).toBe("created");
 });

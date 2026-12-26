@@ -18,6 +18,7 @@ import {
 	type AcpConfigOption,
 	type AcpSessionParams,
 	type ExistingSessionParams,
+	type ForkSessionParams,
 	SessionUnavailableError,
 	type AcpMcpHttpServer,
 	type AcpPromptResponse,
@@ -60,8 +61,10 @@ import {
 	assertPromptBudget,
 	buildReplayPromptBlocks,
 	coalescePromptBlocks,
+	computeTranscriptDigest,
 	contentToPromptBlocks,
 	DEFAULT_MAX_REPLAY_BYTES,
+	entryMatchesMessage,
 	messageToPromptBlocks,
 	PROVIDER_PAYLOAD_TYPE,
 	reconcileConversation,
@@ -128,7 +131,7 @@ export interface AcpClientLike {
 	newSession(params: AcpSessionParams): Promise<AcpSessionInfo>;
 	resumeSession?(params: ExistingSessionParams): Promise<AcpSessionInfo>;
 	loadSession(params: ExistingSessionParams): Promise<AcpSessionInfo>;
-	forkSession?(params: ExistingSessionParams): Promise<AcpSessionInfo>;
+	forkSession?(params: ForkSessionParams): Promise<AcpSessionInfo>;
 	closeSession(params: { sessionId: string }): Promise<void>;
 	setConfigOption(params: {
 		sessionId: string;
@@ -310,21 +313,28 @@ export class ConversationTailTracker {
 	}
 
 	/**
-	 * Returns true if `conversationId` can safely be forked at `digest`:
-	 * - Unknown to this process (e.g. persisted from a previous process before restart) -> verified against persisted ledger if present, otherwise true.
-	 * - Known and cleanly committed at this exact `digest` -> true.
-	 * - Known and parked mid-tool at this exact `digest` when `allowParked` is true -> true.
-	 * - Known and currently streaming in-flight, dirty, or at a different digest -> false.
+	 * Resolves whether `conversationId` can safely be resumed or forked at `digest`:
+	 * - `"unknown"`: Unknown to both in-memory tracker and persisted ledger.
+	 * - `"tail"`: Cleanly committed (or parked when `allowParked`) at this exact tail `digest`.
+	 * - `"historical"`: Cleanly committed (or parked when `allowParked`) at a later turn, and
+	 *   `forkMessageId` + `prefix` match a verified turn-ending historical prefix of the ledger.
+	 * - `false`: In-flight, dirty, or mismatched digest without a verified historical fork anchor.
 	 */
-	canForkAt(
+	resolveForkEligibility(
 		conversationId: string,
 		digest: string,
-		options?: { allowParked?: boolean; geminiDir?: string },
-	): boolean {
+		options?: {
+			allowParked?: boolean;
+			geminiDir?: string;
+			forkMessageId?: string;
+			prefix?: readonly Message[];
+		},
+	): "tail" | "historical" | "unknown" | false {
 		const entry = this.#entries.get(conversationId);
 		if (entry && (entry.state === "inflight" || entry.state === "dirty") && entry.local) {
 			return false;
 		}
+		let tail: { state: "committed" | "parked"; digest: string; synced?: SyncedHistoryState } | undefined;
 		if (options?.geminiDir) {
 			const persisted = loadPersistedSyncedLedger(options.geminiDir, conversationId);
 			if (persisted) {
@@ -333,29 +343,69 @@ export class ConversationTailTracker {
 					this.#set(conversationId, { state: persisted.state, local: false });
 					return false;
 				}
-				if (!entry || entry.state !== persisted.state || entry.digest !== persisted.digest) {
+				if (!entry || entry.state !== persisted.state || entry.digest !== persisted.digest || !entry.synced) {
 					this.#storeTail(conversationId, persisted.state, persisted.digest, persisted.synced);
 				}
-				if (persisted.state === "committed") return persisted.digest === digest;
-				if (options.allowParked && persisted.state === "parked") return persisted.digest === digest;
+				tail = { state: persisted.state, digest: persisted.digest, synced: persisted.synced };
+			} else if (options.forkMessageId && resolveConversationDbPath(options.geminiDir, conversationId)) {
+				// Any real `.db` conversation that ever emitted `forkMessageId` also persisted a ledger;
+				// if that ledger was deleted or evicted, fail closed even if a stale in-memory entry exists.
+				this.#entries.delete(conversationId);
+				this.#dropSyncedRef(conversationId);
 				return false;
 			}
 		}
-		if (!entry) return true;
-		if (entry.state === "committed") return entry.digest === digest;
-		if (options?.allowParked && entry.state === "parked") return entry.digest === digest;
-		return false;
+		if (!tail) {
+			if (!entry) return "unknown";
+			if (entry.state === "inflight" || entry.state === "dirty") return false;
+			tail = entry;
+		}
+		const stateAllowed = tail.state === "committed" || (Boolean(options?.allowParked) && tail.state === "parked");
+		if (!stateAllowed) return false;
+		if (tail.digest === digest) return "tail";
+
+		const forkMessageId = options?.forkMessageId;
+		const prefix = options?.prefix;
+		if (!forkMessageId || !prefix || prefix.length === 0 || !tail.synced) return false;
+		if (prefix.length >= tail.synced.entries.length) return false;
+		const anchor = tail.synced.entries[prefix.length - 1];
+		if (!anchor || anchor.forkMessageId !== forkMessageId) {
+			return false;
+		}
+		for (let i = 0; i < prefix.length; i++) {
+			if (!entryMatchesMessage(tail.synced.entries[i]!, prefix[i]!)) return false;
+		}
+		return "historical";
+	}
+
+	canForkAt(
+		conversationId: string,
+		digest: string,
+		options?: {
+			allowParked?: boolean;
+			geminiDir?: string;
+			forkMessageId?: string;
+			prefix?: readonly Message[];
+		},
+	): boolean {
+		return this.resolveForkEligibility(conversationId, digest, options) !== false;
 	}
 
 	getCommittedSynced(
 		conversationId: string,
 		digest: string,
-		options?: { allowParked?: boolean; geminiDir?: string },
+		options?: {
+			allowParked?: boolean;
+			geminiDir?: string;
+			forkMessageId?: string;
+			prefixLength?: number;
+		},
 	): SyncedHistoryState | undefined {
 		const entry = this.#entries.get(conversationId);
 		if (entry && (entry.state === "inflight" || entry.state === "dirty") && entry.local) {
 			return undefined;
 		}
+		let tail: { state: "committed" | "parked"; digest: string; synced?: SyncedHistoryState } | undefined;
 		if (options?.geminiDir) {
 			const persisted = loadPersistedSyncedLedger(options.geminiDir, conversationId);
 			if (persisted) {
@@ -367,16 +417,35 @@ export class ConversationTailTracker {
 				if (!entry || entry.state !== persisted.state || entry.digest !== persisted.digest || !entry.synced) {
 					this.#storeTail(conversationId, persisted.state, persisted.digest, persisted.synced);
 				}
-				if (persisted.digest !== digest) return undefined;
-				if (persisted.state === "committed") return persisted.synced;
-				if (options.allowParked && persisted.state === "parked") return persisted.synced;
-				return undefined;
+				tail = { state: persisted.state, digest: persisted.digest, synced: persisted.synced };
 			}
 		}
-		if (!entry) return undefined;
+		if (!tail) {
+			if (!entry || entry.state === "inflight" || entry.state === "dirty") return undefined;
+			tail = entry;
+		}
 		const eligible =
-			entry.state === "committed" || (Boolean(options?.allowParked) && entry.state === "parked");
-		return eligible && entry.digest === digest ? entry.synced : undefined;
+			tail.state === "committed" || (Boolean(options?.allowParked) && tail.state === "parked");
+		if (!eligible || !tail.synced) return undefined;
+		if (tail.digest === digest) return tail.synced;
+		const prefixLength = options?.prefixLength;
+		if (
+			options?.forkMessageId &&
+			prefixLength !== undefined &&
+			prefixLength > 0 &&
+			prefixLength < tail.synced.entries.length
+		) {
+			const anchor = tail.synced.entries[prefixLength - 1];
+			if (!anchor || anchor.forkMessageId !== options.forkMessageId) {
+				return undefined;
+			}
+			return {
+				entries: tail.synced.entries.slice(0, prefixLength),
+				pendingToolCallIds: [],
+				digest,
+			};
+		}
+		return undefined;
 	}
 
 	describeState(conversationId: string, digest: string): string {
@@ -429,6 +498,14 @@ interface ActiveSession {
 	unreported?: AcpPromptResponse["usage"];
 }
 
+interface PromptAccountedUsage {
+	inputTokens: number;
+	outputTokens: number;
+	cachedReadTokens: number;
+	cachedWriteTokens: number;
+	thoughtTokens: number;
+}
+
 interface ActivePrompt {
 	conversationId: string;
 	modelId: string;
@@ -436,6 +513,9 @@ interface ActivePrompt {
 	stopped: PromiseWithResolvers<never>;
 	cancelling: boolean;
 	cancellation?: Promise<void>;
+	accountedUsage?: PromptAccountedUsage;
+	lastStepInputSide?: number;
+	lastMessageId?: string;
 }
 
 interface ParkedToolCall {
@@ -1128,6 +1208,7 @@ export class AgyAcpHost {
 	#loadingToken: symbol | undefined;
 	#idleTimer: ScheduledTimer | undefined;
 	#lastUsedContextTokens?: number;
+	#stepMeasuredContextTokens?: number;
 	#bufferedWarning: BufferedWarning | undefined;
 	// ACP updates are keyed by ID. MCP carries a tool name, not the ACP ID; each announcement authorizes at most one call.
 	readonly #announcements = new Map<string | symbol, string | null>();
@@ -1298,9 +1379,18 @@ export class AgyAcpHost {
 			const allowParkedFork = toolChoice === "none";
 			const diagnosticFork = this.#ephemeral || allowParkedFork;
 			let forkSkipReason: string | undefined;
-			const forkCheckOpts = { allowParked: allowParkedFork, geminiDir: this.#geminiDir };
-			const lookupCommittedSynced = (convId: string, digest: string) =>
-				this.#conversationTailTracker.getCommittedSynced(convId, digest, forkCheckOpts);
+			const baseForkCheckOpts = { allowParked: allowParkedFork, geminiDir: this.#geminiDir };
+			const lookupCommittedSynced = (
+				convId: string,
+				digest: string,
+				forkMessageId?: string,
+				prefixLength?: number,
+			) =>
+				this.#conversationTailTracker.getCommittedSynced(convId, digest, {
+					...baseForkCheckOpts,
+					forkMessageId,
+					prefixLength,
+				});
 			const reconcileOpts = {
 				...(allowParkedFork ? { allowTrailingToolResults: true } : {}),
 				...(diagnosticFork ? { onFallback: (reason: string) => { forkSkipReason = reason; } } : {}),
@@ -1351,11 +1441,45 @@ export class AgyAcpHost {
 				plan = reconcileConversation(context.messages, undefined, lookupCommittedSynced, reconcileOpts);
 			}
 			let shouldForkSession = false;
+			let forkMessageIdToUse: string | undefined;
+			const buildPlanForkOpts = (
+				candidate: Extract<typeof plan, { kind: "resume_session" }>,
+				allowParked: boolean,
+			) => ({
+				allowParked,
+				geminiDir: this.#geminiDir,
+				forkMessageId: candidate.forkMessageId,
+				prefix:
+					candidate.prefixLength !== undefined
+						? context.messages.slice(0, candidate.prefixLength)
+						: undefined,
+			});
 			if (plan.kind === "resume_session") {
+				const differentOwner =
+					plan.ownerSessionId !== undefined &&
+					requestSessionId !== undefined &&
+					plan.ownerSessionId !== requestSessionId;
+				const legacySideOrParent =
+					plan.ownerSessionId === undefined &&
+					(parentSessionId !== undefined ||
+						(typeof requestSessionId === "string" && requestSessionId.includes(":side:")));
+				const baseShouldFork =
+					this.#ephemeral || toolChoice === "none" || differentOwner || legacySideOrParent;
+				const preEligibility = this.#conversationTailTracker.resolveForkEligibility(
+					plan.conversationId,
+					plan.digest,
+					buildPlanForkOpts(plan, baseShouldFork ? allowParkedFork : false),
+				);
 				const hardReasons: string[] = [];
 				if (credentialChanged) hardReasons.push("credentialChanged");
 				if (this.#poisonedSessionIds.has(plan.conversationId)) hardReasons.push("poisoned");
-				if (this.#synced !== undefined && this.#session?.id === plan.conversationId) hardReasons.push("sameLiveSession");
+				if (
+					this.#synced !== undefined &&
+					this.#session?.id === plan.conversationId &&
+					preEligibility !== "historical"
+				) {
+					hardReasons.push("sameLiveSession");
+				}
 				if (
 					plan.accountHash !== undefined &&
 					currentAccountHash !== undefined &&
@@ -1366,26 +1490,15 @@ export class AgyAcpHost {
 				if (hardReasons.length > 0) {
 					if (diagnosticFork) forkSkipReason = `hard_disqualified(${hardReasons.join(",")})`;
 					plan = { kind: "fresh", replay: [...context.messages] };
+				} else if (!preEligibility) {
+					if (diagnosticFork) {
+						forkSkipReason = `canForkAt_false(${this.#conversationTailTracker.describeState(plan.conversationId, plan.digest)},allowParked=${allowParkedFork})`;
+					}
+					plan = { kind: "fresh", replay: [...context.messages] };
 				} else {
-					const differentOwner =
-						plan.ownerSessionId !== undefined &&
-						requestSessionId !== undefined &&
-						plan.ownerSessionId !== requestSessionId;
-					const legacySideOrParent =
-						plan.ownerSessionId === undefined &&
-						(parentSessionId !== undefined ||
-							(typeof requestSessionId === "string" && requestSessionId.includes(":side:")));
-					shouldForkSession =
-						this.#ephemeral || toolChoice === "none" || differentOwner || legacySideOrParent;
-					const requiredTailOpts = shouldForkSession
-						? forkCheckOpts
-						: { allowParked: false, geminiDir: this.#geminiDir };
-					if (!this.#conversationTailTracker.canForkAt(plan.conversationId, plan.digest, requiredTailOpts)) {
-						if (diagnosticFork) {
-							forkSkipReason = `canForkAt_false(${this.#conversationTailTracker.describeState(plan.conversationId, plan.digest)},allowParked=${allowParkedFork})`;
-						}
-						plan = { kind: "fresh", replay: [...context.messages] };
-						shouldForkSession = false;
+					shouldForkSession = baseShouldFork || preEligibility === "historical";
+					if (preEligibility === "historical") {
+						forkMessageIdToUse = plan.forkMessageId;
 					}
 				}
 			}
@@ -1440,8 +1553,13 @@ export class AgyAcpHost {
 			}
 			if (plan.kind === "resume" && this.#synced && !cowShakenSessionId) {
 				req.preserveDbBaselineFrom = this.#synced;
-			} else if (plan.kind === "resume_session" && !shouldForkSession && !this.#ephemeral && !cowShakenSessionId) {
-				req.preserveDbBaselineFrom = lookupCommittedSynced(plan.conversationId, plan.digest);
+			} else if (plan.kind === "resume_session" && !this.#ephemeral && !cowShakenSessionId) {
+				req.preserveDbBaselineFrom = lookupCommittedSynced(
+					plan.conversationId,
+					plan.digest,
+					plan.forkMessageId,
+					plan.prefixLength,
+				);
 			}
 
 			let sessionIdToLoad: string | undefined;
@@ -1455,19 +1573,27 @@ export class AgyAcpHost {
 					sessionIdToLoad = session.id;
 				}
 			} else if (plan.kind === "resume_session") {
-				const requiredTailOpts = shouldForkSession
-					? forkCheckOpts
-					: { allowParked: false, geminiDir: this.#geminiDir };
-				if (!this.#conversationTailTracker.canForkAt(plan.conversationId, plan.digest, requiredTailOpts)) {
+				const eligibility = this.#conversationTailTracker.resolveForkEligibility(
+					plan.conversationId,
+					plan.digest,
+					buildPlanForkOpts(plan, shouldForkSession ? allowParkedFork : false),
+				);
+				if (!eligibility) {
 					if (diagnosticFork) {
 						forkSkipReason = `canForkAt_false(${this.#conversationTailTracker.describeState(plan.conversationId, plan.digest)},allowParked=${allowParkedFork})`;
 					}
 					req.preserveDbBaselineFrom = undefined;
 					plan = { kind: "fresh", replay: [...context.messages] };
-				} else if (shouldForkSession) {
-					sessionIdToFork = plan.conversationId;
 				} else {
-					sessionIdToLoad = plan.conversationId;
+					if (eligibility === "historical") {
+						shouldForkSession = true;
+						forkMessageIdToUse = plan.forkMessageId;
+					}
+					if (shouldForkSession) {
+						sessionIdToFork = plan.conversationId;
+					} else {
+						sessionIdToLoad = plan.conversationId;
+					}
 				}
 			}
 
@@ -1477,19 +1603,32 @@ export class AgyAcpHost {
 					if (cowShakenSessionId) {
 						await this.#awaitSetup(this.#closeCurrentSession());
 					}
-					await this.#awaitSetup(this.#attachSession(attachId, sessionIdToFork ? "fork" : "resume", systemPrompt, cwd));
-					const postAttachOpts = sessionIdToFork
-						? forkCheckOpts
-						: { allowParked: false, geminiDir: this.#geminiDir };
-					if (
-						plan.kind === "resume_session" &&
-						!this.#conversationTailTracker.canForkAt(attachId, plan.digest, postAttachOpts)
-					) {
-						if (diagnosticFork) {
-							forkSkipReason = `canForkAt_post_attach(${this.#conversationTailTracker.describeState(attachId, plan.digest)},allowParked=${allowParkedFork})`;
+					await this.#awaitSetup(
+						this.#attachSession(
+							attachId,
+							sessionIdToFork ? "fork" : "resume",
+							systemPrompt,
+							cwd,
+							sessionIdToFork ? forkMessageIdToUse : undefined,
+						),
+					);
+					if (plan.kind === "resume_session") {
+						const postEligibility = this.#conversationTailTracker.resolveForkEligibility(
+							attachId,
+							plan.digest,
+							buildPlanForkOpts(plan, sessionIdToFork ? allowParkedFork : false),
+						);
+						const anchoredHistoricalFork = Boolean(sessionIdToFork && forkMessageIdToUse);
+						const postValid = anchoredHistoricalFork
+							? postEligibility === "historical"
+							: postEligibility === "tail" || postEligibility === "unknown";
+						if (!postValid) {
+							if (diagnosticFork) {
+								forkSkipReason = `canForkAt_post_attach(${this.#conversationTailTracker.describeState(attachId, plan.digest)},allowParked=${allowParkedFork})`;
+							}
+							req.preserveDbBaselineFrom = undefined;
+							plan = { kind: "fresh", replay: [...context.messages] };
 						}
-						req.preserveDbBaselineFrom = undefined;
-						plan = { kind: "fresh", replay: [...context.messages] };
 					}
 				} catch (error) {
 					if (cowShakenSessionId) {
@@ -1497,7 +1636,14 @@ export class AgyAcpHost {
 						cowShakenSessionId = undefined;
 					}
 					req.preserveDbBaselineFrom = undefined;
-					if (req.controller.signal.aborted || !this.#transport || !unavailableSession(error) || isQuotaOrAuthError(error)) throw error;
+					if (
+						req.controller.signal.aborted ||
+						!this.#transport ||
+						!unavailableSession(error) ||
+						(!(error instanceof SessionUnavailableError) && isQuotaOrAuthError(error))
+					) {
+						throw error;
+					}
 					if (diagnosticFork) {
 						forkSkipReason = "attach_unavailable";
 					}
@@ -1816,20 +1962,34 @@ export class AgyAcpHost {
 		}
 	}
 
-	async #attachSession(sessionId: string, mode: "resume" | "fork", systemPrompt: string, cwd: string): Promise<void> {
+	async #attachSession(
+		sessionId: string,
+		mode: "resume" | "fork",
+		systemPrompt: string,
+		cwd: string,
+		forkMessageId?: string,
+	): Promise<void> {
 		const transport = this.#requireTransport();
 		const { client, mcpServers, additionalDirectories } = transport.transport;
 		const req = this.#activeRequest;
 		const token = Symbol(mode);
 		this.#loadingToken = token;
 		try {
-			const params = { sessionId, cwd, systemPrompt: systemPrompt || undefined, mcpServers, additionalDirectories };
+			const params = {
+				sessionId,
+				cwd,
+				systemPrompt: systemPrompt || undefined,
+				mcpServers,
+				additionalDirectories,
+			};
 			let info: AcpSessionInfo;
 			if (mode === "fork") {
 				if (!client.forkSession) throw new SessionUnavailableError("ACP transport does not support session/fork");
 				await this.#closeCurrentSession();
 				req?.controller.signal.throwIfAborted();
-				info = await client.forkSession(params);
+				info = await client.forkSession(
+					forkMessageId ? { ...params, forkMessageId } : params,
+				);
 				if (!info.sessionId || info.sessionId === sessionId) {
 					throw new SessionUnavailableError("ACP session/fork did not return a distinct sessionId");
 				}
@@ -1864,8 +2024,17 @@ export class AgyAcpHost {
 		if (!prev) return next;
 		const limit = Math.min(prev.entries.length, next.entries.length);
 		for (let i = 0; i < limit; i++) {
-			const prevTool = prev.entries[i]?.toolResult;
-			const nextTool = next.entries[i]?.toolResult;
+			const prevEntry = prev.entries[i];
+			const nextEntry = next.entries[i];
+			if (prevEntry && nextEntry) {
+				if (prevEntry.forkMessageId) {
+					nextEntry.forkMessageId = prevEntry.forkMessageId;
+				} else {
+					delete nextEntry.forkMessageId;
+				}
+			}
+			const prevTool = prevEntry?.toolResult;
+			const nextTool = nextEntry?.toolResult;
 			if (prevTool && nextTool && prevTool.id === nextTool.id && prevTool.textBytes !== undefined && prevTool.textSha256) {
 				nextTool.textBytes = prevTool.textBytes;
 				nextTool.textSha256 = prevTool.textSha256;
@@ -1877,6 +2046,7 @@ export class AgyAcpHost {
 	#adoptSession(info: AcpSessionInfo, systemKey: string): void {
 		this.#session = { id: info.sessionId, systemKey, loaded: true, config: new AgySessionConfig(info.configOptions) };
 		this.#lastUsedContextTokens = undefined;
+		this.#stepMeasuredContextTokens = undefined;
 	}
 
 	async #applyModelConfig(model: Model<Api>, reasoning: string | null | undefined): Promise<void> {
@@ -1906,6 +2076,7 @@ export class AgyAcpHost {
 		};
 		prompt.stopped.promise.catch(() => undefined);
 		this.#bufferedWarning = undefined;
+		this.#stepMeasuredContextTokens = undefined;
 		this.#announcements.clear();
 		this.#activePrompt = prompt;
 		this.#promptsInFlight.add(prompt);
@@ -1917,16 +2088,7 @@ export class AgyAcpHost {
 					if (!this.#promptsInFlight.delete(prompt)) return;
 					// Steering and deadline cancellation can settle an older, already superseded prompt.
 					if (res.usage && this.#session === session && session.model === prompt.modelId) {
-						const prev = session.unreported;
-						const u = usageCounters(res.usage);
-						if (this.#activePrompt === prompt && u.used !== undefined) this.#lastUsedContextTokens = u.used;
-						session.unreported = {
-							inputTokens: (prev?.inputTokens ?? 0) + (u.input ?? 0),
-							outputTokens: (prev?.outputTokens ?? 0) + (u.output ?? 0),
-							cachedReadTokens: (prev?.cachedReadTokens ?? 0) + (u.cacheRead ?? 0),
-							cachedWriteTokens: (prev?.cachedWriteTokens ?? 0) + (u.cacheWrite ?? 0),
-							thoughtTokens: (prev?.thoughtTokens ?? 0) + (u.thought ?? 0),
-						};
+						this.#recordPromptCumulativeUsage(session, prompt, res.usage);
 					}
 					this.#onPromptComplete(prompt, res);
 				},
@@ -1948,16 +2110,95 @@ export class AgyAcpHost {
 		}
 	}
 
-	#settleUsage(writer: StepWriter, current?: AcpPromptResponse["usage"]) {
+	#recordPromptCumulativeUsage(
+		session: ActiveSession,
+		prompt: ActivePrompt,
+		rawUsage: AcpPromptResponse["usage"] | Record<string, unknown> | undefined,
+	): void {
+		if (!rawUsage || typeof rawUsage !== "object") return;
+		const u = usageCounters(rawUsage as Record<string, unknown>);
+		if (this.#activePrompt === prompt && !prompt.cancelling && u.used !== undefined) {
+			this.#lastUsedContextTokens = u.used;
+			this.#stepMeasuredContextTokens = u.used;
+		}
+		const hasAnyCounter =
+			u.input !== undefined ||
+			u.output !== undefined ||
+			u.cacheRead !== undefined ||
+			u.cacheWrite !== undefined ||
+			u.thought !== undefined;
+		if (!hasAnyCounter) return;
+
+		const acc = (prompt.accountedUsage ??= {
+			inputTokens: 0,
+			outputTokens: 0,
+			cachedReadTokens: 0,
+			cachedWriteTokens: 0,
+			thoughtTokens: 0,
+		});
+		const nextInput = u.input !== undefined ? Math.max(acc.inputTokens, u.input) : acc.inputTokens;
+		const nextOutput = u.output !== undefined ? Math.max(acc.outputTokens, u.output) : acc.outputTokens;
+		const nextCacheRead =
+			u.cacheRead !== undefined ? Math.max(acc.cachedReadTokens, u.cacheRead) : acc.cachedReadTokens;
+		const nextCacheWrite =
+			u.cacheWrite !== undefined ? Math.max(acc.cachedWriteTokens, u.cacheWrite) : acc.cachedWriteTokens;
+		const nextThought =
+			u.thought !== undefined ? Math.max(acc.thoughtTokens, u.thought) : acc.thoughtTokens;
+
+		const dInput = nextInput - acc.inputTokens;
+		const dOutput = nextOutput - acc.outputTokens;
+		const dCacheRead = nextCacheRead - acc.cachedReadTokens;
+		const dCacheWrite = nextCacheWrite - acc.cachedWriteTokens;
+		const dThought = nextThought - acc.thoughtTokens;
+
+		acc.inputTokens = nextInput;
+		acc.outputTokens = nextOutput;
+		acc.cachedReadTokens = nextCacheRead;
+		acc.cachedWriteTokens = nextCacheWrite;
+		acc.thoughtTokens = nextThought;
+
+		const stepInputSide = dInput + dCacheRead + dCacheWrite;
+		if (stepInputSide > 0) {
+			prompt.lastStepInputSide = (prompt.lastStepInputSide ?? 0) + stepInputSide;
+		}
+
+		if (
+			dInput === 0 &&
+			dOutput === 0 &&
+			dCacheRead === 0 &&
+			dCacheWrite === 0 &&
+			dThought === 0 &&
+			session.unreported
+		) {
+			return;
+		}
+		const prev = session.unreported;
+		session.unreported = {
+			inputTokens: (prev?.inputTokens ?? 0) + dInput,
+			outputTokens: (prev?.outputTokens ?? 0) + dOutput,
+			cachedReadTokens: (prev?.cachedReadTokens ?? 0) + dCacheRead,
+			cachedWriteTokens: (prev?.cachedWriteTokens ?? 0) + dCacheWrite,
+			thoughtTokens: (prev?.thoughtTokens ?? 0) + dThought,
+		};
+	}
+
+	#settleUsage(writer: StepWriter, current?: AcpPromptResponse["usage"], prompt?: ActivePrompt) {
 		const session = this.#session;
 		if (!session || writer.done || writer.output.model !== session.model) return;
 		const usage = session.unreported;
 		session.unreported = undefined;
-		// Occupancy belongs to the current context, never to the sum of several billable prompts.
-		const latest = current && usageCounters(current);
-		const used = this.#lastUsedContextTokens ?? (latest
-			? (latest.input ?? 0) + (latest.cacheRead ?? 0) + (latest.cacheWrite ?? 0)
-			: undefined);
+		// Occupancy belongs to the current step's context, never to stale steps or the sum of several prompts.
+		const stepEst = prompt?.lastStepInputSide;
+		const stepMeasured = this.#stepMeasuredContextTokens;
+		this.#stepMeasuredContextTokens = undefined;
+		if (prompt) prompt.lastStepInputSide = undefined;
+		const used =
+			stepMeasured !== undefined && (stepMeasured > 0 || !stepEst)
+				? stepMeasured
+				: (stepEst ?? this.#lastUsedContextTokens ?? (current ? 0 : undefined));
+		if (used !== undefined && used > 0) {
+			this.#lastUsedContextTokens = used;
+		}
 		if (usage || used !== undefined) writer.applyUsage({ ...usage, used: used ?? 0 });
 	}
 
@@ -2136,7 +2377,8 @@ export class AgyAcpHost {
 		this.#parked = { calls, state: "parked" };
 		this.#flushWarningBuffer(req.writer);
 		for (const item of calls) req.writer.toolCall(item.call);
-		this.#settleUsage(req.writer);
+		this.#settleUsage(req.writer, undefined, this.#activePrompt);
+		if (this.#activePrompt) this.#activePrompt.lastMessageId = undefined;
 		const snapshot = this.#preserveToolBaselines(
 			snapshotSyncedHistory([...req.messages, req.writer.output], calls.map(item => item.call.id), !this.#ephemeral),
 			req.preserveDbBaselineFrom,
@@ -2230,11 +2472,37 @@ export class AgyAcpHost {
 				return;
 			case "compaction_summary_chunk":
 				return;
-			case "usage_update":
-				if (typeof update.used === "number" && Number.isFinite(update.used) && update.used >= 0) {
+			case "usage_update": {
+				const activePrompt = this.#activePrompt;
+				// Only attribute step occupancy and streaming turnUsage when an unambiguous single active prompt is running.
+				const singleActivePrompt =
+					Boolean(activePrompt && !activePrompt.cancelling && this.#promptsInFlight.size === 1);
+				if (
+					singleActivePrompt &&
+					typeof update.used === "number" &&
+					Number.isFinite(update.used) &&
+					update.used >= 0
+				) {
 					this.#lastUsedContextTokens = update.used;
+					this.#stepMeasuredContextTokens = update.used;
+				}
+				const turnUsage =
+					isPlainObject(update._meta) &&
+					isPlainObject(update._meta.antigravity) &&
+					isPlainObject(update._meta.antigravity.turnUsage)
+						? update._meta.antigravity.turnUsage
+						: undefined;
+				if (
+					turnUsage &&
+					singleActivePrompt &&
+					activePrompt &&
+					this.#promptsInFlight.has(activePrompt) &&
+					this.#session.model === activePrompt.modelId
+				) {
+					this.#recordPromptCumulativeUsage(this.#session, activePrompt, turnUsage);
 				}
 				return;
+			}
 		}
 		if (!this.#activePrompt || this.#activePrompt.cancelling) return;
 		const writer = this.#activeRequest?.aborted ? undefined : this.#activeRequest?.writer;
@@ -2242,6 +2510,9 @@ export class AgyAcpHost {
 		switch (update.sessionUpdate) {
 			case "agent_message_chunk":
 			case "agent_thought_chunk": {
+				if (typeof update.messageId === "string" && update.messageId.length > 0) {
+					this.#activePrompt.lastMessageId = update.messageId;
+				}
 				const content = isPlainObject(update.content) ? update.content : undefined;
 				if (!content || content.type !== "text" || typeof content.text !== "string") return;
 				this.#handleStreamChunk(
@@ -2327,7 +2598,7 @@ export class AgyAcpHost {
 			this.#fail(new Error("Antigravity CLI ended a turn while a tool was still parked"));
 			return;
 		}
-		this.#settleUsage(req.writer, res.usage);
+		this.#settleUsage(req.writer, res.usage, prompt);
 		if (res.stopReason !== "end_turn" && res.stopReason !== "max_tokens") {
 			const reason = res.stopReason === "refusal" ? "refusal: the agent did not retain this turn"
 				: res.stopReason === "max_turn_requests" ? "max_turn_requests: agent request limit reached"
@@ -2357,8 +2628,14 @@ export class AgyAcpHost {
 			return;
 		}
 
+		const forkMessageId = prompt.lastMessageId;
 		const snapshot = this.#preserveToolBaselines(
-			snapshotSyncedHistory([...req.messages, req.writer.output], [], !this.#ephemeral),
+			snapshotSyncedHistory(
+				[...req.messages, req.writer.output],
+				[],
+				!this.#ephemeral,
+				!this.#ephemeral ? forkMessageId : undefined,
+			),
 			req.preserveDbBaselineFrom,
 		);
 		const { digest, structureDigest } = snapshot;
@@ -2381,6 +2658,7 @@ export class AgyAcpHost {
 						conversationId: sessionId,
 						digest,
 						structureDigest,
+						...(forkMessageId ? { forkMessageId } : {}),
 						...(accountHash ? { accountHash } : {}),
 						...(req.ownerSessionId ? { ownerSessionId: req.ownerSessionId } : {}),
 					}
@@ -2435,7 +2713,7 @@ export class AgyAcpHost {
 			const sid = this.#activePrompt?.conversationId ?? this.#session?.id;
 			if (sid) this.#conversationTailTracker.markDirty(sid, this.#ephemeral ? undefined : this.#geminiDir);
 		}
-		if (req && this.#session?.unreported) this.#settleUsage(req.writer);
+		if (req && this.#session?.unreported) this.#settleUsage(req.writer, undefined, this.#activePrompt);
 		// A settled refusal with no output or tools leaves the last committed prefix usable.
 		const refused = !isAbortError(err) && isQuotaOrAuthError(err);
 		if (refused && req && !req.writer.output.content.length && !this.#promptsInFlight.size &&

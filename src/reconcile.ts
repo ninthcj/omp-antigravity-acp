@@ -41,6 +41,7 @@ export interface AgyProviderPayload {
 	structureDigest?: string;
 	accountHash?: string;
 	ownerSessionId?: string;
+	forkMessageId?: string;
 }
 
 export type AcpPromptBlock =
@@ -76,6 +77,7 @@ export interface SyncedMessageEntry {
 	digest: string;
 	role: string;
 	parts?: NormalizedPart[];
+	forkMessageId?: string;
 	toolResult?: {
 		id: string;
 		name: string;
@@ -98,6 +100,8 @@ export type ReconcilePlan =
 			kind: "resume_session";
 			conversationId: string;
 			digest: string;
+			prefixLength?: number;
+			forkMessageId?: string;
 			accountHash?: string;
 			ownerSessionId?: string;
 			input: Message[];
@@ -466,7 +470,7 @@ function matchParts(
 	return idx === candidate.length ? omittedImages : undefined;
 }
 
-function entryMatchesMessage(entry: SyncedMessageEntry, msg: Message): boolean {
+export function entryMatchesMessage(entry: SyncedMessageEntry, msg: Message): boolean {
 	if (entry.role !== msg.role) return false;
 	if (msg.role === "toolResult") {
 		const rec = entry.toolResult;
@@ -530,6 +534,9 @@ function readAgyProviderPayload(msg: Message): AgyProviderPayload | undefined {
 		...(typeof payload.ownerSessionId === "string" && payload.ownerSessionId.length > 0
 			? { ownerSessionId: payload.ownerSessionId }
 			: {}),
+		...(typeof payload.forkMessageId === "string" && payload.forkMessageId.length > 0
+			? { forkMessageId: payload.forkMessageId }
+			: {}),
 	};
 }
 
@@ -544,19 +551,29 @@ export function snapshotSyncedHistory(
 	messages: readonly Message[],
 	pendingToolCallIds: readonly string[] = [],
 	resumable = true,
+	trailingForkMessageId?: string,
 ): SyncedHistoryState {
 	const transcript = createHash("sha256");
 	const structure = resumable ? createHash("sha256") : undefined;
-	const entries: SyncedMessageEntry[] = messages.map(msg => {
+	const entries: SyncedMessageEntry[] = messages.map((msg, index) => {
 		const parts = msg.role !== "toolResult" || hasMedia(msg) ? extractNormalizedParts(msg) : undefined;
 		const line = canonicalJson(normalizeMessageForDigest(msg)) + "\n";
 		transcript.update(line);
 		structure?.update(canonicalJson(normalizeMessageForStructuralDigest(msg, parts)) + "\n");
 		const toolPlainText = msg.role === "toolResult" ? extractToolResultPlainText(msg) : undefined;
+		const hasToolCall = parts?.some(p => p.type === "toolCall") ?? false;
+		// Only stamp `forkMessageId` on the newly completed turn-end message (`trailingForkMessageId`).
+		// Prior entries inherit trusted anchors exclusively via `#preserveToolBaselines` from an
+		// authoritative parent ledger — never from untrusted caller payloads or collapsed cold replays.
+		const forkMessageId =
+			msg.role === "assistant" && !hasToolCall && index === messages.length - 1 && trailingForkMessageId
+				? trailingForkMessageId
+				: undefined;
 		return {
 			digest: createHash("sha256").update(line).digest("hex"),
 			role: msg.role,
 			...(parts ? { parts } : {}),
+			...(forkMessageId ? { forkMessageId } : {}),
 			...(msg.role === "toolResult"
 				? {
 						toolResult: {
@@ -576,7 +593,12 @@ export function snapshotSyncedHistory(
 export function reconcileConversation(
 	messages: readonly Message[],
 	synced: SyncedHistoryState | undefined,
-	lookupSynced?: (conversationId: string, digest: string) => SyncedHistoryState | undefined,
+	lookupSynced?: (
+		conversationId: string,
+		digest: string,
+		forkMessageId?: string,
+		prefixLength?: number,
+	) => SyncedHistoryState | undefined,
 	options?: { allowTrailingToolResults?: boolean; onFallback?: (reason: string) => void },
 ): ReconcilePlan {
 	if (
@@ -639,7 +661,9 @@ export function reconcileConversation(
 		}
 		const prefix = messages.slice(0, lastResponse + 1);
 		const exactMatch = computeTranscriptDigest(prefix) === payload.digest;
-		const trackedSynced = !exactMatch ? lookupSynced?.(payload.conversationId, payload.digest) : undefined;
+		const trackedSynced = !exactMatch
+			? lookupSynced?.(payload.conversationId, payload.digest, payload.forkMessageId, prefix.length)
+			: undefined;
 		const trackedSyncedMatch =
 			trackedSynced !== undefined &&
 			prefix.length === trackedSynced.entries.length &&
@@ -666,6 +690,8 @@ export function reconcileConversation(
 			kind: "resume_session",
 			conversationId: payload.conversationId,
 			digest: payload.digest,
+			prefixLength: prefix.length,
+			...(payload.forkMessageId ? { forkMessageId: payload.forkMessageId } : {}),
 			...(payload.accountHash ? { accountHash: payload.accountHash } : {}),
 			...(payload.ownerSessionId ? { ownerSessionId: payload.ownerSessionId } : {}),
 			input: tail,
